@@ -1,7 +1,13 @@
 import { initializeApp } from 'firebase/app';
 import { getAuth, User } from 'firebase/auth';
 import { Database, getDatabase } from 'firebase/database';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import {
+  doc,
+  getDocFromServer,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+} from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 const resolvedDatabaseUrl =
@@ -12,7 +18,13 @@ const resolvedDatabaseUrl =
 const app = initializeApp(
   resolvedDatabaseUrl ? { ...firebaseConfig, databaseURL: resolvedDatabaseUrl } : firebaseConfig
 );
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+// Persistent local cache keeps queued (not yet server-acknowledged) writes across reloads
+// and syncs them automatically when connectivity returns.
+export const db = initializeFirestore(
+  app,
+  { localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }) },
+  firebaseConfig.firestoreDatabaseId
+);
 export const auth = getAuth(app);
 export const rtdb: Database | null = resolvedDatabaseUrl
   ? getDatabase(app, resolvedDatabaseUrl)
