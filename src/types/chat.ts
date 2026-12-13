@@ -1,0 +1,172 @@
+export type Language = 'en' | 'ur';
+export type ThemeMode = 'light' | 'dark';
+export type MainTab = 'chats' | 'online' | 'nearby' | 'updates' | 'calls' | 'contacts' | 'settings';
+export type PrivacyScope = 'everyone' | 'contacts' | 'nobody';
+export type PresenceConnectionState = 'disconnected' | 'connecting' | 'reconnecting' | 'connected';
+export type UserPresenceActivity = 'active' | 'online' | 'connecting' | 'offline';
+
+export interface UserPresenceSnapshot {
+  uid: string;
+  online: boolean;
+  activity: UserPresenceActivity;
+  lastSeenMs: number | null;
+  sessionCount: number;
+  source: 'rtdb' | 'ws' | 'firestore';
+  updatedAtMs: number;
+}
+
+export interface UserProfile {
+  uid: string;
+  waqasId: string;
+  fullName: string;
+  username: string;
+  usernameLower: string;
+  about: string;
+  photoUrl: string;
+  publicKeyJwk?: string;
+  isOnline: boolean;
+  lastSeen?: unknown;
+  privacyProfilePhoto: PrivacyScope;
+  privacyAbout: PrivacyScope;
+  privacyLastSeen: PrivacyScope;
+  privacyOnline: PrivacyScope;
+  privacyReadReceipts: boolean;
+  privacyStatus: 'contacts' | 'everyone';
+  allowEmailLookup: boolean;
+  allowPhoneLookup: boolean;
+  createdAt: unknown;
+  updatedAt: unknown;
+}
+
+export interface UserPrivateInfo {
+  uid: string;
+  email?: string;
+  emailLower?: string;
+  phoneNumber?: string;
+  authMethod: 'email' | 'phone' | 'google';
+  pinHash?: string;
+  biometricEnabled?: boolean;
+  notifyMessages: boolean;
+  notifyCalls: boolean;
+  notifyGroups: boolean;
+  notifyStatus: boolean;
+  language: Language;
+  theme: ThemeMode;
+  updatedAt: unknown;
+}
+
+export interface ContactRecord {
+  contactUid: string;
+  displayName: string;
+  blocked: boolean;
+  createdAt: unknown;
+}
+
+export interface InboxEntry {
+  convId: string;
+  type: 'direct' | 'group';
+  peerUid?: string;
+  title: string;
+  photoUrl: string;
+  lastMessagePreview: string;
+  lastMessageSenderId: string;
+  lastMessageAt: unknown;
+  unreadCount: number;
+  pinned: boolean;
+  archived: boolean;
+  mutedUntil: number;
+  updatedAt: unknown;
+}
+
+export interface Conversation {
+  convId: string;
+  type: 'direct' | 'group';
+  title: string;
+  description: string;
+  photoUrl: string;
+  inviteCode?: string;
+  inviteEnabled: boolean;
+  onlyAdminsPost: boolean;
+  createdBy: string;
+  memberCount: number;
+  lastMessagePreview: string;
+  lastMessageSenderId: string;
+  lastMessageAt: unknown;
+  createdAt: unknown;
+  updatedAt: unknown;
+}
+
+export interface ConversationMember {
+  uid: string;
+  role: 'admin' | 'member';
+  addedBy: string;
+  canSend: boolean;
+  joinedAt: unknown;
+}
+
+export type MessageType = 'text' | 'image' | 'video' | 'voice' | 'audio' | 'file';
+
+export interface ChatMessage {
+  id: string;
+  senderId: string;
+  senderName: string;
+  type: MessageType;
+  text: string;
+  ciphertext?: string;
+  iv?: string;
+  senderPublicKeyJwk?: string;
+  isEncrypted: boolean;
+  mediaUrl?: string;
+  mediaName?: string;
+  mediaSize?: number;
+  mediaMime?: string;
+  audioDuration?: number;
+  replyToId?: string;
+  replyPreview?: string;
+  forwarded: boolean;
+  edited: boolean;
+  deletedForEveryone: boolean;
+  deletedForIds: string[];
+  deliveredByIds: string[];
+  readByIds: string[];
+  reactionEntries: string[];
+  createdAt: unknown;
+  updatedAt: unknown;
+}
+
+export interface StatusUpdate {
+  id: string;
+  uid: string;
+  authorName: string;
+  authorPhoto: string;
+  type: 'text' | 'image' | 'video';
+  text: string;
+  bgColor: string;
+  mediaUrl: string;
+  caption: string;
+  privacy: 'contacts' | 'everyone';
+  createdAt: unknown;
+  expiresAtMs: number;
+}
+
+export interface StatusViewer {
+  viewerUid: string;
+  viewerName: string;
+  viewedAt: unknown;
+}
+
+export interface CallRecord {
+  callId: string;
+  callerId: string;
+  callerName: string;
+  callerPhoto: string;
+  calleeId: string;
+  calleeName: string;
+  calleePhoto: string;
+  participantIds: [string, string];
+  type: 'voice' | 'video';
+  status: 'ringing' | 'active' | 'ended' | 'missed' | 'rejected';
+  durationSec: number;
+  startedAt: unknown;
+  updatedAt: unknown;
+}

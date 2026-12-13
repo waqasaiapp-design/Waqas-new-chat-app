@@ -1,0 +1,1505 @@
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  increment,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import { deleteUser, User } from 'firebase/auth';
+import {
+  CallRecord,
+  ChatMessage,
+  ContactRecord,
+  Conversation,
+  ConversationMember,
+  InboxEntry,
+  Language,
+  MessageType,
+  StatusUpdate,
+  StatusViewer,
+  ThemeMode,
+  UserPrivateInfo,
+  UserProfile,
+} from '../types/chat';
+import { ensureIdentityKeyPair, sha256Hex } from './crypto';
+import {
+  auth,
+  db,
+  ensureFreshVerifiedToken,
+  handleFirestoreError,
+  OperationType,
+} from './firebase';
+
+export function generateWaqasId(uid: string): string {
+  const clean = uid.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+  const suffix = clean.slice(0, 8).padEnd(6, '0');
+  return `WC-${suffix}`;
+}
+
+export function directConversationId(uidA: string, uidB: string): string {
+  return [uidA, uidB].sort().join('__');
+}
+
+export async function getMyProfile(uid: string): Promise<UserProfile | null> {
+  const path = `users/${uid}`;
+  try {
+    const snap = await getDoc(doc(db, 'users', uid));
+    return snap.exists() ? (snap.data() as UserProfile) : null;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, path);
+  }
+}
+
+export async function getMyPrivateInfo(uid: string): Promise<UserPrivateInfo | null> {
+  const path = `users/${uid}/private/info`;
+  try {
+    const snap = await getDoc(doc(db, 'users', uid, 'private', 'info'));
+    return snap.exists() ? (snap.data() as UserPrivateInfo) : null;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, path);
+  }
+}
+
+export async function isUsernameAvailable(username: string, myUid?: string): Promise<boolean> {
+  const clean = username.trim().toLowerCase();
+  if (!/^[a-z0-9_.]{3,32}$/.test(clean)) return false;
+  const path = `usernames/${clean}`;
+  try {
+    const snap = await getDoc(doc(db, 'usernames', clean));
+    if (!snap.exists()) return true;
+    return Boolean(myUid && snap.data()?.uid === myUid);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, path);
+  }
+}
+
+export async function createInitialUserProfile(params: {
+  user: User;
+  fullName: string;
+  username: string;
+  about: string;
+  photoUrl: string;
+  authMethod: 'email' | 'phone' | 'google';
+  language: Language;
+  theme: ThemeMode;
+}): Promise<{ profile: UserProfile; privateInfo: UserPrivateInfo }> {
+  const { user, fullName, username, about, photoUrl, authMethod, language, theme } = params;
+  const currentUser = auth.currentUser;
+  if (!currentUser || currentUser.uid !== user.uid) {
+    throw new Error('Authentication session mismatch. Please sign in again.');
+  }
+  await ensureFreshVerifiedToken(currentUser);
+
+  const uid = currentUser.uid;
+  const trimmedFullName = fullName.trim().slice(0, 80);
+  if (!trimmedFullName) {
+    throw new Error('Full name is required.');
+  }
+
+  const usernameTrimmed = username.trim();
+  const usernameLower = usernameTrimmed.toLowerCase();
+  if (!/^[a-z0-9_.]{3,32}$/.test(usernameLower)) {
+    throw new Error('Username must be 3–32 characters (letters, numbers, underscore, or dot).');
+  }
+
+  const waqasId = generateWaqasId(uid);
+
+  const available = await isUsernameAvailable(usernameLower, uid);
+  if (!available) {
+    throw new Error('This username is already taken. Please choose another.');
+  }
+
+  const publicKeyJwk = (await ensureIdentityKeyPair(uid)).slice(0, 1024);
+  const batch = writeBatch(db);
+
+  const profileData: UserProfile = {
+    uid,
+    waqasId,
+    fullName: trimmedFullName,
+    username: usernameTrimmed.slice(0, 32),
+    usernameLower,
+    about: about.trim().slice(0, 200) || 'Available on WAQAS CHAT',
+    photoUrl: (photoUrl || '').slice(0, 1000),
+    publicKeyJwk,
+    isOnline: true,
+    lastSeen: serverTimestamp(),
+    privacyProfilePhoto: 'everyone',
+    privacyAbout: 'everyone',
+    privacyLastSeen: 'everyone',
+    privacyOnline: 'everyone',
+    privacyReadReceipts: true,
+    privacyStatus: 'contacts',
+    allowEmailLookup: true,
+    allowPhoneLookup: true,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  const emailLower = currentUser.email ? currentUser.email.trim().toLowerCase() : '';
+  const phoneNumber = currentUser.phoneNumber || '';
+
+  const privateData: UserPrivateInfo = {
+    uid,
+    ...(currentUser.email ? { email: currentUser.email.slice(0, 254), emailLower: emailLower.slice(0, 254) } : {}),
+    ...(phoneNumber ? { phoneNumber: phoneNumber.slice(0, 32) } : {}),
+    authMethod,
+    biometricEnabled: false,
+    notifyMessages: true,
+    notifyCalls: true,
+    notifyGroups: true,
+    notifyStatus: true,
+    language,
+    theme,
+    updatedAt: serverTimestamp(),
+  };
+
+  const existingUsernameSnap = await (async () => {
+    const path = `usernames/${usernameLower}`;
+    try {
+      return await getDoc(doc(db, 'usernames', usernameLower));
+    } catch (err) {
+      handleFirestoreError(err, OperationType.GET, path);
+    }
+  })();
+
+  if (!existingUsernameSnap.exists()) {
+    batch.set(doc(db, 'usernames', usernameLower), {
+      uid,
+      usernameLower,
+      createdAt: serverTimestamp(),
+    });
+  } else if (existingUsernameSnap.data()?.uid !== uid) {
+    throw new Error('This username is already taken. Please choose another.');
+  }
+
+  batch.set(doc(db, 'users', uid), profileData);
+  batch.set(doc(db, 'users', uid, 'private', 'info'), privateData);
+
+  if (emailLower) {
+    const emailHash = await sha256Hex(emailLower);
+    const emailPath = `emailRegistry/${emailHash}`;
+    try {
+      const existingEmailSnap = await getDoc(doc(db, 'emailRegistry', emailHash));
+      if (!existingEmailSnap.exists()) {
+        batch.set(doc(db, 'emailRegistry', emailHash), {
+          uid,
+          identityHash: emailHash,
+          allowDiscovery: true,
+          createdAt: serverTimestamp(),
+        });
+      } else if (existingEmailSnap.data()?.uid !== uid) {
+        throw new Error('This email address is already linked to another WAQAS CHAT account.');
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('already linked')) {
+        throw err;
+      }
+      handleFirestoreError(err, OperationType.GET, emailPath);
+    }
+  }
+
+  if (phoneNumber) {
+    const phoneHash = await sha256Hex(phoneNumber);
+    const phonePath = `phoneRegistry/${phoneHash}`;
+    try {
+      const existingPhoneSnap = await getDoc(doc(db, 'phoneRegistry', phoneHash));
+      if (!existingPhoneSnap.exists()) {
+        batch.set(doc(db, 'phoneRegistry', phoneHash), {
+          uid,
+          identityHash: phoneHash,
+          allowDiscovery: true,
+          createdAt: serverTimestamp(),
+        });
+      } else if (existingPhoneSnap.data()?.uid !== uid) {
+        throw new Error('This mobile number is already linked to another WAQAS CHAT account.');
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('already linked')) {
+        throw err;
+      }
+      handleFirestoreError(err, OperationType.GET, phonePath);
+    }
+  }
+
+  try {
+    await batch.commit();
+    return { profile: profileData, privateInfo: privateData };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `users/${uid}`);
+  }
+}
+
+export async function updateUserProfile(
+  current: UserProfile,
+  updates: Partial<
+    Pick<
+      UserProfile,
+      | 'fullName'
+      | 'username'
+      | 'about'
+      | 'photoUrl'
+      | 'publicKeyJwk'
+      | 'isOnline'
+      | 'privacyProfilePhoto'
+      | 'privacyAbout'
+      | 'privacyLastSeen'
+      | 'privacyOnline'
+      | 'privacyReadReceipts'
+      | 'privacyStatus'
+      | 'allowEmailLookup'
+      | 'allowPhoneLookup'
+    >
+  >,
+  privateInfo?: UserPrivateInfo | null
+): Promise<void> {
+  const currentUser = auth.currentUser;
+  if (!currentUser || currentUser.uid !== current.uid) {
+    throw new Error('Authentication session mismatch. You can only update your own profile.');
+  }
+  await ensureFreshVerifiedToken(currentUser);
+
+  const uid = current.uid;
+  const sanitizedUpdates: Record<string, unknown> = { ...updates };
+
+  if (typeof updates.fullName === 'string') {
+    const trimmed = updates.fullName.trim().slice(0, 80);
+    if (!trimmed) {
+      throw new Error('Full name cannot be empty.');
+    }
+    sanitizedUpdates.fullName = trimmed;
+  }
+  if (typeof updates.about === 'string') {
+    sanitizedUpdates.about = updates.about.trim().slice(0, 200);
+  }
+  if (typeof updates.photoUrl === 'string') {
+    sanitizedUpdates.photoUrl = updates.photoUrl.slice(0, 1000);
+  }
+  if (typeof updates.publicKeyJwk === 'string') {
+    sanitizedUpdates.publicKeyJwk = updates.publicKeyJwk.slice(0, 1024);
+  }
+
+  const nextUsername = (updates.username ?? current.username).trim().slice(0, 32);
+  const nextUsernameLower = nextUsername.toLowerCase();
+  if (!/^[a-z0-9_.]{3,32}$/.test(nextUsernameLower)) {
+    throw new Error('Username must be 3–32 characters (letters, numbers, underscore, or dot).');
+  }
+
+  const batch = writeBatch(db);
+  if (nextUsernameLower !== current.usernameLower) {
+    const ok = await isUsernameAvailable(nextUsernameLower, uid);
+    if (!ok) {
+      throw new Error('This username is already taken.');
+    }
+    const nextSnap = await (async () => {
+      try {
+        return await getDoc(doc(db, 'usernames', nextUsernameLower));
+      } catch (err) {
+        handleFirestoreError(err, OperationType.GET, `usernames/${nextUsernameLower}`);
+      }
+    })();
+    if (!nextSnap.exists()) {
+      batch.set(doc(db, 'usernames', nextUsernameLower), {
+        uid,
+        usernameLower: nextUsernameLower,
+        createdAt: serverTimestamp(),
+      });
+    }
+    try {
+      const oldSnap = await getDoc(doc(db, 'usernames', current.usernameLower));
+      if (oldSnap.exists() && oldSnap.data()?.uid === uid) {
+        batch.delete(doc(db, 'usernames', current.usernameLower));
+      }
+    } catch {
+      // Non-critical if legacy username reservation didn't exist
+    }
+  }
+
+  batch.update(doc(db, 'users', uid), {
+    ...sanitizedUpdates,
+    username: nextUsername,
+    usernameLower: nextUsernameLower,
+    lastSeen: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  if (typeof updates.allowEmailLookup === 'boolean' && privateInfo?.emailLower) {
+    const emailHash = await sha256Hex(privateInfo.emailLower);
+    try {
+      const snap = await getDoc(doc(db, 'emailRegistry', emailHash));
+      if (!snap.exists()) {
+        batch.set(doc(db, 'emailRegistry', emailHash), {
+          uid,
+          identityHash: emailHash,
+          allowDiscovery: updates.allowEmailLookup,
+          createdAt: serverTimestamp(),
+        });
+      } else if (snap.data()?.uid === uid) {
+        batch.update(doc(db, 'emailRegistry', emailHash), {
+          allowDiscovery: updates.allowEmailLookup,
+        });
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.GET, `emailRegistry/${emailHash}`);
+    }
+  }
+
+  if (typeof updates.allowPhoneLookup === 'boolean' && privateInfo?.phoneNumber) {
+    const phoneHash = await sha256Hex(privateInfo.phoneNumber);
+    try {
+      const snap = await getDoc(doc(db, 'phoneRegistry', phoneHash));
+      if (!snap.exists()) {
+        batch.set(doc(db, 'phoneRegistry', phoneHash), {
+          uid,
+          identityHash: phoneHash,
+          allowDiscovery: updates.allowPhoneLookup,
+          createdAt: serverTimestamp(),
+        });
+      } else if (snap.data()?.uid === uid) {
+        batch.update(doc(db, 'phoneRegistry', phoneHash), {
+          allowDiscovery: updates.allowPhoneLookup,
+        });
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.GET, `phoneRegistry/${phoneHash}`);
+    }
+  }
+
+  try {
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `users/${uid}`);
+  }
+}
+
+export async function updatePrivatePreferences(
+  uid: string,
+  updates: Partial<
+    Pick<
+      UserPrivateInfo,
+      | 'pinHash'
+      | 'biometricEnabled'
+      | 'notifyMessages'
+      | 'notifyCalls'
+      | 'notifyGroups'
+      | 'notifyStatus'
+      | 'language'
+      | 'theme'
+      | 'email'
+      | 'emailLower'
+      | 'phoneNumber'
+    >
+  >
+): Promise<void> {
+  const path = `users/${uid}/private/info`;
+  try {
+    await updateDoc(doc(db, 'users', uid, 'private', 'info'), {
+      ...updates,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function searchRegisteredUsers(
+  rawQuery: string,
+  myUid: string
+): Promise<UserProfile[]> {
+  const q = rawQuery.trim();
+  if (!q) return [];
+  const results = new Map<string, UserProfile>();
+
+  // 1. Exact email lookup (if query looks like an email)
+  if (q.includes('@')) {
+    const hash = await sha256Hex(q.toLowerCase());
+    try {
+      const snap = await getDoc(doc(db, 'emailRegistry', hash));
+      if (snap.exists()) {
+        const uid = snap.data().uid as string;
+        if (uid !== myUid) {
+          const prof = await getMyProfile(uid);
+          if (prof && prof.allowEmailLookup) results.set(uid, prof);
+        }
+      }
+    } catch {
+      // ignore if discovery disabled or denied
+    }
+  }
+
+  // 2. Exact phone lookup (if query starts with + or digits)
+  if (/^\+?[0-9\s-]{7,18}$/.test(q)) {
+    const normalizedPhone = q.replace(/[\s-]/g, '');
+    const hash = await sha256Hex(normalizedPhone);
+    try {
+      const snap = await getDoc(doc(db, 'phoneRegistry', hash));
+      if (snap.exists()) {
+        const uid = snap.data().uid as string;
+        if (uid !== myUid) {
+          const prof = await getMyProfile(uid);
+          if (prof && prof.allowPhoneLookup) results.set(uid, prof);
+        }
+      }
+    } catch {
+      // ignore if discovery disabled or denied
+    }
+  }
+
+  // 3. Username, display name, or Waqas ID search (single-field `in` query matches security rule)
+  const cleanUser = q.replace(/^@/, '').toLowerCase();
+  const rawLower = q.toLowerCase();
+  if (cleanUser.length >= 2) {
+    try {
+      const usersQuery = query(
+        collection(db, 'users'),
+        where('privacyStatus', 'in', ['contacts', 'everyone']),
+        limit(100)
+      );
+      const snap = await getDocs(usersQuery);
+      const matched: UserProfile[] = [];
+      snap.docs.forEach((d) => {
+        const prof = d.data() as UserProfile;
+        if (prof.uid === myUid) return;
+        const uname = (prof.usernameLower || '').toLowerCase();
+        const fname = (prof.fullName || '').toLowerCase();
+        const wid = (prof.waqasId || '').toLowerCase();
+        if (
+          uname.includes(cleanUser) ||
+          fname.includes(cleanUser) ||
+          wid === rawLower
+        ) {
+          matched.push(prof);
+        }
+      });
+      matched
+        .sort((a, b) => {
+          const aPrefix = a.usernameLower.startsWith(cleanUser) ? 0 : 1;
+          const bPrefix = b.usernameLower.startsWith(cleanUser) ? 0 : 1;
+          if (aPrefix !== bPrefix) return aPrefix - bPrefix;
+          return a.usernameLower.localeCompare(b.usernameLower);
+        })
+        .slice(0, 20)
+        .forEach((prof) => results.set(prof.uid, prof));
+    } catch (err) {
+      handleFirestoreError(err, OperationType.LIST, 'users');
+    }
+  }
+
+  return Array.from(results.values());
+}
+
+export async function addOrUpdateContact(
+  myUid: string,
+  contactUid: string,
+  displayName: string,
+  blocked: boolean
+): Promise<void> {
+  const path = `users/${myUid}/contacts/${contactUid}`;
+  try {
+    const ref = doc(db, 'users', myUid, 'contacts', contactUid);
+    const viewerRef = doc(db, 'users', myUid, 'allowedViewers', contactUid);
+    const snap = await getDoc(ref);
+    const batch = writeBatch(db);
+    if (snap.exists()) {
+      batch.update(ref, { displayName: displayName.slice(0, 80), blocked });
+    } else {
+      batch.set(ref, {
+        contactUid,
+        displayName: displayName.slice(0, 80),
+        blocked,
+        createdAt: serverTimestamp(),
+      });
+    }
+    batch.set(viewerRef, {
+      viewerUid: contactUid,
+      allowed: !blocked,
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function syncAllowedViewersFromContacts(
+  myUid: string,
+  contacts: ContactRecord[]
+): Promise<void> {
+  if (!myUid || contacts.length === 0) return;
+  try {
+    const existingSnap = await getDocs(
+      query(collection(db, 'users', myUid, 'allowedViewers'), limit(200))
+    );
+    const existingMap = new Map<string, boolean>();
+    existingSnap.docs.forEach((d) => {
+      existingMap.set(d.id, Boolean(d.data()?.allowed));
+    });
+
+    const batch = writeBatch(db);
+    let pendingWrites = 0;
+    for (const c of contacts) {
+      const desired = !c.blocked;
+      if (existingMap.get(c.contactUid) !== desired) {
+        batch.set(doc(db, 'users', myUid, 'allowedViewers', c.contactUid), {
+          viewerUid: c.contactUid,
+          allowed: desired,
+          updatedAt: serverTimestamp(),
+        });
+        pendingWrites += 1;
+      }
+    }
+    if (pendingWrites > 0) {
+      await batch.commit();
+    }
+  } catch {
+    // Non-critical background sync
+  }
+}
+
+export async function fetchAllowedContactViewerMap(
+  viewerUid: string,
+  targetUids: string[]
+): Promise<Record<string, boolean>> {
+  const unique = Array.from(new Set(targetUids.filter((u) => u && u !== viewerUid)));
+  const result: Record<string, boolean> = {};
+  if (unique.length === 0) return result;
+
+  await Promise.all(
+    unique.map(async (targetUid) => {
+      try {
+        const snap = await getDoc(doc(db, 'users', targetUid, 'allowedViewers', viewerUid));
+        result[targetUid] = snap.exists() && snap.data()?.allowed === true;
+      } catch {
+        result[targetUid] = false;
+      }
+    })
+  );
+  return result;
+}
+
+export async function updateUserPresenceTimestamp(
+  uid: string,
+  isOnline: boolean
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || user.uid !== uid) return;
+  try {
+    await updateDoc(doc(db, 'users', uid), {
+      isOnline,
+      lastSeen: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-critical presence doc sync (realtime WS/RTDB handles live state)
+  }
+}
+
+export function subscribeUserProfile(
+  uid: string,
+  cb: (profile: UserProfile | null) => void
+): () => void {
+  const path = `users/${uid}`;
+  return onSnapshot(
+    doc(db, 'users', uid),
+    (snap) => {
+      cb(snap.exists() ? (snap.data() as UserProfile) : null);
+    },
+    (err) => handleFirestoreError(err, OperationType.GET, path)
+  );
+}
+
+export function subscribeRegisteredUsersDirectory(
+  myUid: string,
+  cb: (users: UserProfile[]) => void,
+  limitCount = 100
+): () => void {
+  const safeLimit = Math.min(Math.max(1, limitCount), 100);
+  const q = query(
+    collection(db, 'users'),
+    where('privacyStatus', 'in', ['contacts', 'everyone']),
+    limit(safeLimit)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => d.data() as UserProfile)
+        .filter((u) => Boolean(u.uid) && u.uid !== myUid)
+        .sort((a, b) => (a.usernameLower || '').localeCompare(b.usernameLower || ''));
+      cb(list);
+    },
+    (err) => handleFirestoreError(err, OperationType.LIST, 'users')
+  );
+}
+
+export function subscribeContacts(
+  myUid: string,
+  cb: (contacts: ContactRecord[]) => void
+): () => void {
+  const path = `users/${myUid}/contacts`;
+  const q = query(collection(db, 'users', myUid, 'contacts'), limit(200));
+  return onSnapshot(
+    q,
+    (snap) => {
+      cb(snap.docs.map((d) => d.data() as ContactRecord));
+    },
+    (err) => handleFirestoreError(err, OperationType.LIST, path)
+  );
+}
+
+export function subscribeInbox(
+  myUid: string,
+  cb: (entries: InboxEntry[]) => void
+): () => void {
+  const path = `users/${myUid}/inbox`;
+  const q = query(
+    collection(db, 'users', myUid, 'inbox'),
+    orderBy('lastMessageAt', 'desc'),
+    limit(100)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      cb(snap.docs.map((d) => d.data() as InboxEntry));
+    },
+    (err) => handleFirestoreError(err, OperationType.LIST, path)
+  );
+}
+
+export async function startDirectConversation(
+  myProfile: UserProfile,
+  peerProfile: UserProfile
+): Promise<string> {
+  const convId = directConversationId(myProfile.uid, peerProfile.uid);
+  const myInboxRef = doc(db, 'users', myProfile.uid, 'inbox', convId);
+
+  try {
+    const existingInbox = await getDoc(myInboxRef);
+    if (existingInbox.exists()) {
+      return convId;
+    }
+
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'conversations', convId), {
+      convId,
+      type: 'direct',
+      title: peerProfile.fullName,
+      description: '',
+      photoUrl: peerProfile.photoUrl || '',
+      inviteEnabled: false,
+      onlyAdminsPost: false,
+      createdBy: myProfile.uid,
+      memberCount: 2,
+      lastMessagePreview: 'Conversation started',
+      lastMessageSenderId: myProfile.uid,
+      lastMessageAt: serverTimestamp(),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    batch.set(doc(db, 'conversations', convId, 'members', myProfile.uid), {
+      uid: myProfile.uid,
+      role: 'admin',
+      addedBy: myProfile.uid,
+      canSend: true,
+      joinedAt: serverTimestamp(),
+    });
+
+    batch.set(doc(db, 'conversations', convId, 'members', peerProfile.uid), {
+      uid: peerProfile.uid,
+      role: 'member',
+      addedBy: myProfile.uid,
+      canSend: true,
+      joinedAt: serverTimestamp(),
+    });
+
+    batch.set(myInboxRef, {
+      convId,
+      type: 'direct',
+      peerUid: peerProfile.uid,
+      title: peerProfile.fullName,
+      photoUrl: peerProfile.photoUrl || '',
+      lastMessagePreview: 'Conversation started',
+      lastMessageSenderId: myProfile.uid,
+      lastMessageAt: serverTimestamp(),
+      unreadCount: 0,
+      pinned: false,
+      archived: false,
+      mutedUntil: 0,
+      updatedAt: serverTimestamp(),
+    });
+
+    batch.set(doc(db, 'users', peerProfile.uid, 'inbox', convId), {
+      convId,
+      type: 'direct',
+      peerUid: myProfile.uid,
+      title: myProfile.fullName,
+      photoUrl: myProfile.photoUrl || '',
+      lastMessagePreview: 'Conversation started',
+      lastMessageSenderId: myProfile.uid,
+      lastMessageAt: serverTimestamp(),
+      unreadCount: 0,
+      pinned: false,
+      archived: false,
+      mutedUntil: 0,
+      updatedAt: serverTimestamp(),
+    });
+
+    await batch.commit();
+    return convId;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `conversations/${convId}`);
+  }
+}
+
+export async function createGroupConversation(params: {
+  myProfile: UserProfile;
+  title: string;
+  description: string;
+  photoUrl: string;
+  members: UserProfile[];
+}): Promise<string> {
+  const { myProfile, title, description, photoUrl, members } = params;
+  const convId = `grp_${crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`;
+  const inviteCode = `WCINV-${crypto.randomUUID().replace(/-/g, '').slice(0, 10).toUpperCase()}`;
+
+  const uniquePeers = members.filter((m) => m.uid !== myProfile.uid);
+  const totalCount = uniquePeers.length + 1;
+
+  try {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'conversations', convId), {
+      convId,
+      type: 'group',
+      title: title.trim().slice(0, 100),
+      description: description.trim().slice(0, 400),
+      photoUrl: photoUrl.slice(0, 1000),
+      inviteCode,
+      inviteEnabled: true,
+      onlyAdminsPost: false,
+      createdBy: myProfile.uid,
+      memberCount: totalCount,
+      lastMessagePreview: `${myProfile.fullName} created the group`,
+      lastMessageSenderId: myProfile.uid,
+      lastMessageAt: serverTimestamp(),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    batch.set(doc(db, 'conversations', convId, 'members', myProfile.uid), {
+      uid: myProfile.uid,
+      role: 'admin',
+      addedBy: myProfile.uid,
+      canSend: true,
+      joinedAt: serverTimestamp(),
+    });
+
+    batch.set(doc(db, 'users', myProfile.uid, 'inbox', convId), {
+      convId,
+      type: 'group',
+      title: title.trim().slice(0, 100),
+      photoUrl: photoUrl.slice(0, 1000),
+      lastMessagePreview: `${myProfile.fullName} created the group`,
+      lastMessageSenderId: myProfile.uid,
+      lastMessageAt: serverTimestamp(),
+      unreadCount: 0,
+      pinned: false,
+      archived: false,
+      mutedUntil: 0,
+      updatedAt: serverTimestamp(),
+    });
+
+    for (const member of uniquePeers) {
+      batch.set(doc(db, 'conversations', convId, 'members', member.uid), {
+        uid: member.uid,
+        role: 'member',
+        addedBy: myProfile.uid,
+        canSend: true,
+        joinedAt: serverTimestamp(),
+      });
+      batch.set(doc(db, 'users', member.uid, 'inbox', convId), {
+        convId,
+        type: 'group',
+        title: title.trim().slice(0, 100),
+        photoUrl: photoUrl.slice(0, 1000),
+        lastMessagePreview: `${myProfile.fullName} added you`,
+        lastMessageSenderId: myProfile.uid,
+        lastMessageAt: serverTimestamp(),
+        unreadCount: 1,
+        pinned: false,
+        archived: false,
+        mutedUntil: 0,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    await batch.commit();
+
+    // Register invite link document after conversation & admin member exist
+    await setDoc(doc(db, 'groupInvites', inviteCode), {
+      inviteCode,
+      convId,
+      title: title.trim().slice(0, 100),
+      photoUrl: photoUrl.slice(0, 1000),
+      createdBy: myProfile.uid,
+      enabled: true,
+      createdAt: serverTimestamp(),
+    });
+
+    return convId;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `conversations/${convId}`);
+  }
+}
+
+export async function joinGroupByInviteCode(
+  myProfile: UserProfile,
+  inviteCode: string
+): Promise<string> {
+  const code = inviteCode.trim();
+  try {
+    const inviteSnap = await getDoc(doc(db, 'groupInvites', code));
+    if (!inviteSnap.exists()) {
+      throw new Error('Invite link is invalid or disabled.');
+    }
+    const { convId, title, photoUrl } = inviteSnap.data() as {
+      convId: string;
+      title: string;
+      photoUrl: string;
+    };
+
+    const existingInbox = await getDoc(doc(db, 'users', myProfile.uid, 'inbox', convId));
+    if (existingInbox.exists()) {
+      return convId;
+    }
+
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'conversations', convId, 'members', myProfile.uid), {
+      uid: myProfile.uid,
+      role: 'member',
+      addedBy: myProfile.uid,
+      canSend: true,
+      joinedAt: serverTimestamp(),
+    });
+    batch.set(doc(db, 'users', myProfile.uid, 'inbox', convId), {
+      convId,
+      type: 'group',
+      title,
+      photoUrl: photoUrl || '',
+      lastMessagePreview: 'Joined via invite link',
+      lastMessageSenderId: myProfile.uid,
+      lastMessageAt: serverTimestamp(),
+      unreadCount: 0,
+      pinned: false,
+      archived: false,
+      mutedUntil: 0,
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+    return convId;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `groupInvites/${code}`);
+  }
+}
+
+export function subscribeConversationMessages(
+  convId: string,
+  msgLimit: number,
+  cb: (messages: ChatMessage[]) => void
+): () => void {
+  const path = `conversations/${convId}/messages`;
+  const q = query(
+    collection(db, 'conversations', convId, 'messages'),
+    orderBy('createdAt', 'desc'),
+    limit(msgLimit)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as Omit<ChatMessage, 'id'>) }))
+        .reverse();
+      cb(list);
+    },
+    (err) => handleFirestoreError(err, OperationType.LIST, path)
+  );
+}
+
+export function subscribeConversationMembers(
+  convId: string,
+  cb: (members: ConversationMember[]) => void
+): () => void {
+  const path = `conversations/${convId}/members`;
+  const q = query(collection(db, 'conversations', convId, 'members'), limit(250));
+  return onSnapshot(
+    q,
+    (snap) => cb(snap.docs.map((d) => d.data() as ConversationMember)),
+    (err) => handleFirestoreError(err, OperationType.LIST, path)
+  );
+}
+
+export async function sendChatMessage(params: {
+  convId: string;
+  convType: 'direct' | 'group';
+  convTitle: string;
+  convPhoto: string;
+  senderProfile: UserProfile;
+  memberUids: string[];
+  type: MessageType;
+  text: string;
+  ciphertext?: string;
+  iv?: string;
+  senderPublicKeyJwk?: string;
+  isEncrypted: boolean;
+  mediaUrl?: string;
+  mediaName?: string;
+  mediaSize?: number;
+  mediaMime?: string;
+  audioDuration?: number;
+  replyToId?: string;
+  replyPreview?: string;
+  forwarded?: boolean;
+}): Promise<string> {
+  const {
+    convId,
+    convType,
+    convTitle,
+    convPhoto,
+    senderProfile,
+    memberUids,
+    type,
+    text,
+    ciphertext,
+    iv,
+    senderPublicKeyJwk,
+    isEncrypted,
+    mediaUrl,
+    mediaName,
+    mediaSize,
+    mediaMime,
+    audioDuration,
+    replyToId,
+    replyPreview,
+    forwarded,
+  } = params;
+
+  const messageId = `msg_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
+  const previewText =
+    type === 'text'
+      ? isEncrypted
+        ? 'Encrypted message'
+        : text.slice(0, 120)
+      : type === 'image'
+        ? 'Photo'
+        : type === 'video'
+          ? 'Video'
+          : type === 'voice'
+            ? 'Voice message'
+            : mediaName || 'Attachment';
+
+  try {
+    const batch = writeBatch(db);
+    const msgPayload: Record<string, unknown> = {
+      senderId: senderProfile.uid,
+      senderName: senderProfile.fullName,
+      type,
+      text: text.slice(0, 4000),
+      isEncrypted,
+      forwarded: Boolean(forwarded),
+      edited: false,
+      deletedForEveryone: false,
+      deletedForIds: [],
+      deliveredByIds: [senderProfile.uid],
+      readByIds: [senderProfile.uid],
+      reactionEntries: [],
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (ciphertext) msgPayload.ciphertext = ciphertext;
+    if (iv) msgPayload.iv = iv;
+    if (senderPublicKeyJwk) msgPayload.senderPublicKeyJwk = senderPublicKeyJwk;
+    if (mediaUrl) msgPayload.mediaUrl = mediaUrl;
+    if (mediaName) msgPayload.mediaName = mediaName;
+    if (typeof mediaSize === 'number') msgPayload.mediaSize = mediaSize;
+    if (mediaMime) msgPayload.mediaMime = mediaMime;
+    if (typeof audioDuration === 'number') msgPayload.audioDuration = audioDuration;
+    if (replyToId) msgPayload.replyToId = replyToId;
+    if (replyPreview) msgPayload.replyPreview = replyPreview.slice(0, 200);
+
+    batch.set(doc(db, 'conversations', convId, 'messages', messageId), msgPayload);
+
+    batch.update(doc(db, 'conversations', convId), {
+      lastMessagePreview: previewText,
+      lastMessageSenderId: senderProfile.uid,
+      lastMessageAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    for (const memberUid of memberUids) {
+      const inboxRef = doc(db, 'users', memberUid, 'inbox', convId);
+      if (memberUid === senderProfile.uid) {
+        batch.update(inboxRef, {
+          lastMessagePreview: previewText,
+          lastMessageSenderId: senderProfile.uid,
+          lastMessageAt: serverTimestamp(),
+          unreadCount: 0,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.update(inboxRef, {
+          lastMessagePreview: previewText,
+          lastMessageSenderId: senderProfile.uid,
+          lastMessageAt: serverTimestamp(),
+          unreadCount: increment(1),
+          ...(convType === 'direct'
+            ? { title: senderProfile.fullName, photoUrl: senderProfile.photoUrl || '' }
+            : { title: convTitle, photoUrl: convPhoto || '' }),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    await batch.commit();
+    return messageId;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `conversations/${convId}/messages`);
+  }
+}
+
+export async function markInboxRead(myUid: string, convId: string): Promise<void> {
+  const path = `users/${myUid}/inbox/${convId}`;
+  try {
+    await updateDoc(doc(db, 'users', myUid, 'inbox', convId), {
+      unreadCount: 0,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function updateInboxFlags(
+  myUid: string,
+  convId: string,
+  flags: Partial<Pick<InboxEntry, 'pinned' | 'archived' | 'mutedUntil'>>
+): Promise<void> {
+  const path = `users/${myUid}/inbox/${convId}`;
+  try {
+    await updateDoc(doc(db, 'users', myUid, 'inbox', convId), {
+      ...flags,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function editChatMessage(
+  convId: string,
+  messageId: string,
+  newText: string,
+  encrypted?: { ciphertext: string; iv: string }
+): Promise<void> {
+  const path = `conversations/${convId}/messages/${messageId}`;
+  try {
+    await updateDoc(doc(db, 'conversations', convId, 'messages', messageId), {
+      text: newText.slice(0, 4000),
+      ...(encrypted ? { ciphertext: encrypted.ciphertext, iv: encrypted.iv } : {}),
+      edited: true,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteMessageForEveryone(
+  convId: string,
+  messageId: string
+): Promise<void> {
+  const path = `conversations/${convId}/messages/${messageId}`;
+  try {
+    await updateDoc(doc(db, 'conversations', convId, 'messages', messageId), {
+      text: '',
+      ciphertext: '',
+      iv: '',
+      deletedForEveryone: true,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteMessageForMe(
+  convId: string,
+  messageId: string,
+  currentIds: string[],
+  myUid: string
+): Promise<void> {
+  if (currentIds.includes(myUid)) return;
+  const path = `conversations/${convId}/messages/${messageId}`;
+  try {
+    await updateDoc(doc(db, 'conversations', convId, 'messages', messageId), {
+      deletedForIds: [...currentIds, myUid].slice(0, 250),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function toggleMessageReaction(
+  convId: string,
+  messageId: string,
+  currentEntries: string[],
+  myUid: string,
+  emoji: string
+): Promise<void> {
+  const filtered = currentEntries.filter((e) => !e.startsWith(`${myUid}:`));
+  const existingSame = currentEntries.includes(`${myUid}:${emoji}`);
+  const next = existingSame ? filtered : [...filtered, `${myUid}:${emoji}`].slice(0, 250);
+  const path = `conversations/${convId}/messages/${messageId}`;
+  try {
+    await updateDoc(doc(db, 'conversations', convId, 'messages', messageId), {
+      reactionEntries: next,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function markMessageRead(
+  convId: string,
+  messageId: string,
+  deliveredByIds: string[],
+  readByIds: string[],
+  myUid: string,
+  sendReadReceipt: boolean
+): Promise<void> {
+  const needsDelivered = !deliveredByIds.includes(myUid);
+  const needsRead = sendReadReceipt && !readByIds.includes(myUid);
+  if (!needsDelivered && !needsRead) return;
+  const path = `conversations/${convId}/messages/${messageId}`;
+  try {
+    await updateDoc(doc(db, 'conversations', convId, 'messages', messageId), {
+      ...(needsDelivered ? { deliveredByIds: [...deliveredByIds, myUid].slice(0, 250) } : {}),
+      ...(needsRead ? { readByIds: [...readByIds, myUid].slice(0, 250) } : {}),
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-critical receipt sync
+  }
+}
+
+export async function publishStatusUpdate(params: {
+  myProfile: UserProfile;
+  type: 'text' | 'image' | 'video';
+  text: string;
+  bgColor: string;
+  mediaUrl: string;
+  caption: string;
+  privacy: 'contacts' | 'everyone';
+}): Promise<void> {
+  const statusId = `st_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
+  const path = `statuses/${statusId}`;
+  try {
+    await setDoc(doc(db, 'statuses', statusId), {
+      uid: params.myProfile.uid,
+      authorName: params.myProfile.fullName,
+      authorPhoto: params.myProfile.photoUrl || '',
+      type: params.type,
+      text: params.text.slice(0, 700),
+      bgColor: params.bgColor || '#15803D',
+      mediaUrl: params.mediaUrl || '',
+      caption: params.caption.slice(0, 300),
+      privacy: params.privacy,
+      createdAt: serverTimestamp(),
+      expiresAtMs: Date.now() + 24 * 60 * 60 * 1000,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export function subscribeActiveStatuses(cb: (statuses: StatusUpdate[]) => void): () => void {
+  const q = query(
+    collection(db, 'statuses'),
+    where('privacy', 'in', ['everyone', 'contacts']),
+    limit(100)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const now = Date.now();
+      const fresh = snap.docs
+        .map((d) => ({ id: d.id, ...(d.data() as Omit<StatusUpdate, 'id'>) }))
+        .filter((s) => typeof s.expiresAtMs === 'number' && s.expiresAtMs > now)
+        .sort((a, b) => b.expiresAtMs - a.expiresAtMs);
+      cb(fresh);
+    },
+    (err) => handleFirestoreError(err, OperationType.LIST, 'statuses')
+  );
+}
+
+export async function recordStatusView(
+  statusId: string,
+  viewerProfile: UserProfile
+): Promise<void> {
+  const path = `statuses/${statusId}/viewers/${viewerProfile.uid}`;
+  try {
+    await setDoc(doc(db, 'statuses', statusId, 'viewers', viewerProfile.uid), {
+      viewerUid: viewerProfile.uid,
+      viewerName: viewerProfile.fullName,
+      viewedAt: serverTimestamp(),
+    });
+  } catch {
+    // Ignore duplicate view error
+  }
+}
+
+export async function getStatusViewers(statusId: string): Promise<StatusViewer[]> {
+  const path = `statuses/${statusId}/viewers`;
+  try {
+    const snap = await getDocs(query(collection(db, 'statuses', statusId, 'viewers'), limit(100)));
+    return snap.docs.map((d) => d.data() as StatusViewer);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function deleteStatusUpdate(statusId: string): Promise<void> {
+  const path = `statuses/${statusId}`;
+  try {
+    await deleteDoc(doc(db, 'statuses', statusId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+export async function createCallRecord(params: {
+  callId: string;
+  caller: UserProfile;
+  callee: UserProfile;
+  type: 'voice' | 'video';
+}): Promise<void> {
+  const { callId, caller, callee, type } = params;
+  try {
+    await setDoc(doc(db, 'calls', callId), {
+      callId,
+      callerId: caller.uid,
+      callerName: caller.fullName,
+      callerPhoto: caller.photoUrl || '',
+      calleeId: callee.uid,
+      calleeName: callee.fullName,
+      calleePhoto: callee.photoUrl || '',
+      participantIds: [caller.uid, callee.uid],
+      type,
+      status: 'ringing',
+      durationSec: 0,
+      startedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `calls/${callId}`);
+  }
+}
+
+export async function updateCallRecordStatus(
+  callId: string,
+  status: CallRecord['status'],
+  durationSec = 0
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'calls', callId), {
+      status,
+      durationSec,
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Ignore if already in terminal state
+  }
+}
+
+export function subscribeCallHistory(
+  myUid: string,
+  cb: (calls: CallRecord[]) => void
+): () => void {
+  const q = query(
+    collection(db, 'calls'),
+    where('participantIds', 'array-contains', myUid),
+    limit(60)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs.map((d) => d.data() as CallRecord);
+      list.sort((a, b) => {
+        const ta =
+          typeof (a.startedAt as { toMillis?: () => number })?.toMillis === 'function'
+            ? (a.startedAt as { toMillis: () => number }).toMillis()
+            : 0;
+        const tb =
+          typeof (b.startedAt as { toMillis?: () => number })?.toMillis === 'function'
+            ? (b.startedAt as { toMillis: () => number }).toMillis()
+            : 0;
+        return tb - ta;
+      });
+      cb(list);
+    },
+    (err) => handleFirestoreError(err, OperationType.LIST, 'calls')
+  );
+}
+
+export async function submitAbuseReport(params: {
+  reporterId: string;
+  targetType: 'user' | 'group' | 'message';
+  targetId: string;
+  reason: string;
+  details: string;
+}): Promise<void> {
+  const reportId = `rep_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
+  try {
+    await setDoc(doc(db, 'reports', reportId), {
+      ...params,
+      createdAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `reports/${reportId}`);
+  }
+}
+
+export async function getConversationDetails(convId: string): Promise<Conversation | null> {
+  try {
+    const snap = await getDoc(doc(db, 'conversations', convId));
+    return snap.exists() ? (snap.data() as Conversation) : null;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `conversations/${convId}`);
+  }
+}
+
+export async function updateGroupSettings(
+  convId: string,
+  updates: Partial<
+    Pick<Conversation, 'title' | 'description' | 'photoUrl' | 'onlyAdminsPost' | 'inviteEnabled'>
+  >
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'conversations', convId), {
+      ...updates,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `conversations/${convId}`);
+  }
+}
+
+export async function addMemberToGroup(
+  convId: string,
+  myUid: string,
+  member: UserProfile,
+  convTitle: string,
+  convPhoto: string
+): Promise<void> {
+  try {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'conversations', convId, 'members', member.uid), {
+      uid: member.uid,
+      role: 'member',
+      addedBy: myUid,
+      canSend: true,
+      joinedAt: serverTimestamp(),
+    });
+    batch.set(doc(db, 'users', member.uid, 'inbox', convId), {
+      convId,
+      type: 'group',
+      title: convTitle,
+      photoUrl: convPhoto || '',
+      lastMessagePreview: 'Added to group',
+      lastMessageSenderId: myUid,
+      lastMessageAt: serverTimestamp(),
+      unreadCount: 1,
+      pinned: false,
+      archived: false,
+      mutedUntil: 0,
+      updatedAt: serverTimestamp(),
+    });
+    batch.update(doc(db, 'conversations', convId), {
+      memberCount: increment(1),
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `conversations/${convId}/members`);
+  }
+}
+
+export async function removeOrLeaveGroup(
+  convId: string,
+  targetUid: string,
+  isSelf: boolean
+): Promise<void> {
+  try {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'conversations', convId, 'members', targetUid));
+    if (isSelf) {
+      batch.delete(doc(db, 'users', targetUid, 'inbox', convId));
+    }
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `conversations/${convId}/members/${targetUid}`);
+  }
+}
+
+export async function updateMemberRole(
+  convId: string,
+  targetUid: string,
+  role: 'admin' | 'member'
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'conversations', convId, 'members', targetUid), {
+      role,
+      canSend: true,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `conversations/${convId}/members/${targetUid}`);
+  }
+}
+
+export async function deleteAccountPermanently(
+  profile: UserProfile,
+  privateInfo: UserPrivateInfo | null
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('No authenticated user.');
+
+  const batch = writeBatch(db);
+  batch.delete(doc(db, 'usernames', profile.usernameLower));
+  if (privateInfo?.emailLower) {
+    const eHash = await sha256Hex(privateInfo.emailLower);
+    batch.delete(doc(db, 'emailRegistry', eHash));
+  }
+  if (privateInfo?.phoneNumber) {
+    const pHash = await sha256Hex(privateInfo.phoneNumber);
+    batch.delete(doc(db, 'phoneRegistry', pHash));
+  }
+  batch.delete(doc(db, 'users', profile.uid, 'private', 'info'));
+  batch.delete(doc(db, 'users', profile.uid));
+
+  try {
+    await batch.commit();
+    await deleteUser(user);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `users/${profile.uid}`);
+  }
+}

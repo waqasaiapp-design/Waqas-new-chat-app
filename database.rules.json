@@ -1,0 +1,21 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "presence": {
+      "$uid": {
+        ".read": "auth != null && (auth.token.email_verified == true || auth.token.firebase.sign_in_provider == 'phone')",
+        "sessions": {
+          "$sessionId": {
+            ".write": "auth != null && auth.uid === $uid && (auth.token.email_verified == true || auth.token.firebase.sign_in_provider == 'phone')",
+            ".validate": "newData.val() === null || (newData.hasChildren(['activity', 'connectedAt', 'lastActiveAt']) && (newData.child('activity').val() === 'active' || newData.child('activity').val() === 'online') && newData.child('connectedAt').isNumber() && newData.child('lastActiveAt').isNumber() && newData.child('lastActiveAt').val() <= now + 5000)"
+          }
+        },
+        "meta": {
+          ".write": "auth != null && auth.uid === $uid && (auth.token.email_verified == true || auth.token.firebase.sign_in_provider == 'phone')",
+          ".validate": "newData.hasChildren(['lastSeen']) && newData.child('lastSeen').isNumber() && newData.child('lastSeen').val() <= now + 5000"
+        }
+      }
+    }
+  }
+}

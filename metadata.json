@@ -1,0 +1,6 @@
+{
+  "name": "WAQAS CHAT",
+  "description": "Connect Without Limits — Real-time messaging, media sharing, and WebRTC voice & video calling by WAQAS POS SOFTWARE.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

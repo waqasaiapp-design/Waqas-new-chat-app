@@ -1,0 +1,354 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Publicly discoverable user profile without private PII.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "waqasId": { "type": "string", "minLength": 4, "maxLength": 32, "pattern": "^WC-[A-Z0-9]{6,12}$" },
+        "fullName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "username": { "type": "string", "minLength": 3, "maxLength": 32, "pattern": "^[a-zA-Z0-9_.]{3,32}$" },
+        "usernameLower": { "type": "string", "minLength": 3, "maxLength": 32, "pattern": "^[a-z0-9_.]{3,32}$" },
+        "about": { "type": "string", "maxLength": 200 },
+        "photoUrl": { "type": "string", "maxLength": 1000 },
+        "publicKeyJwk": { "type": "string", "maxLength": 1024 },
+        "isOnline": { "type": "boolean" },
+        "lastSeen": { "type": "string", "format": "date-time" },
+        "privacyProfilePhoto": { "type": "string", "enum": ["everyone", "contacts", "nobody"] },
+        "privacyAbout": { "type": "string", "enum": ["everyone", "contacts", "nobody"] },
+        "privacyLastSeen": { "type": "string", "enum": ["everyone", "contacts", "nobody"] },
+        "privacyOnline": { "type": "string", "enum": ["everyone", "contacts", "nobody"] },
+        "privacyReadReceipts": { "type": "boolean" },
+        "privacyStatus": { "type": "string", "enum": ["contacts", "everyone"] },
+        "allowEmailLookup": { "type": "boolean" },
+        "allowPhoneLookup": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid",
+        "waqasId",
+        "fullName",
+        "username",
+        "usernameLower",
+        "about",
+        "photoUrl",
+        "isOnline",
+        "privacyProfilePhoto",
+        "privacyAbout",
+        "privacyLastSeen",
+        "privacyOnline",
+        "privacyReadReceipts",
+        "privacyStatus",
+        "allowEmailLookup",
+        "allowPhoneLookup",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Strict owner-only private PII, preferences, and security settings.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 254 },
+        "emailLower": { "type": "string", "maxLength": 254 },
+        "phoneNumber": { "type": "string", "maxLength": 32 },
+        "authMethod": { "type": "string", "enum": ["email", "phone", "google"] },
+        "pinHash": { "type": "string", "maxLength": 128 },
+        "biometricEnabled": { "type": "boolean" },
+        "notifyMessages": { "type": "boolean" },
+        "notifyCalls": { "type": "boolean" },
+        "notifyGroups": { "type": "boolean" },
+        "notifyStatus": { "type": "boolean" },
+        "language": { "type": "string", "enum": ["en", "ur"] },
+        "theme": { "type": "string", "enum": ["light", "dark"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "authMethod", "notifyMessages", "notifyCalls", "notifyGroups", "notifyStatus", "language", "theme", "updatedAt"]
+    },
+    "UsernameRegistry": {
+      "title": "UsernameRegistry",
+      "description": "Atomic unique username reservation index.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "usernameLower": { "type": "string", "minLength": 3, "maxLength": 32, "pattern": "^[a-z0-9_.]{3,32}$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "usernameLower", "createdAt"]
+    },
+    "IdentityLookup": {
+      "title": "IdentityLookup",
+      "description": "SHA-256 hashed email or phone registry enforcing one account per identity without exposing plaintext PII.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "identityHash": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[a-f0-9]{64}$" },
+        "allowDiscovery": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "identityHash", "allowDiscovery", "createdAt"]
+    },
+    "ContactRecord": {
+      "title": "ContactRecord",
+      "description": "User's personal saved contact or blocked entry.",
+      "type": "object",
+      "properties": {
+        "contactUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "blocked": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["contactUid", "displayName", "blocked", "createdAt"]
+    },
+    "AllowedViewer": {
+      "title": "AllowedViewer",
+      "description": "Non-PII contact permission flag allowing a specific peer UID to check contacts-scoped online/last-seen/photo visibility without exposing contact lists.",
+      "type": "object",
+      "properties": {
+        "viewerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "allowed": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["viewerUid", "allowed", "updatedAt"]
+    },
+    "InboxEntry": {
+      "title": "InboxEntry",
+      "description": "Per-user conversation index item for secure list queries.",
+      "type": "object",
+      "properties": {
+        "convId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "enum": ["direct", "group"] },
+        "peerUid": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "photoUrl": { "type": "string", "maxLength": 1000 },
+        "lastMessagePreview": { "type": "string", "maxLength": 300 },
+        "lastMessageSenderId": { "type": "string", "maxLength": 128 },
+        "lastMessageAt": { "type": "string", "format": "date-time" },
+        "unreadCount": { "type": "number" },
+        "pinned": { "type": "boolean" },
+        "archived": { "type": "boolean" },
+        "mutedUntil": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["convId", "type", "title", "photoUrl", "lastMessagePreview", "lastMessageSenderId", "lastMessageAt", "unreadCount", "pinned", "archived", "mutedUntil", "updatedAt"]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "Direct or group conversation metadata.",
+      "type": "object",
+      "properties": {
+        "convId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "enum": ["direct", "group"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "description": { "type": "string", "maxLength": 400 },
+        "photoUrl": { "type": "string", "maxLength": 1000 },
+        "inviteCode": { "type": "string", "maxLength": 32 },
+        "inviteEnabled": { "type": "boolean" },
+        "onlyAdminsPost": { "type": "boolean" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "memberCount": { "type": "number" },
+        "lastMessagePreview": { "type": "string", "maxLength": 300 },
+        "lastMessageSenderId": { "type": "string", "maxLength": 128 },
+        "lastMessageAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["convId", "type", "title", "description", "photoUrl", "inviteEnabled", "onlyAdminsPost", "createdBy", "memberCount", "lastMessagePreview", "lastMessageSenderId", "lastMessageAt", "createdAt", "updatedAt"]
+    },
+    "ConversationMember": {
+      "title": "ConversationMember",
+      "description": "Membership record inside a conversation subcollection.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "role": { "type": "string", "enum": ["admin", "member"] },
+        "addedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "canSend": { "type": "boolean" },
+        "joinedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "role", "addedBy", "canSend", "joinedAt"]
+    },
+    "Message": {
+      "title": "Message",
+      "description": "Real-time chat message with optional E2EE payload, media metadata, replies, edits, and receipts.",
+      "type": "object",
+      "properties": {
+        "senderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "type": { "type": "string", "enum": ["text", "image", "video", "voice", "audio", "file"] },
+        "text": { "type": "string", "maxLength": 4000 },
+        "ciphertext": { "type": "string", "maxLength": 8000 },
+        "iv": { "type": "string", "maxLength": 128 },
+        "senderPublicKeyJwk": { "type": "string", "maxLength": 1024 },
+        "isEncrypted": { "type": "boolean" },
+        "mediaUrl": { "type": "string", "maxLength": 1000 },
+        "mediaName": { "type": "string", "maxLength": 255 },
+        "mediaSize": { "type": "number" },
+        "mediaMime": { "type": "string", "maxLength": 120 },
+        "audioDuration": { "type": "number" },
+        "replyToId": { "type": "string", "maxLength": 128 },
+        "replyPreview": { "type": "string", "maxLength": 200 },
+        "forwarded": { "type": "boolean" },
+        "edited": { "type": "boolean" },
+        "deletedForEveryone": { "type": "boolean" },
+        "deletedForIds": { "type": "array" },
+        "deliveredByIds": { "type": "array" },
+        "readByIds": { "type": "array" },
+        "reactionEntries": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["senderId", "senderName", "type", "text", "isEncrypted", "forwarded", "edited", "deletedForEveryone", "deletedForIds", "deliveredByIds", "readByIds", "reactionEntries", "createdAt", "updatedAt"]
+    },
+    "StatusUpdate": {
+      "title": "StatusUpdate",
+      "description": "24-hour user status update.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "authorPhoto": { "type": "string", "maxLength": 1000 },
+        "type": { "type": "string", "enum": ["text", "image", "video"] },
+        "text": { "type": "string", "maxLength": 700 },
+        "bgColor": { "type": "string", "maxLength": 32 },
+        "mediaUrl": { "type": "string", "maxLength": 1000 },
+        "caption": { "type": "string", "maxLength": 300 },
+        "privacy": { "type": "string", "enum": ["contacts", "everyone"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "expiresAtMs": { "type": "number" }
+      },
+      "required": ["uid", "authorName", "authorPhoto", "type", "text", "bgColor", "mediaUrl", "caption", "privacy", "createdAt", "expiresAtMs"]
+    },
+    "StatusViewer": {
+      "title": "StatusViewer",
+      "description": "Viewer receipt for a status update.",
+      "type": "object",
+      "properties": {
+        "viewerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "viewerName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "viewedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["viewerUid", "viewerName", "viewedAt"]
+    },
+    "CallRecord": {
+      "title": "CallRecord",
+      "description": "WebRTC voice or video call record and history.",
+      "type": "object",
+      "properties": {
+        "callId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "callerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "callerName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "callerPhoto": { "type": "string", "maxLength": 1000 },
+        "calleeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "calleeName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "calleePhoto": { "type": "string", "maxLength": 1000 },
+        "participantIds": { "type": "array" },
+        "type": { "type": "string", "enum": ["voice", "video"] },
+        "status": { "type": "string", "enum": ["ringing", "active", "ended", "missed", "rejected"] },
+        "durationSec": { "type": "number" },
+        "startedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["callId", "callerId", "callerName", "callerPhoto", "calleeId", "calleeName", "calleePhoto", "participantIds", "type", "status", "durationSec", "startedAt", "updatedAt"]
+    },
+    "AbuseReport": {
+      "title": "AbuseReport",
+      "description": "Abuse or spam report submitted by an authenticated user.",
+      "type": "object",
+      "properties": {
+        "reporterId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "targetType": { "type": "string", "enum": ["user", "group", "message"] },
+        "targetId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "reason": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "details": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["reporterId", "targetType", "targetId", "reason", "details", "createdAt"]
+    },
+    "GroupInvite": {
+      "title": "GroupInvite",
+      "description": "Shareable invite link mapping for joining groups.",
+      "type": "object",
+      "properties": {
+        "inviteCode": { "type": "string", "minLength": 6, "maxLength": 32, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "convId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "photoUrl": { "type": "string", "maxLength": 1000 },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "enabled": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["inviteCode", "convId", "title", "photoUrl", "createdBy", "enabled", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Public discoverable profiles."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Owner-only PII, security settings, and preferences."
+    },
+    "/usernames/{usernameLower}": {
+      "schema": { "$ref": "#/entities/UsernameRegistry" },
+      "description": "Unique username lookup registry."
+    },
+    "/emailRegistry/{emailHash}": {
+      "schema": { "$ref": "#/entities/IdentityLookup" },
+      "description": "SHA-256 email uniqueness and lookup registry."
+    },
+    "/phoneRegistry/{phoneHash}": {
+      "schema": { "$ref": "#/entities/IdentityLookup" },
+      "description": "SHA-256 phone uniqueness and lookup registry."
+    },
+    "/users/{userId}/contacts/{contactUid}": {
+      "schema": { "$ref": "#/entities/ContactRecord" },
+      "description": "Owner-only saved contacts and block status."
+    },
+    "/users/{userId}/allowedViewers/{viewerUid}": {
+      "schema": { "$ref": "#/entities/AllowedViewer" },
+      "description": "Per-viewer non-PII contact visibility gate."
+    },
+    "/users/{userId}/inbox/{convId}": {
+      "schema": { "$ref": "#/entities/InboxEntry" },
+      "description": "Per-user inbox entries for secure conversation listing."
+    },
+    "/conversations/{convId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "Conversation metadata protected by member subcollection."
+    },
+    "/conversations/{convId}/members/{memberUid}": {
+      "schema": { "$ref": "#/entities/ConversationMember" },
+      "description": "Conversation membership and admin roles."
+    },
+    "/conversations/{convId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/Message" },
+      "description": "Chat messages scoped to conversation members."
+    },
+    "/groupInvites/{inviteCode}": {
+      "schema": { "$ref": "#/entities/GroupInvite" },
+      "description": "Controlled group invite links."
+    },
+    "/statuses/{statusId}": {
+      "schema": { "$ref": "#/entities/StatusUpdate" },
+      "description": "24-hour status updates."
+    },
+    "/statuses/{statusId}/viewers/{viewerUid}": {
+      "schema": { "$ref": "#/entities/StatusViewer" },
+      "description": "Status viewers subcollection."
+    },
+    "/calls/{callId}": {
+      "schema": { "$ref": "#/entities/CallRecord" },
+      "description": "Voice and video call history records."
+    },
+    "/reports/{reportId}": {
+      "schema": { "$ref": "#/entities/AbuseReport" },
+      "description": "User-submitted safety reports."
+    }
+  }
+}

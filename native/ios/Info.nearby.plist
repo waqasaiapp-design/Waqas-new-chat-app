@@ -1,0 +1,16 @@
+<!-- Required Info.plist keys for iOS WAQAS NEARBY CHAT -->
+<key>NSBluetoothAlwaysUsageDescription</key>
+<string>WAQAS CHAT uses Bluetooth to discover and connect with nearby WAQAS CHAT users offline without internet.</string>
+<key>NSBluetoothPeripheralUsageDescription</key>
+<string>WAQAS CHAT uses Bluetooth to advertise and receive offline nearby chat requests when Nearby Discovery is enabled.</string>
+<key>NSLocalNetworkUsageDescription</key>
+<string>WAQAS CHAT uses the local peer-to-peer network to send and receive encrypted offline messages with nearby users.</string>
+<key>NSBonjourServices</key>
+<array>
+  <string>_waqas-nearby._tcp</string>
+  <string>_waqas-nearby._udp</string>
+</array>
+<key>NSCameraUsageDescription</key>
+<string>WAQAS CHAT uses your camera to scan offline pairing QR codes and capture photos for chats.</string>
+<key>NSMicrophoneUsageDescription</key>
+<string>WAQAS CHAT uses your microphone to record voice messages in chats.</string>

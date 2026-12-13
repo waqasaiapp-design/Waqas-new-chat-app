@@ -1,0 +1,1763 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Bluetooth,
+  Check,
+  CheckCheck,
+  Download,
+  EyeOff,
+  FileText,
+  History,
+  Image as ImageIcon,
+  Lock,
+  MessageSquare,
+  Mic,
+  Paperclip,
+  QrCode,
+  Radio,
+  RefreshCw,
+  Send,
+  Settings,
+  Shield,
+  ShieldAlert,
+  Slash,
+  Smile,
+  Square,
+  Trash2,
+  UserPlus,
+  Users,
+  Wifi,
+  WifiOff,
+  X,
+} from 'lucide-react';
+import { t } from '../i18n/translations';
+import { ensureIdentityKeyPair } from '../lib/crypto';
+import {
+  MAX_NEARBY_FILE_BYTES,
+  OfflinePairingTokenPayload,
+} from '../lib/nearbyProtocol';
+import {
+  appendNearbyHistory,
+  clearNearbyHistory,
+  defaultNearbySettings,
+  deleteNearbyConversationMessages,
+  listNearbyGroups,
+  listNearbyHistory,
+  listNearbyMessages,
+  listNearbyPeers,
+  loadNearbySettings,
+  saveNearbyGroup,
+  saveNearbyPeer,
+  saveNearbySettings,
+} from '../lib/nearbyStore';
+import {
+  detectNearbyCapabilities,
+  NearbyTransportManager,
+} from '../lib/nearbyTransport';
+import { Language, UserProfile } from '../types/chat';
+import {
+  NearbyConnectionRequest,
+  NearbyGroup,
+  NearbyHistoryEntry,
+  NearbyMessage,
+  NearbyPeer,
+  NearbyPlatformCapabilities,
+  NearbyPublicIdentity,
+  NearbySettings,
+  NearbySubTab,
+} from '../types/nearby';
+import { OfflineQrPairingModal } from './OfflineQrPairingModal';
+
+interface NearbyChatPanelProps {
+  myProfile: UserProfile;
+  language: Language;
+}
+
+const QUICK_EMOJIS = ['👍', '❤️', '😊', '🙏', '✅', '📍', '📶', '🎉', '🔥', '😂'];
+
+function formatMsgTime(ts: number): string {
+  return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function formatBytes(bytes?: number): string {
+  if (!bytes) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function fileToDataUrl(file: File | Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(reader.error || new Error('Failed to read file'));
+    reader.readAsDataURL(file);
+  });
+}
+
+export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
+  myProfile,
+  language,
+}) => {
+  const [subTab, setSubTab] = useState<NearbySubTab>('scan');
+  const [capabilities, setCapabilities] = useState<NearbyPlatformCapabilities | null>(null);
+  const [settings, setSettings] = useState<NearbySettings>(() =>
+    defaultNearbySettings(`${myProfile.fullName}'s Device`)
+  );
+  const [myIdentity, setMyIdentity] = useState<NearbyPublicIdentity | null>(null);
+
+  const [peers, setPeers] = useState<NearbyPeer[]>([]);
+  const [incomingRequests, setIncomingRequests] = useState<NearbyConnectionRequest[]>([]);
+  const [groups, setGroups] = useState<NearbyGroup[]>([]);
+  const [history, setHistory] = useState<NearbyHistoryEntry[]>([]);
+  const [messages, setMessages] = useState<NearbyMessage[]>([]);
+
+  const [activeConvId, setActiveConvId] = useState<string | null>(null);
+  const [isScanning, setIsScanning] = useState(false);
+  const [banner, setBanner] = useState<{ type: 'info' | 'error' | 'warn'; text: string } | null>(null);
+  const [showQrModal, setShowQrModal] = useState(false);
+  const [showNewGroupModal, setShowNewGroupModal] = useState(false);
+  const [newGroupName, setNewGroupName] = useState('');
+  const [selectedGroupMemberIds, setSelectedGroupMemberIds] = useState<string[]>([]);
+
+  // Composer state
+  const [draftText, setDraftText] = useState('');
+  const [showEmojiPicker, setShowEmojiPicker] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [isRecordingVoice, setIsRecordingVoice] = useState(false);
+  const [voiceSeconds, setVoiceSeconds] = useState(0);
+
+  const transportRef = useRef<NearbyTransportManager | null>(null);
+  const mediaInputRef = useRef<HTMLInputElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const voiceRecorderRef = useRef<MediaRecorder | null>(null);
+  const voiceChunksRef = useRef<Blob[]>([]);
+  const voiceTimerRef = useRef<number | null>(null);
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+
+  // Initialize local identity, IndexedDB data, capabilities, and P2P manager
+  useEffect(() => {
+    let active = true;
+    const manager = new NearbyTransportManager();
+    transportRef.current = manager;
+
+    (async () => {
+      const [caps, loadedSettings, storedPeers, storedMsgs, storedGroups, storedHist, pubJwk] =
+        await Promise.all([
+          detectNearbyCapabilities(),
+          loadNearbySettings(myProfile.uid, `${myProfile.fullName}'s Device`),
+          listNearbyPeers(),
+          listNearbyMessages(),
+          listNearbyGroups(),
+          listNearbyHistory(),
+          ensureIdentityKeyPair(myProfile.uid),
+        ]);
+
+      if (!active) return;
+
+      const detectedPlatform: 'android' | 'ios' | 'web' =
+        caps.runtime === 'capacitor-android'
+          ? 'android'
+          : caps.runtime === 'capacitor-ios'
+            ? 'ios'
+            : /Android/i.test(navigator.userAgent)
+              ? 'android'
+              : /iPhone|iPad|iPod/i.test(navigator.userAgent)
+                ? 'ios'
+                : 'web';
+
+      const identity: NearbyPublicIdentity = {
+        peerId: myProfile.uid,
+        deviceName: loadedSettings.deviceAlias || `${myProfile.fullName}'s Device`,
+        username: myProfile.username,
+        displayName: myProfile.fullName,
+        photoUrl: loadedSettings.shareProfilePhoto ? myProfile.photoUrl : undefined,
+        publicKeyJwk: pubJwk,
+        platform: detectedPlatform,
+      };
+
+      setCapabilities(caps);
+      setSettings(loadedSettings);
+      setMyIdentity(identity);
+      setMessages(storedMsgs);
+      setGroups(storedGroups);
+      setHistory(storedHist);
+
+      manager.configure({
+        identity,
+        settings: loadedSettings,
+        events: {
+          onPeersUpdated: (updated) => {
+            if (active) setPeers(updated);
+          },
+          onIncomingRequest: (req) => {
+            if (!active) return;
+            setIncomingRequests((prev) => {
+              if (prev.some((r) => r.requestId === req.requestId)) return prev;
+              return [req, ...prev];
+            });
+          },
+          onMessageReceived: (msg) => {
+            if (!active) return;
+            setMessages((prev) => {
+              if (prev.some((m) => m.id === msg.id)) return prev;
+              return [...prev, msg];
+            });
+          },
+          onMessageStatusChanged: (messageId, status) => {
+            if (!active) return;
+            setMessages((prev) =>
+              prev.map((m) => (m.id === messageId ? { ...m, deliveryStatus: status } : m))
+            );
+          },
+          onStatusBanner: (b) => {
+            if (active) setBanner(b);
+          },
+          onCapabilitiesUpdated: (c) => {
+            if (active) setCapabilities(c);
+          },
+        },
+      });
+
+      manager.seedStoredPeers(storedPeers);
+    })();
+
+    return () => {
+      active = false;
+      if (voiceTimerRef.current !== null) {
+        window.clearInterval(voiceTimerRef.current);
+      }
+      manager.dispose();
+    };
+  }, [myProfile.uid]);
+
+  // Keep transport manager synced when settings change
+  useEffect(() => {
+    if (!transportRef.current || !myIdentity) return;
+    const nextIdentity: NearbyPublicIdentity = {
+      ...myIdentity,
+      deviceName: settings.deviceAlias || myIdentity.deviceName,
+      photoUrl: settings.shareProfilePhoto ? myProfile.photoUrl : undefined,
+    };
+    transportRef.current.configure({
+      identity: nextIdentity,
+      settings,
+      events: {
+        onPeersUpdated: setPeers,
+        onIncomingRequest: (req) =>
+          setIncomingRequests((prev) =>
+            prev.some((r) => r.requestId === req.requestId) ? prev : [req, ...prev]
+          ),
+        onMessageReceived: (msg) =>
+          setMessages((prev) =>
+            prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]
+          ),
+        onMessageStatusChanged: (messageId, status) =>
+          setMessages((prev) =>
+            prev.map((m) => (m.id === messageId ? { ...m, deliveryStatus: status } : m))
+          ),
+        onStatusBanner: setBanner,
+        onCapabilitiesUpdated: setCapabilities,
+      },
+    });
+  }, [settings, myProfile.photoUrl]);
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages.length, activeConvId]);
+
+  const updateSettings = async (patch: Partial<NearbySettings>) => {
+    const next = { ...settings, ...patch, requireApproval: true };
+    setSettings(next);
+    await saveNearbySettings(myProfile.uid, next);
+    if (patch.discoveryEnabled === false && isScanning) {
+      await transportRef.current?.stopScanning();
+      setIsScanning(false);
+    }
+  };
+
+  const refreshHistory = async () => {
+    setHistory(await listNearbyHistory());
+  };
+
+  const handleStartScan = async () => {
+    setBanner(null);
+    setIsScanning(true);
+    await transportRef.current?.startScanning();
+    setIsScanning(transportRef.current?.getScanningState() ?? false);
+  };
+
+  const handleStopScan = async () => {
+    await transportRef.current?.stopScanning();
+    setIsScanning(false);
+  };
+
+  const handleRefreshDevices = async () => {
+    setBanner(null);
+    const caps = await detectNearbyCapabilities();
+    setCapabilities(caps);
+    const stored = await listNearbyPeers();
+    transportRef.current?.seedStoredPeers(stored);
+    if (settings.discoveryEnabled && isScanning) {
+      await transportRef.current?.stopScanning();
+      await transportRef.current?.startScanning();
+    }
+    await refreshHistory();
+  };
+
+  const handleBleScan = async () => {
+    setBanner(null);
+    const peer = await transportRef.current?.scanWebBluetoothDevice();
+    if (peer) {
+      setActiveConvId(`dm:${peer.peerId}`);
+      setSubTab('conversations');
+      await refreshHistory();
+    }
+  };
+
+  const handleRequestPermissions = async () => {
+    if (!transportRef.current) return;
+    const caps = await transportRef.current.requestPlatformPermissions();
+    setCapabilities(caps);
+  };
+
+  const handleConnectPeer = async (peer: NearbyPeer) => {
+    setBanner(null);
+    if (peer.transport === 'webrtc-local-p2p') {
+      setShowQrModal(true);
+      return;
+    }
+    if (peer.transport === 'web-bluetooth') {
+      await handleBleScan();
+      return;
+    }
+    await transportRef.current?.sendConnectionRequestToPeer(peer.peerId);
+    await refreshHistory();
+  };
+
+  const handleRespondRequest = async (req: NearbyConnectionRequest, accept: boolean) => {
+    setIncomingRequests((prev) => prev.filter((r) => r.requestId !== req.requestId));
+    await transportRef.current?.respondToIncomingRequest(req, accept);
+    if (accept) {
+      setActiveConvId(`dm:${req.peer.peerId}`);
+      setSubTab('conversations');
+    }
+    await refreshHistory();
+  };
+
+  const handleBlockPeer = async (peer: NearbyPeer) => {
+    if (peer.state === 'connected') {
+      await transportRef.current?.disconnectPeer(peer.peerId);
+    }
+    const blockedList = Array.from(new Set([...settings.blockedPeerIds, peer.peerId]));
+    await updateSettings({ blockedPeerIds: blockedList });
+    const updated: NearbyPeer = {
+      ...peer,
+      blocked: true,
+      state: 'blocked',
+      transportStatusLabel: 'Blocked',
+    };
+    await saveNearbyPeer(updated);
+    setPeers((prev) => prev.map((p) => (p.peerId === peer.peerId ? updated : p)));
+    await appendNearbyHistory({
+      id: `hist_${Date.now()}_${peer.peerId}`,
+      peerId: peer.peerId,
+      deviceName: peer.deviceName,
+      username: peer.username,
+      transport: peer.transport,
+      event: 'blocked',
+      note: 'Blocked unwanted nearby requests',
+      timestamp: Date.now(),
+    });
+    await refreshHistory();
+  };
+
+  const handleUnblockPeer = async (peerId: string) => {
+    const blockedList = settings.blockedPeerIds.filter((id) => id !== peerId);
+    await updateSettings({ blockedPeerIds: blockedList });
+    const target = peers.find((p) => p.peerId === peerId);
+    if (target) {
+      const restored: NearbyPeer = {
+        ...target,
+        blocked: false,
+        state: 'disconnected',
+        transportStatusLabel: 'Disconnected',
+      };
+      await saveNearbyPeer(restored);
+      setPeers((prev) => prev.map((p) => (p.peerId === peerId ? restored : p)));
+    }
+  };
+
+  const visiblePeers = useMemo(
+    () => peers.filter((p) => !p.blocked),
+    [peers]
+  );
+
+  const connectedPeers = useMemo(
+    () => visiblePeers.filter((p) => p.state === 'connected'),
+    [visiblePeers]
+  );
+
+  const conversationList = useMemo(() => {
+    const dms = visiblePeers
+      .filter((p) => p.state === 'connected' || messages.some((m) => m.conversationId === `dm:${p.peerId}`))
+      .map((peer) => {
+        const convId = `dm:${peer.peerId}`;
+        const convMsgs = messages.filter((m) => m.conversationId === convId);
+        const last = convMsgs[convMsgs.length - 1];
+        return {
+          convId,
+          kind: 'dm' as const,
+          title: peer.displayName,
+          subtitle: `${peer.transportStatusLabel} · ${peer.approxRangeLabel}`,
+          photoUrl: peer.photoUrl,
+          peer,
+          lastText: last
+            ? last.type === 'text'
+              ? last.text
+              : `[${last.type.toUpperCase()}] ${last.mediaName || ''}`
+            : 'Encrypted offline P2P ready',
+          lastAt: last?.timestamp || peer.lastConnectedAt || peer.lastSeenAt,
+        };
+      });
+
+    const grpItems = groups.map((g) => {
+      const convId = `group:${g.groupId}`;
+      const convMsgs = messages.filter((m) => m.conversationId === convId);
+      const last = convMsgs[convMsgs.length - 1];
+      return {
+        convId,
+        kind: 'group' as const,
+        title: g.name,
+        subtitle: `${g.memberPeerIds.length} nearby devices`,
+        photoUrl: undefined,
+        group: g,
+        lastText: last
+          ? `${last.senderName}: ${last.type === 'text' ? last.text : `[${last.type}]`}`
+          : g.lastMessagePreview,
+        lastAt: last?.timestamp || g.lastMessageAt,
+      };
+    });
+
+    return [...dms, ...grpItems].sort((a, b) => b.lastAt - a.lastAt);
+  }, [visiblePeers, groups, messages]);
+
+  const activeConversation = useMemo(
+    () => conversationList.find((c) => c.convId === activeConvId) || null,
+    [conversationList, activeConvId]
+  );
+
+  const activeMessages = useMemo(
+    () =>
+      activeConvId
+        ? messages.filter((m) => m.conversationId === activeConvId)
+        : [],
+    [messages, activeConvId]
+  );
+
+  const getActiveTargetPeers = (): {
+    targetPeerIds: string[];
+    groupName?: string;
+    groupMemberIds?: string[];
+  } => {
+    if (!activeConversation) return { targetPeerIds: [] };
+    if (activeConversation.kind === 'dm') {
+      return { targetPeerIds: [activeConversation.peer.peerId] };
+    }
+    return {
+      targetPeerIds: activeConversation.group.memberPeerIds,
+      groupName: activeConversation.group.name,
+      groupMemberIds: activeConversation.group.memberPeerIds,
+    };
+  };
+
+  const handleSendText = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const text = draftText.trim();
+    if (!text || !activeConvId || !transportRef.current || sending) return;
+    const { targetPeerIds, groupName, groupMemberIds } = getActiveTargetPeers();
+    const activeConnectedCount = targetPeerIds.filter((id) =>
+      connectedPeers.some((p) => p.peerId === id)
+    ).length;
+
+    if (activeConnectedCount === 0) {
+      setBanner({
+        type: 'error',
+        text: 'Peer is currently disconnected. Reconnect first to send offline messages.',
+      });
+      return;
+    }
+
+    setSending(true);
+    setDraftText('');
+    setShowEmojiPicker(false);
+    try {
+      const msg = await transportRef.current.sendTextMessage({
+        targetPeerIds,
+        conversationId: activeConvId,
+        text,
+        groupName,
+        groupMemberIds,
+      });
+      setMessages((prev) => [...prev, msg]);
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to send offline message.',
+      });
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handlePickMediaOrFile = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+    kind: 'image' | 'file'
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !activeConvId || !transportRef.current) return;
+
+    if (file.size > MAX_NEARBY_FILE_BYTES) {
+      setBanner({
+        type: 'error',
+        text: `File exceeds ${formatBytes(MAX_NEARBY_FILE_BYTES)} local P2P transfer limit.`,
+      });
+      return;
+    }
+
+    const { targetPeerIds, groupName, groupMemberIds } = getActiveTargetPeers();
+    const hasConnectedTarget = targetPeerIds.some((id) =>
+      connectedPeers.some((p) => p.peerId === id)
+    );
+    if (!hasConnectedTarget) {
+      setBanner({
+        type: 'error',
+        text: 'Connect to the nearby peer before transferring images or files.',
+      });
+      return;
+    }
+
+    setSending(true);
+    try {
+      const dataUrl = await fileToDataUrl(file);
+      const isImg = kind === 'image' || file.type.startsWith('image/');
+      const msg = await transportRef.current.sendMediaMessage({
+        targetPeerIds,
+        conversationId: activeConvId,
+        msgType: isImg ? 'image' : 'file',
+        mediaName: file.name,
+        mediaMime: file.type || 'application/octet-stream',
+        mediaSize: file.size,
+        mediaDataUrl: dataUrl,
+        caption: '',
+        groupName,
+        groupMemberIds,
+      });
+      setMessages((prev) => [...prev, msg]);
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Offline file transfer failed.',
+      });
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const toggleVoiceRecording = async () => {
+    if (isRecordingVoice) {
+      voiceRecorderRef.current?.stop();
+      if (voiceTimerRef.current !== null) {
+        window.clearInterval(voiceTimerRef.current);
+        voiceTimerRef.current = null;
+      }
+      setIsRecordingVoice(false);
+      return;
+    }
+
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      setBanner({
+        type: 'error',
+        text: 'Voice recording is not supported in this browser environment.',
+      });
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const recorder = new MediaRecorder(stream);
+      voiceChunksRef.current = [];
+      let duration = 0;
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) voiceChunksRef.current.push(ev.data);
+      };
+
+      recorder.onstop = async () => {
+        stream.getTracks().forEach((tr) => tr.stop());
+        const blob = new Blob(voiceChunksRef.current, {
+          type: recorder.mimeType || 'audio/webm',
+        });
+        if (!activeConvId || !transportRef.current || blob.size === 0) return;
+
+        const { targetPeerIds, groupName, groupMemberIds } = getActiveTargetPeers();
+        setSending(true);
+        try {
+          const dataUrl = await fileToDataUrl(blob);
+          const msg = await transportRef.current.sendMediaMessage({
+            targetPeerIds,
+            conversationId: activeConvId,
+            msgType: 'voice',
+            mediaName: `voice_${Date.now()}.webm`,
+            mediaMime: blob.type || 'audio/webm',
+            mediaSize: blob.size,
+            mediaDataUrl: dataUrl,
+            audioDuration: Math.max(1, duration),
+            caption: '',
+            groupName,
+            groupMemberIds,
+          });
+          setMessages((prev) => [...prev, msg]);
+        } catch (err) {
+          setBanner({
+            type: 'error',
+            text: err instanceof Error ? err.message : 'Could not send voice note.',
+          });
+        } finally {
+          setSending(false);
+        }
+      };
+
+      voiceRecorderRef.current = recorder;
+      setVoiceSeconds(0);
+      setIsRecordingVoice(true);
+      recorder.start();
+      voiceTimerRef.current = window.setInterval(() => {
+        duration += 1;
+        setVoiceSeconds((prev) => prev + 1);
+      }, 1000);
+    } catch {
+      setBanner({
+        type: 'error',
+        text: 'Microphone permission was denied. Enable microphone access in settings to send voice notes.',
+      });
+      setIsRecordingVoice(false);
+    }
+  };
+
+  const handleCreateNearbyGroup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const title = newGroupName.trim();
+    if (!title || selectedGroupMemberIds.length === 0) return;
+    const grp: NearbyGroup = {
+      groupId: `ngrp_${Date.now()}`,
+      name: title,
+      memberPeerIds: selectedGroupMemberIds,
+      createdBy: myProfile.uid,
+      createdAt: Date.now(),
+      lastMessageAt: Date.now(),
+      lastMessagePreview: `Offline nearby group (${selectedGroupMemberIds.length} peers)`,
+    };
+    await saveNearbyGroup(grp);
+    setGroups((prev) => [grp, ...prev]);
+    setShowNewGroupModal(false);
+    setNewGroupName('');
+    setSelectedGroupMemberIds([]);
+    setActiveConvId(`group:${grp.groupId}`);
+    setSubTab('conversations');
+  };
+
+  const subTabs: Array<{ id: NearbySubTab; label: string; icon: React.ReactNode }> = [
+    { id: 'scan', label: t(language, 'nearbyScanTab'), icon: <Radio className="w-4 h-4" /> },
+    { id: 'connected', label: t(language, 'nearbyConnectedTab'), icon: <Wifi className="w-4 h-4" /> },
+    { id: 'conversations', label: t(language, 'nearbyConversationsTab'), icon: <MessageSquare className="w-4 h-4" /> },
+    { id: 'history', label: t(language, 'nearbyHistoryTab'), icon: <History className="w-4 h-4" /> },
+    { id: 'settings', label: t(language, 'nearbySettingsTab'), icon: <Settings className="w-4 h-4" /> },
+  ];
+
+  return (
+    <div className="flex-1 flex flex-col min-w-0 overflow-hidden bg-white dark:bg-[#0B141A]">
+      {/* WAQAS NEARBY CHAT Header */}
+      <header className="px-4 md:px-6 py-4 border-b border-slate-200 dark:border-slate-800 bg-emerald-50/40 dark:bg-[#111B21] shrink-0">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h1 className="font-display font-bold text-lg md:text-xl text-slate-900 dark:text-white">
+              {t(language, 'nearbyBrand')}
+            </h1>
+            <p className="text-xs text-emerald-700 dark:text-emerald-400">
+              {t(language, 'nearbyTagline')}
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
+              {settings.discoveryEnabled
+                ? settings.invisibleMode
+                  ? 'Discovery ON · Invisible'
+                  : 'Discovery ON · Offline Ready'
+                : 'Discovery OFF'}
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowQrModal(true)}
+              className="min-h-[40px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <QrCode className="w-4 h-4" />
+              <span>{t(language, 'pairOfflineQr')}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Sub-navigation tabs */}
+        <div className="mt-3 flex items-center gap-1.5 overflow-x-auto pb-0.5">
+          {subTabs.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setSubTab(item.id)}
+              className={`min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors ${
+                subTab === item.id
+                  ? 'bg-emerald-600 text-white'
+                  : 'bg-white dark:bg-[#0B141A] border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-emerald-50 dark:hover:bg-slate-800'
+              }`}
+            >
+              {item.icon}
+              <span>{item.label}</span>
+              {item.id === 'connected' && connectedPeers.length > 0 && (
+                <span className="tabular-nums opacity-90">({connectedPeers.length})</span>
+              )}
+              {item.id === 'scan' && incomingRequests.length > 0 && (
+                <span className="tabular-nums text-amber-200">({incomingRequests.length})</span>
+              )}
+            </button>
+          ))}
+        </div>
+      </header>
+
+      {/* Alert Banner */}
+      {banner && (
+        <div
+          className={`mx-4 md:mx-6 mt-3 px-4 py-3 rounded-xl border text-xs flex items-center justify-between gap-3 ${
+            banner.type === 'error'
+              ? 'border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300'
+              : banner.type === 'warn'
+                ? 'border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300'
+                : 'border-emerald-200 dark:border-emerald-900 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300'
+          }`}
+        >
+          <span>{banner.text}</span>
+          <button
+            type="button"
+            onClick={() => setBanner(null)}
+            className="min-w-[32px] min-h-[32px] flex items-center justify-center rounded-lg hover:bg-black/5"
+            aria-label="Dismiss"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Main Content Area */}
+      <div className="flex-1 overflow-y-auto p-4 md:p-6">
+        {/* TAB 1: SCAN NEARBY & NEARBY DEVICES */}
+        {subTab === 'scan' && (
+          <div className="max-w-5xl mx-auto grid grid-cols-1 lg:grid-cols-12 gap-6">
+            {/* Radar Scanner & Hardware Capabilities Column */}
+            <section className="lg:col-span-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111B21] p-5 space-y-5 h-fit">
+              <div className="text-center space-y-2">
+                <div className="relative w-44 h-44 mx-auto flex items-center justify-center">
+                  {/* Concentric Radar Rings */}
+                  <div
+                    className={`absolute inset-0 rounded-full border border-emerald-200 dark:border-emerald-900/70 ${
+                      isScanning ? 'animate-ping motion-reduce:animate-none opacity-40' : 'opacity-60'
+                    }`}
+                  />
+                  <div className="absolute inset-5 rounded-full border border-emerald-300/70 dark:border-emerald-800/70" />
+                  <div className="absolute inset-10 rounded-full border border-emerald-400/70 dark:border-emerald-700/70 bg-emerald-50/40 dark:bg-emerald-950/20" />
+                  {isScanning && (
+                    <div
+                      className="absolute inset-2 rounded-full animate-spin motion-reduce:animate-none"
+                      style={{
+                        background:
+                          'conic-gradient(from 0deg, rgba(16,185,129,0.28) 0deg, rgba(16,185,129,0) 75deg)',
+                      }}
+                    />
+                  )}
+                  <div className="relative z-10 w-16 h-16 rounded-full bg-emerald-600 text-white flex items-center justify-center shadow-lg shadow-emerald-600/20">
+                    <Radio className="w-7 h-7" />
+                  </div>
+                </div>
+
+                <h2 className="font-display text-base font-bold">
+                  {isScanning ? 'Scanning Nearby Devices...' : 'Nearby Radar Idle'}
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {capabilities?.platformLabel || 'Detecting local wireless radios...'}
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {!isScanning ? (
+                  <button
+                    type="button"
+                    onClick={handleStartScan}
+                    className="min-h-[44px] py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap"
+                  >
+                    <Radio className="w-4 h-4" />
+                    <span>{t(language, 'startScanning')}</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleStopScan}
+                    className="min-h-[44px] py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap"
+                  >
+                    <Square className="w-3.5 h-3.5" />
+                    <span>{t(language, 'stopScanning')}</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={handleRefreshDevices}
+                  className="min-h-[44px] py-2.5 px-4 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-emerald-50 dark:hover:bg-slate-800 text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap"
+                >
+                  <RefreshCw className="w-4 h-4" />
+                  <span>{t(language, 'refreshNearby')}</span>
+                </button>
+              </div>
+
+              <div className="space-y-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={handleBleScan}
+                  disabled={!capabilities?.supportsWebBluetooth}
+                  className="w-full min-h-[44px] py-2.5 px-4 rounded-xl border border-emerald-600 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 disabled:opacity-45 text-xs font-semibold flex items-center justify-center gap-2"
+                >
+                  <Bluetooth className="w-4 h-4" />
+                  <span>
+                    {capabilities?.supportsWebBluetooth
+                      ? t(language, 'scanBleDevice')
+                      : 'Web Bluetooth Unsupported on This Browser'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setShowQrModal(true)}
+                  className="w-full min-h-[44px] py-2.5 px-4 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-emerald-50/70 dark:hover:bg-slate-800 text-xs font-semibold flex items-center justify-center gap-2"
+                >
+                  <QrCode className="w-4 h-4 text-emerald-600" />
+                  <span>{t(language, 'pairOfflineQr')} (Android ↔ iPhone)</span>
+                </button>
+
+                {(capabilities?.permissions.bluetooth === 'denied' ||
+                  capabilities?.permissions.bluetooth === 'prompt') && (
+                  <button
+                    type="button"
+                    onClick={handleRequestPermissions}
+                    className="w-full min-h-[40px] py-2 px-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 text-amber-800 dark:text-amber-300 text-xs font-semibold"
+                  >
+                    Grant Wireless / Nearby Permissions
+                  </button>
+                )}
+              </div>
+
+              {/* Honest Platform Capability Breakdown */}
+              <div className="p-3.5 rounded-xl bg-emerald-50/40 dark:bg-[#0B141A] border border-slate-200 dark:border-slate-800 space-y-1.5 text-[11px] text-slate-600 dark:text-slate-400">
+                <p className="font-semibold text-slate-800 dark:text-slate-200">
+                  Real Transport & Range Status
+                </p>
+                <p>
+                  Android Native Nearby / Wi-Fi Direct:{' '}
+                  {capabilities?.supportsNativeNearbyConnections ? 'Active' : 'Requires Android Capacitor Build'}
+                </p>
+                <p>
+                  iPhone Multipeer / CoreBluetooth:{' '}
+                  {capabilities?.supportsNativeMultipeer ? 'Active' : 'Requires iOS Capacitor Build'}
+                </p>
+                <p>
+                  Offline Local Wi-Fi / Hotspot P2P:{' '}
+                  {capabilities?.supportsOfflineWebRtc ? 'Available (Zero Internet Needed)' : 'Unavailable'}
+                </p>
+                <p className="text-slate-500">
+                  Wireless range is physically limited (~10m Bluetooth, ~30–60m Wi-Fi P2P). No GPS tracking or Firebase relay is used.
+                </p>
+              </div>
+            </section>
+
+            {/* Incoming Requests + Real Discovered Devices Column */}
+            <section className="lg:col-span-7 space-y-4">
+              {incomingRequests.length > 0 && (
+                <div className="rounded-2xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50/60 dark:bg-emerald-950/20 p-4 space-y-3">
+                  <h3 className="text-sm font-bold text-emerald-900 dark:text-emerald-200">
+                    Incoming Connection Requests ({incomingRequests.length})
+                  </h3>
+                  <div className="space-y-2.5">
+                    {incomingRequests.map((req) => (
+                      <div
+                        key={req.requestId}
+                        className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111B21] flex flex-wrap items-center justify-between gap-3"
+                      >
+                        <div className="min-w-0">
+                          <p className="text-sm font-bold truncate">{req.peer.displayName}</p>
+                          <p className="text-xs text-slate-500 truncate">
+                            @{req.peer.username} · {req.peer.deviceName} · {req.peer.transportStatusLabel}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleRespondRequest(req, true)}
+                            className="min-h-[40px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
+                          >
+                            {t(language, 'accept')}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleRespondRequest(req, false)}
+                            className="min-h-[40px] px-4 py-2 rounded-xl border border-rose-200 dark:border-rose-900 text-rose-600 text-xs font-semibold"
+                          >
+                            {t(language, 'decline')}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleBlockPeer(req.peer)}
+                            className="min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300"
+                          >
+                            {t(language, 'blockPeer')}
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111B21] p-5 space-y-4">
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="font-display text-base font-bold">
+                    {t(language, 'nearbyDevicesTitle')} ({visiblePeers.length})
+                  </h2>
+                  <span className="text-xs text-slate-500 tabular-nums">
+                    {connectedPeers.length} connected
+                  </span>
+                </div>
+
+                {visiblePeers.length === 0 ? (
+                  <div className="py-10 px-4 text-center space-y-3 border border-dashed border-slate-200 dark:border-slate-800 rounded-xl">
+                    <WifiOff className="w-8 h-8 text-slate-400 mx-auto" />
+                    <p className="text-sm font-semibold">{t(language, 'noNearbyDevices')}</p>
+                    <p className="text-xs text-slate-500 max-w-md mx-auto leading-relaxed">
+                      WAQAS NEARBY CHAT only lists genuine discovered hardware peers—never simulated users. Tap <strong>Start Scanning</strong> on native Android/iOS, <strong>Scan BLE Device</strong> in supported Chromium browsers, or <strong>Offline QR / Hotspot Pair</strong> to link two nearby phones without internet.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    {visiblePeers.map((peer) => (
+                      <div
+                        key={peer.peerId}
+                        className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div className="w-11 h-11 rounded-full bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 font-bold flex items-center justify-center overflow-hidden shrink-0">
+                            {peer.photoUrl ? (
+                              <img
+                                src={peer.photoUrl}
+                                alt={peer.displayName}
+                                referrerPolicy="no-referrer"
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              peer.displayName.slice(0, 1).toUpperCase()
+                            )}
+                          </div>
+                          <div className="min-w-0">
+                            <p className="text-sm font-bold truncate">
+                              {peer.displayName}
+                            </p>
+                            <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                              @{peer.username} · {peer.deviceName}
+                            </p>
+                            <p className="text-[11px] text-emerald-700 dark:text-emerald-400 truncate mt-0.5">
+                              {peer.transportStatusLabel} · {peer.approxRangeLabel}
+                              {typeof peer.signalRssi === 'number' ? ` · ${peer.signalRssi} dBm` : ''}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          {peer.state === 'connected' ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setActiveConvId(`dm:${peer.peerId}`);
+                                setSubTab('conversations');
+                              }}
+                              className="min-h-[40px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
+                            >
+                              Open Chat
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => handleConnectPeer(peer)}
+                              className="min-h-[40px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
+                            >
+                              {peer.state === 'request-sent' ? 'Pending...' : t(language, 'connect')}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleBlockPeer(peer)}
+                            className="min-h-[40px] min-w-[40px] rounded-xl border border-slate-200 dark:border-slate-700 flex items-center justify-center text-slate-500 hover:text-rose-600"
+                            title={t(language, 'blockPeer')}
+                          >
+                            <Slash className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </section>
+          </div>
+        )}
+
+        {/* TAB 2: CONNECTED DEVICES */}
+        {subTab === 'connected' && (
+          <div className="max-w-4xl mx-auto space-y-4">
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111B21] p-5 space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h2 className="font-display text-base font-bold">
+                    {t(language, 'nearbyConnectedTab')}
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Manage active wireless peer-to-peer links, manual disconnect, and reconnection.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowNewGroupModal(true)}
+                  disabled={connectedPeers.length === 0}
+                  className="min-h-[40px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-45 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <Users className="w-4 h-4" />
+                  <span>{t(language, 'newNearbyGroup')}</span>
+                </button>
+              </div>
+
+              {visiblePeers.length === 0 ? (
+                <div className="py-10 text-center text-xs text-slate-500">
+                  No paired or connected nearby devices yet. Scan or pair via QR from the Scan Nearby tab.
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {visiblePeers.map((peer) => (
+                    <div
+                      key={peer.peerId}
+                      className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <p className="text-sm font-bold truncate">
+                          {peer.displayName} (@{peer.username})
+                        </p>
+                        <p className="text-xs text-slate-500 truncate">
+                          {peer.deviceName} · {peer.platform} · {peer.approxRangeLabel}
+                        </p>
+                        <p
+                          className={`text-xs font-semibold ${
+                            peer.state === 'connected'
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : peer.state === 'reconnecting'
+                                ? 'text-amber-600'
+                                : 'text-slate-500'
+                          }`}
+                        >
+                          {peer.transportStatusLabel}
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveConvId(`dm:${peer.peerId}`);
+                            setSubTab('conversations');
+                          }}
+                          className="min-h-[40px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold"
+                        >
+                          Chat
+                        </button>
+                        {peer.state === 'connected' ? (
+                          <button
+                            type="button"
+                            onClick={() => transportRef.current?.disconnectPeer(peer.peerId)}
+                            className="min-h-[40px] px-3.5 py-2 rounded-xl border border-rose-200 dark:border-rose-900 text-rose-600 text-xs font-semibold"
+                          >
+                            {t(language, 'disconnect')}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (peer.transport === 'webrtc-local-p2p') {
+                                setShowQrModal(true);
+                              } else {
+                                transportRef.current?.reconnectPeer(peer.peerId);
+                              }
+                            }}
+                            className="min-h-[40px] px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
+                          >
+                            {t(language, 'reconnect')}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* TAB 3: NEARBY CONVERSATIONS */}
+        {subTab === 'conversations' && (
+          <div className="max-w-6xl mx-auto h-[calc(100vh-240px)] min-h-[440px] rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111B21] flex overflow-hidden">
+            {/* Conversation List */}
+            <aside
+              className={`${
+                activeConvId ? 'hidden md:flex' : 'flex'
+              } flex-col w-full md:w-[300px] border-e border-slate-200 dark:border-slate-800 shrink-0`}
+            >
+              <div className="p-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+                <h2 className="text-sm font-bold">{t(language, 'nearbyConversationsTab')}</h2>
+                <button
+                  type="button"
+                  onClick={() => setShowNewGroupModal(true)}
+                  disabled={connectedPeers.length === 0}
+                  className="min-h-[36px] px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold disabled:opacity-45 flex items-center gap-1"
+                >
+                  <UserPlus className="w-3.5 h-3.5" />
+                  <span>Group</span>
+                </button>
+              </div>
+              <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+                {conversationList.length === 0 ? (
+                  <div className="p-6 text-center text-xs text-slate-500">
+                    {t(language, 'noNearbyConversations')}
+                  </div>
+                ) : (
+                  conversationList.map((conv) => (
+                    <button
+                      key={conv.convId}
+                      type="button"
+                      onClick={() => setActiveConvId(conv.convId)}
+                      className={`w-full p-3.5 text-left flex items-center gap-3 transition-colors ${
+                        activeConvId === conv.convId
+                          ? 'bg-emerald-50 dark:bg-emerald-950/40'
+                          : 'hover:bg-slate-50 dark:hover:bg-slate-900'
+                      }`}
+                    >
+                      <div className="w-10 h-10 rounded-full bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 font-bold flex items-center justify-center shrink-0 overflow-hidden">
+                        {conv.photoUrl ? (
+                          <img
+                            src={conv.photoUrl}
+                            alt={conv.title}
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-cover"
+                          />
+                        ) : conv.kind === 'group' ? (
+                          <Users className="w-4 h-4" />
+                        ) : (
+                          conv.title.slice(0, 1).toUpperCase()
+                        )}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <p className="text-sm font-semibold truncate">{conv.title}</p>
+                          <span className="text-[10px] text-slate-400 tabular-nums shrink-0">
+                            {formatMsgTime(conv.lastAt)}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-500 truncate">{conv.lastText}</p>
+                      </div>
+                    </button>
+                  ))
+                )}
+              </div>
+            </aside>
+
+            {/* Active Nearby Thread */}
+            {activeConversation ? (
+              <div className="flex-1 flex flex-col min-w-0 bg-[#F7FBF8] dark:bg-[#0B141A]">
+                {/* Thread Header */}
+                <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111B21] flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => setActiveConvId(null)}
+                      className="md:hidden min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center border border-slate-200 dark:border-slate-700 text-xs"
+                    >
+                      Back
+                    </button>
+                    <div className="min-w-0">
+                      <p className="text-sm font-bold truncate">{activeConversation.title}</p>
+                      <p className="text-[11px] text-emerald-700 dark:text-emerald-400 truncate">
+                        {activeConversation.subtitle}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {activeConversation.kind === 'dm' &&
+                      (activeConversation.peer.state === 'connected' ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            transportRef.current?.disconnectPeer(activeConversation.peer.peerId)
+                          }
+                          className="min-h-[36px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium"
+                        >
+                          {t(language, 'disconnect')}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setShowQrModal(true)}
+                          className="min-h-[36px] px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-semibold"
+                        >
+                          {t(language, 'reconnect')}
+                        </button>
+                      ))}
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await deleteNearbyConversationMessages(activeConversation.convId);
+                        setMessages((prev) =>
+                          prev.filter((m) => m.conversationId !== activeConversation.convId)
+                        );
+                      }}
+                      className="min-h-[36px] min-w-[36px] rounded-xl border border-slate-200 dark:border-slate-700 flex items-center justify-center text-slate-500 hover:text-rose-600"
+                      title="Clear local chat history"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+
+                {/* E2EE Banner */}
+                <div className="px-4 py-1.5 bg-emerald-50/70 dark:bg-[#111B21]/70 border-b border-slate-200/70 dark:border-slate-800 text-[11px] text-emerald-800 dark:text-emerald-400 flex items-center justify-center gap-1.5">
+                  <Lock className="w-3 h-3 shrink-0" />
+                  <span>Direct device-to-device offline messaging · Stored locally only · ECDH + AES-GCM encrypted</span>
+                </div>
+
+                {/* Messages */}
+                <div className="flex-1 overflow-y-auto p-4 space-y-3">
+                  {activeMessages.length === 0 ? (
+                    <div className="py-12 text-center text-xs text-slate-500">
+                      Send a text, emoji, photo, voice note, or file directly over your offline peer connection.
+                    </div>
+                  ) : (
+                    activeMessages.map((msg) => {
+                      const mine = msg.senderId === myProfile.uid;
+                      return (
+                        <div
+                          key={msg.id}
+                          className={`flex ${mine ? 'justify-end' : 'justify-start'}`}
+                        >
+                          <div
+                            className={`max-w-[82%] sm:max-w-[70%] rounded-2xl px-3.5 py-2.5 text-sm shadow-xs border ${
+                              mine
+                                ? 'bg-emerald-600 text-white border-emerald-600'
+                                : 'bg-white dark:bg-[#111B21] text-slate-900 dark:text-slate-100 border-slate-200 dark:border-slate-800'
+                            }`}
+                          >
+                            {!mine && activeConversation.kind === 'group' && (
+                              <p className="text-[11px] font-bold text-emerald-600 dark:text-emerald-400 mb-0.5">
+                                {msg.senderName}
+                              </p>
+                            )}
+
+                            {msg.type === 'image' && msg.mediaDataUrl && (
+                              <img
+                                src={msg.mediaDataUrl}
+                                alt={msg.mediaName || 'Offline image'}
+                                className="max-h-60 rounded-xl object-cover mb-1.5"
+                              />
+                            )}
+
+                            {msg.type === 'voice' && msg.mediaDataUrl && (
+                              <audio
+                                controls
+                                src={msg.mediaDataUrl}
+                                className="max-w-full h-9 mb-1"
+                              />
+                            )}
+
+                            {msg.type === 'file' && msg.mediaDataUrl && (
+                              <a
+                                href={msg.mediaDataUrl}
+                                download={msg.mediaName || 'nearby-file'}
+                                className={`flex items-center gap-2 p-2 rounded-xl border mb-1 ${
+                                  mine
+                                    ? 'border-white/25 bg-white/10 text-white'
+                                    : 'border-slate-200 dark:border-slate-700 bg-emerald-50/40 dark:bg-[#0B141A]'
+                                }`}
+                              >
+                                <FileText className="w-4 h-4 shrink-0" />
+                                <div className="min-w-0 flex-1">
+                                  <p className="text-xs font-semibold truncate">
+                                    {msg.mediaName || 'Shared File'}
+                                  </p>
+                                  <p className="text-[10px] opacity-80">
+                                    {formatBytes(msg.mediaSize)}
+                                  </p>
+                                </div>
+                                <Download className="w-4 h-4 shrink-0" />
+                              </a>
+                            )}
+
+                            {msg.text && (
+                              <p className="whitespace-pre-wrap break-words">{msg.text}</p>
+                            )}
+
+                            <div
+                              className={`mt-1 flex items-center justify-end gap-1 text-[10px] tabular-nums ${
+                                mine ? 'text-emerald-100' : 'text-slate-400'
+                              }`}
+                            >
+                              <span>{formatMsgTime(msg.timestamp)}</span>
+                              {mine && (
+                                <>
+                                  {msg.deliveryStatus === 'delivered' ? (
+                                    <CheckCheck className="w-3.5 h-3.5" />
+                                  ) : msg.deliveryStatus === 'sent' ? (
+                                    <Check className="w-3.5 h-3.5" />
+                                  ) : (
+                                    <span>· {msg.deliveryStatus}</span>
+                                  )}
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                  <div ref={messagesEndRef} />
+                </div>
+
+                {/* Quick Emoji Bar */}
+                {showEmojiPicker && (
+                  <div className="px-4 py-2 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111B21] flex items-center gap-1.5 overflow-x-auto">
+                    {QUICK_EMOJIS.map((em) => (
+                      <button
+                        key={em}
+                        type="button"
+                        onClick={() => setDraftText((prev) => `${prev}${em}`)}
+                        className="min-w-[36px] min-h-[36px] rounded-lg hover:bg-emerald-50 dark:hover:bg-slate-800 text-lg"
+                      >
+                        {em}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {/* Composer */}
+                <form
+                  onSubmit={handleSendText}
+                  className="p-3 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111B21] flex items-center gap-1.5"
+                >
+                  <input
+                    ref={mediaInputRef}
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => handlePickMediaOrFile(e, 'image')}
+                  />
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    className="hidden"
+                    onChange={(e) => handlePickMediaOrFile(e, 'file')}
+                  />
+
+                  <button
+                    type="button"
+                    onClick={() => setShowEmojiPicker((v) => !v)}
+                    className="min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center text-slate-500 hover:bg-emerald-50 dark:hover:bg-slate-800"
+                    title="Emoji"
+                  >
+                    <Smile className="w-5 h-5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => mediaInputRef.current?.click()}
+                    className="min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center text-slate-500 hover:bg-emerald-50 dark:hover:bg-slate-800"
+                    title="Share Image"
+                  >
+                    <ImageIcon className="w-5 h-5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center text-slate-500 hover:bg-emerald-50 dark:hover:bg-slate-800"
+                    title="Share File"
+                  >
+                    <Paperclip className="w-5 h-5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={toggleVoiceRecording}
+                    className={`min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center ${
+                      isRecordingVoice
+                        ? 'bg-rose-600 text-white'
+                        : 'text-slate-500 hover:bg-emerald-50 dark:hover:bg-slate-800'
+                    }`}
+                    title="Record Voice Note"
+                  >
+                    {isRecordingVoice ? <Square className="w-4 h-4" /> : <Mic className="w-5 h-5" />}
+                  </button>
+
+                  {isRecordingVoice ? (
+                    <div className="flex-1 px-3 py-2 rounded-xl bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300 text-xs font-semibold tabular-nums">
+                      Recording voice note ({voiceSeconds}s)... Tap stop to send
+                    </div>
+                  ) : (
+                    <input
+                      type="text"
+                      value={draftText}
+                      onChange={(e) => setDraftText(e.target.value)}
+                      placeholder={t(language, 'typeMessage')}
+                      className="flex-1 min-w-0 px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B141A] text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                    />
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={sending || !draftText.trim() || isRecordingVoice}
+                    className="min-w-[44px] min-h-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-45 text-white flex items-center justify-center"
+                    title={t(language, 'send')}
+                  >
+                    <Send className="w-4 h-4" />
+                  </button>
+                </form>
+              </div>
+            ) : (
+              <div className="hidden md:flex flex-1 flex-col items-center justify-center p-8 text-center bg-[#F7FBF8] dark:bg-[#0B141A]">
+                <MessageSquare className="w-10 h-10 text-emerald-600 mb-3" />
+                <p className="text-sm font-bold">{t(language, 'nearbyBrand')}</p>
+                <p className="text-xs text-slate-500 max-w-sm mt-1">
+                  Select a connected nearby conversation or pair a peer from Scan Nearby.
+                </p>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* TAB 4: CONNECTION HISTORY */}
+        {subTab === 'history' && (
+          <div className="max-w-4xl mx-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111B21] p-5 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h2 className="font-display text-base font-bold">
+                  {t(language, 'nearbyHistoryTab')}
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Local device log of real peer requests, connections, disconnections, and blocks.
+                </p>
+              </div>
+              {history.length > 0 && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await clearNearbyHistory();
+                    setHistory([]);
+                  }}
+                  className="min-h-[40px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold"
+                >
+                  Clear History
+                </button>
+              )}
+            </div>
+
+            {history.length === 0 ? (
+              <p className="py-10 text-center text-xs text-slate-500">
+                No nearby connection events recorded yet.
+              </p>
+            ) : (
+              <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                {history.map((item) => (
+                  <div
+                    key={item.id}
+                    className="py-3 flex items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold truncate">
+                        {item.deviceName} (@{item.username})
+                      </p>
+                      <p className="text-xs text-slate-500 truncate">
+                        {item.event} · {item.note}
+                      </p>
+                    </div>
+                    <span className="text-xs text-slate-400 tabular-nums shrink-0">
+                      {new Date(item.timestamp).toLocaleString()}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* TAB 5: NEARBY SETTINGS & PRIVACY */}
+        {subTab === 'settings' && (
+          <div className="max-w-3xl mx-auto space-y-4">
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111B21] p-5 space-y-4">
+              <h2 className="font-display text-base font-bold">
+                {t(language, 'nearbySettingsTab')}
+              </h2>
+
+              <div>
+                <label className="block text-xs font-semibold mb-1.5">
+                  Broadcast Device Name
+                </label>
+                <input
+                  type="text"
+                  maxLength={40}
+                  value={settings.deviceAlias}
+                  onChange={(e) => updateSettings({ deviceAlias: e.target.value })}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B141A] text-sm"
+                />
+              </div>
+
+              <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                <label className="py-3.5 flex items-center justify-between gap-4 cursor-pointer">
+                  <div>
+                    <p className="text-sm font-semibold">{t(language, 'discoveryToggle')}</p>
+                    <p className="text-xs text-slate-500">
+                      Turn Nearby scanning and peer discovery ON or OFF completely.
+                    </p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.discoveryEnabled}
+                    onChange={(e) => updateSettings({ discoveryEnabled: e.target.checked })}
+                    className="w-5 h-5 accent-emerald-600"
+                  />
+                </label>
+
+                <label className="py-3.5 flex items-center justify-between gap-4 cursor-pointer">
+                  <div>
+                    <p className="text-sm font-semibold flex items-center gap-1.5">
+                      <EyeOff className="w-4 h-4 text-slate-500" />
+                      <span>{t(language, 'invisibleToggle')}</span>
+                    </p>
+                    <p className="text-xs text-slate-500">
+                      Hide your device from nearby advertising while still allowing manual pairing.
+                    </p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.invisibleMode}
+                    onChange={(e) => updateSettings({ invisibleMode: e.target.checked })}
+                    className="w-5 h-5 accent-emerald-600"
+                  />
+                </label>
+
+                <label className="py-3.5 flex items-center justify-between gap-4 cursor-pointer">
+                  <div>
+                    <p className="text-sm font-semibold">{t(language, 'sharePhotoConsent')}</p>
+                    <p className="text-xs text-slate-500">
+                      Require your explicit permission before sending your profile photo to nearby peers. Phone numbers and emails are never shared.
+                    </p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.shareProfilePhoto}
+                    onChange={(e) => updateSettings({ shareProfilePhoto: e.target.checked })}
+                    className="w-5 h-5 accent-emerald-600"
+                  />
+                </label>
+
+                <label className="py-3.5 flex items-center justify-between gap-4 cursor-pointer">
+                  <div>
+                    <p className="text-sm font-semibold">{t(language, 'fastestTransportToggle')}</p>
+                    <p className="text-xs text-slate-500">
+                      Prefer Wi-Fi Direct / Nearby Connections / Multipeer for files & media; Bluetooth for discovery and fallback.
+                    </p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.autoSelectFastestTransport}
+                    onChange={(e) =>
+                      updateSettings({ autoSelectFastestTransport: e.target.checked })
+                    }
+                    className="w-5 h-5 accent-emerald-600"
+                  />
+                </label>
+              </div>
+            </div>
+
+            {/* Blocked Nearby Peers */}
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111B21] p-5 space-y-3">
+              <h3 className="text-sm font-bold flex items-center gap-2">
+                <ShieldAlert className="w-4 h-4 text-rose-500" />
+                <span>Blocked Nearby Peers ({settings.blockedPeerIds.length})</span>
+              </h3>
+              {settings.blockedPeerIds.length === 0 ? (
+                <p className="text-xs text-slate-500">No blocked nearby devices.</p>
+              ) : (
+                <div className="space-y-2">
+                  {settings.blockedPeerIds.map((pid) => {
+                    const p = peers.find((x) => x.peerId === pid);
+                    return (
+                      <div
+                        key={pid}
+                        className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2"
+                      >
+                        <span className="text-xs font-semibold truncate">
+                          {p ? `${p.displayName} (@${p.username})` : pid}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleUnblockPeer(pid)}
+                          className="min-h-[36px] px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold"
+                        >
+                          {t(language, 'unblockPeer')}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Range & Privacy Disclosure */}
+            <div className="rounded-2xl border border-emerald-200 dark:border-emerald-900 bg-emerald-50/50 dark:bg-[#111B21] p-5 space-y-2 text-xs text-slate-700 dark:text-slate-300">
+              <p className="font-bold flex items-center gap-2 text-emerald-800 dark:text-emerald-300">
+                <Shield className="w-4 h-4" />
+                <span>Range, Security & Privacy Policy</span>
+              </p>
+              <p>
+                1. Communication works strictly within physical wireless range (~10m Bluetooth, ~30–60m Wi-Fi Direct / Local Hotspot). Unlimited range is never claimed.
+              </p>
+              <p>
+                2. WAQAS NEARBY CHAT never tracks GPS coordinates, never reads or broadcasts your phone number or private email address, and never relays offline messages through Firebase or an internet server.
+              </p>
+              <p>
+                3. Private conversations use ECDH P-256 + AES-GCM-256 encryption and remain in your device&apos;s local IndexedDB storage.
+              </p>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Offline QR / Hotspot Pairing Modal */}
+      {showQrModal && transportRef.current && (
+        <OfflineQrPairingModal
+          onClose={() => setShowQrModal(false)}
+          onCreateOffer={() => transportRef.current!.createOfflineOffer()}
+          onCompleteAnswer={async (answerTok) => {
+            const peer = await transportRef.current!.completeOfflineAnswer(answerTok);
+            setActiveConvId(`dm:${peer.peerId}`);
+            setSubTab('conversations');
+            await refreshHistory();
+          }}
+          onAcceptOffer={async (offerTok) => {
+            const res = await transportRef.current!.acceptOfflineOfferToken(offerTok);
+            setActiveConvId(`dm:${res.peer.peerId}`);
+            setSubTab('conversations');
+            await refreshHistory();
+            return { answerToken: res.answerToken };
+          }}
+          onRejectOffer={async (parsed: OfflinePairingTokenPayload) => {
+            await appendNearbyHistory({
+              id: `hist_${Date.now()}_${parsed.identity.peerId}`,
+              peerId: parsed.identity.peerId,
+              deviceName: parsed.identity.deviceName,
+              username: parsed.identity.username,
+              transport: 'webrtc-local-p2p',
+              event: 'request-rejected',
+              note: 'Rejected offline QR pairing offer',
+              timestamp: Date.now(),
+            });
+            await refreshHistory();
+          }}
+        />
+      )}
+
+      {/* Nearby Group Creation Modal */}
+      {showNewGroupModal && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4">
+          <form
+            onSubmit={handleCreateNearbyGroup}
+            className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111B21] p-5 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-display text-base font-bold">
+                {t(language, 'newNearbyGroup')}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowNewGroupModal(false)}
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold mb-1.5">Group Name</label>
+              <input
+                type="text"
+                required
+                value={newGroupName}
+                onChange={(e) => setNewGroupName(e.target.value)}
+                placeholder="Field Team Nearby"
+                className="w-full px-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B141A] text-sm"
+              />
+            </div>
+            <div className="space-y-2 max-h-48 overflow-y-auto">
+              <p className="text-xs font-semibold">Select Connected Nearby Peers</p>
+              {connectedPeers.map((p) => {
+                const checked = selectedGroupMemberIds.includes(p.peerId);
+                return (
+                  <label
+                    key={p.peerId}
+                    className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 cursor-pointer"
+                  >
+                    <span className="text-xs font-medium truncate">
+                      {p.displayName} (@{p.username})
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={(e) =>
+                        setSelectedGroupMemberIds((prev) =>
+                          e.target.checked
+                            ? [...prev, p.peerId]
+                            : prev.filter((id) => id !== p.peerId)
+                        )
+                      }
+                      className="w-4 h-4 accent-emerald-600"
+                    />
+                  </label>
+                );
+              })}
+            </div>
+            <button
+              type="submit"
+              disabled={!newGroupName.trim() || selectedGroupMemberIds.length === 0}
+              className="w-full min-h-[44px] py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-45 text-white text-xs font-semibold"
+            >
+              Create Offline Nearby Group
+            </button>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+};
