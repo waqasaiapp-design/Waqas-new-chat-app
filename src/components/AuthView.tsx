@@ -23,6 +23,7 @@ import {
   Mail,
   Moon,
   Phone,
+  QrCode,
   RefreshCw,
   ShieldCheck,
   Sun,
@@ -30,6 +31,8 @@ import {
 import { t } from '../i18n/translations';
 import { activeFirebaseProjectId, auth } from '../lib/firebase';
 import { Language, ThemeMode } from '../types/chat';
+import { LinkExistingAccountModal } from './LinkExistingAccountModal';
+import { OfflineIndicator, PWAInstallButton } from './PWAControls';
 
 interface AuthViewProps {
   language: Language;
@@ -104,6 +107,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
   const [errorMsg, setErrorMsg] = useState('');
   const [infoMsg, setInfoMsg] = useState('');
   const [providerHelpNeeded, setProviderHelpNeeded] = useState<'email' | 'phone' | null>(null);
+  const [showLinkModal, setShowLinkModal] = useState(false);
 
   const recaptchaHostRef = useRef<HTMLDivElement | null>(null);
   const recaptchaVerifierRef = useRef<RecaptchaVerifier | null>(null);
@@ -610,6 +614,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
           </span>
         </div>
         <div className="flex items-center gap-2">
+          <PWAInstallButton compact />
           <button
             type="button"
             onClick={onToggleLanguage}
@@ -1160,8 +1165,39 @@ export const AuthView: React.FC<AuthViewProps> = ({
             </svg>
             <span>{t(language, 'googleMethod')}</span>
           </button>
+
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => {
+              clearAlerts();
+              setShowLinkModal(true);
+            }}
+            className="w-full py-2.5 px-4 rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/50 dark:bg-emerald-950/20 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 text-xs font-semibold transition-colors flex items-center justify-center gap-2"
+          >
+            <QrCode className="w-4 h-4" />
+            <span>{t(language, 'linkExistingAccount')}</span>
+          </button>
         </section>
       </main>
+
+      {showLinkModal && (
+        <LinkExistingAccountModal
+          onClose={() => setShowLinkModal(false)}
+          onApprovedReauthHint={(emailHint) => {
+            setShowLinkModal(false);
+            setTab('login');
+            if (!email && emailHint.includes('@')) {
+              setEmail(emailHint);
+            }
+            setInfoMsg(
+              `Main device approved linking! Sign in with ${emailHint} (or Google/Phone) to complete verified session activation on this device.`
+            );
+          }}
+        />
+      )}
+
+      <OfflineIndicator />
     </div>
   );
 };

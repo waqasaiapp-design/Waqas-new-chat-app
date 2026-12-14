@@ -1,4 +1,5 @@
-import { auth, ensureFreshVerifiedToken } from './firebase';
+import { getDownloadURL, ref, uploadBytesResumable } from 'firebase/storage';
+import { auth, ensureFreshVerifiedToken, storage } from './firebase';
 
 export const AVATAR_ALLOWED_MIME_TYPES = new Set([
   'image/jpeg',
@@ -71,6 +72,114 @@ export function uploadProfilePhoto(
   }
 
   return uploadMediaFile(file, file.name, onProgress, 'avatar');
+}
+
+const STATUS_ALLOWED_MIME_TYPES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'video/mp4',
+  'video/webm',
+  'video/quicktime',
+]);
+const STATUS_MAX_BYTES = 25 * 1024 * 1024; // 25 MB
+
+export function uploadStatusMedia(
+  file: File,
+  expectedUid: string,
+  onProgress?: (percent: number) => void
+): UploadTaskHandle {
+  const baseMime = (file.type || '').split(';')[0].trim().toLowerCase();
+  if (!STATUS_ALLOWED_MIME_TYPES.has(baseMime)) {
+    return {
+      promise: Promise.reject(
+        new MediaStorageError(
+          `Status media must be an image or MP4/WebM/QuickTime video (received ${baseMime || 'unknown'}).`
+        )
+      ),
+      cancel: () => {},
+    };
+  }
+  if (file.size <= 0 || file.size > STATUS_MAX_BYTES) {
+    return {
+      promise: Promise.reject(
+        new MediaStorageError('Status media file must be between 1 byte and 25 MB.')
+      ),
+      cancel: () => {},
+    };
+  }
+
+  let canceled = false;
+  let activeCancel: () => void = () => {};
+
+  const promise = (async (): Promise<UploadedMediaResult> => {
+    const user = auth.currentUser;
+    if (!user || user.uid !== expectedUid) {
+      throw new MediaStorageError('You must be signed in to upload a status.');
+    }
+    await ensureFreshVerifiedToken(user);
+
+    if (storage) {
+      const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80) || 'status';
+      const storageRef = ref(storage, `status_media/${expectedUid}/${Date.now()}_${safeName}`);
+      try {
+        const result = await new Promise<UploadedMediaResult>((resolve, reject) => {
+          const uploadTask = uploadBytesResumable(storageRef, file, {
+            contentType: baseMime,
+          });
+          activeCancel = () => uploadTask.cancel();
+          uploadTask.on(
+            'state_changed',
+            (snap) => {
+              if (snap.totalBytes > 0 && onProgress) {
+                onProgress(Math.round((snap.bytesTransferred / snap.totalBytes) * 100));
+              }
+            },
+            (err) => reject(err),
+            async () => {
+              try {
+                const url = await getDownloadURL(uploadTask.snapshot.ref);
+                resolve({
+                  mediaUrl: url,
+                  mediaName: file.name.slice(0, 255),
+                  mediaSize: file.size,
+                  mediaMime: baseMime,
+                });
+              } catch (err) {
+                reject(err);
+              }
+            }
+          );
+        });
+        return result;
+      } catch (err: unknown) {
+        if (canceled) throw new MediaStorageError('Upload canceled.');
+        const code = (err as { code?: string })?.code || '';
+        // Only fall back to signed Express media storage when Firebase Storage bucket/CORS is unavailable
+        if (
+          code === 'storage/unauthorized' ||
+          code === 'storage/canceled' ||
+          code === 'storage/quota-exceeded'
+        ) {
+          throw err;
+        }
+        console.warn('Firebase Storage status upload fell back to signed Express storage:', err);
+      }
+    }
+
+    const fallbackHandle = uploadMediaFile(file, file.name, onProgress, 'chat');
+    activeCancel = fallbackHandle.cancel;
+    return fallbackHandle.promise;
+  })();
+
+  return {
+    promise,
+    cancel: () => {
+      canceled = true;
+      activeCancel();
+    },
+  };
 }
 
 export function uploadMediaFile(

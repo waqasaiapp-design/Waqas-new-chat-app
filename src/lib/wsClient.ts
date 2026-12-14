@@ -2,6 +2,7 @@ import {
   PresenceConnectionState,
   UserPresenceSnapshot,
 } from '../types/chat';
+import { getOrCreateLocalDeviceId } from './deviceService';
 import { auth } from './firebase';
 
 export type WsEventHandler = (event: Record<string, unknown>) => void;
@@ -360,6 +361,7 @@ class WaqasWsClient {
             type: 'auth',
             token,
             sessionId: this.sessionId,
+            deviceId: getOrCreateLocalDeviceId(),
             activity: this.computeLocalActivity(),
             platform: detectPlatform(),
           })
@@ -412,13 +414,18 @@ class WaqasWsClient {
         }
       };
 
-      socket.onclose = () => {
+      socket.onclose = (evt) => {
         if (this.ws === socket) {
           this.ws = null;
         }
         if (this.heartbeatTimer) {
           window.clearInterval(this.heartbeatTimer);
           this.heartbeatTimer = null;
+        }
+        if (evt.code === 4009) {
+          this.disposed = true;
+          this.setConnectionState('disconnected');
+          return;
         }
         if (!this.disposed && this.activeUid) {
           this.scheduleReconnect();

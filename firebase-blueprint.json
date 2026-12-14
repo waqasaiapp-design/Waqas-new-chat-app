@@ -21,6 +21,9 @@
         "privacyOnline": { "type": "string", "enum": ["everyone", "contacts", "nobody"] },
         "privacyReadReceipts": { "type": "boolean" },
         "privacyStatus": { "type": "string", "enum": ["contacts", "everyone"] },
+        "statusPrivacyMode": { "type": "string", "enum": ["contacts", "except", "only", "everyone"] },
+        "statusExcludedUids": { "type": "array" },
+        "statusIncludedUids": { "type": "array" },
         "allowEmailLookup": { "type": "boolean" },
         "allowPhoneLookup": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
@@ -215,9 +218,13 @@
         "type": { "type": "string", "enum": ["text", "image", "video"] },
         "text": { "type": "string", "maxLength": 700 },
         "bgColor": { "type": "string", "maxLength": 32 },
+        "fontStyle": { "type": "string", "enum": ["sans", "serif", "mono"] },
         "mediaUrl": { "type": "string", "maxLength": 1000 },
         "caption": { "type": "string", "maxLength": 300 },
         "privacy": { "type": "string", "enum": ["contacts", "everyone"] },
+        "privacyMode": { "type": "string", "enum": ["contacts", "except", "only", "everyone"] },
+        "excludedUids": { "type": "array" },
+        "includedUids": { "type": "array" },
         "createdAt": { "type": "string", "format": "date-time" },
         "expiresAtMs": { "type": "number" }
       },
@@ -283,12 +290,32 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["inviteCode", "convId", "title", "photoUrl", "createdBy", "enabled", "createdAt"]
+    },
+    "LinkedDevice": {
+      "title": "LinkedDevice",
+      "description": "Authorized device registered to a user account with revocation support.",
+      "type": "object",
+      "properties": {
+        "deviceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "deviceName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "osType": { "type": "string", "enum": ["Android", "iPhone", "Web"] },
+        "browserName": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "status": { "type": "string", "enum": ["active", "revoked"] },
+        "isPrimary": { "type": "boolean" },
+        "linkedAt": { "type": "string", "format": "date-time" },
+        "lastActiveAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["deviceId", "deviceName", "osType", "browserName", "status", "linkedAt", "lastActiveAt"]
     }
   },
   "firestore": {
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
       "description": "Public discoverable profiles."
+    },
+    "/users/{userId}/linkedDevices/{deviceId}": {
+      "schema": { "$ref": "#/entities/LinkedDevice" },
+      "description": "Owner-only linked devices registry and revocation state."
     },
     "/users/{userId}/private/{docId}": {
       "schema": { "$ref": "#/entities/UserPrivateInfo" },

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signOut, User } from 'firebase/auth';
 import {
   Activity,
@@ -11,8 +11,10 @@ import {
   Radio,
   Search,
   Settings,
+  ShieldAlert,
   Users,
   Wifi,
+  X,
 } from 'lucide-react';
 import { AuthView } from './components/AuthView';
 import { ActiveCallSession, CallOverlay } from './components/CallOverlay';
@@ -29,6 +31,7 @@ import { NearbyChatPanel } from './components/NearbyChatPanel';
 import { OnlineStatusPanel } from './components/OnlineStatusPanel';
 import { PinLockOverlay } from './components/PinLockOverlay';
 import { ProfileSetupView } from './components/ProfileSetupView';
+import { OfflineIndicator, PWAInstallButton } from './components/PWAControls';
 import { SettingsPanel, SettingsSection } from './components/SettingsPanel';
 import { UpdatesPanel } from './components/UpdatesPanel';
 import { t } from './i18n/translations';
@@ -38,9 +41,11 @@ import {
   fetchAllowedContactViewerMap,
   getMyPrivateInfo,
   getMyProfile,
+  registerOrTouchCurrentDevice,
   startDirectConversation,
   subscribeContacts,
   subscribeInbox,
+  subscribeLinkedDevices,
   subscribeUserProfile,
   syncAllowedViewersFromContacts,
   updatePrivatePreferences,
@@ -48,6 +53,7 @@ import {
   updateUserProfile,
 } from './lib/chatService';
 import { ensureIdentityKeyPair } from './lib/crypto';
+import { getCurrentDeviceMeta, MAX_LINKED_DEVICES } from './lib/deviceService';
 import {
   auth,
   ensureFreshVerifiedToken,
@@ -117,6 +123,8 @@ export default function App() {
     members: ConversationMember[];
   } | null>(null);
   const [activeCall, setActiveCall] = useState<ActiveCallSession | null>(null);
+  const [securityAlert, setSecurityAlert] = useState('');
+  const handleSafeSignOutRef = useRef<() => Promise<void>>(async () => {});
 
   // Sync HTML dir/lang and dark class
   useEffect(() => {
@@ -193,6 +201,10 @@ export default function App() {
   }, [myProfile?.uid]);
 
   useEffect(() => {
+    handleSafeSignOutRef.current = handleSafeSignOut;
+  }, [handleSafeSignOut]);
+
+  useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (user) => {
       setFirebaseUser(user);
       setAuthReady(true);
@@ -209,10 +221,36 @@ export default function App() {
     return unsub;
   }, [loadAccountDocs]);
 
-  // Connect real-time Presence Service, WebSocket, Inbox, and Contacts once profile is ready
+  // Connect real-time Presence Service, Device Tracking, WebSocket, Inbox, and Contacts once profile is ready
   useEffect(() => {
     if (!myProfile) return;
     presenceService.start(myProfile.uid);
+
+    let cancelled = false;
+    let wasRegisteredOnThisDevice = false;
+    const deviceMeta = getCurrentDeviceMeta();
+
+    registerOrTouchCurrentDevice(myProfile.uid, deviceMeta, MAX_LINKED_DEVICES).then((res) => {
+      if (cancelled) return;
+      if (res.status === 'revoked') {
+        handleSafeSignOutRef.current().catch(() => {});
+        return;
+      }
+      if (res.status === 'limit_reached') {
+        setProfileLoadError(
+          `Maximum ${MAX_LINKED_DEVICES} linked devices active on this account. Remove an older device from Settings → Linked Devices on your main phone before signing in on this browser.`
+        );
+        return;
+      }
+      wasRegisteredOnThisDevice = true;
+    });
+
+    const unsubDevices = subscribeLinkedDevices(myProfile.uid, (devices) => {
+      const mine = devices.find((d) => d.deviceId === deviceMeta.deviceId);
+      if (mine?.status === 'revoked' || (wasRegisteredOnThisDevice && !mine)) {
+        handleSafeSignOutRef.current().catch(() => {});
+      }
+    });
 
     let lastSyncedConnected = false;
     const unsubPresence = presenceService.subscribe(() => {
@@ -233,6 +271,10 @@ export default function App() {
     });
 
     const unsubWs = wsClient.subscribe((evt) => {
+      if (evt.type === 'device:revoked' && (!evt.deviceId || evt.deviceId === deviceMeta.deviceId)) {
+        handleSafeSignOutRef.current().catch(() => {});
+        return;
+      }
       if (evt.type === 'call:invite' && typeof evt.callId === 'string') {
         setActiveCall({
           callId: evt.callId,
@@ -253,20 +295,26 @@ export default function App() {
             body: String(evt.callerName || 'WAQAS CHAT'),
           });
         }
-      } else if (
-        evt.type === 'notify:event' &&
-        'Notification' in window &&
-        Notification.permission === 'granted' &&
-        document.hidden &&
-        privateInfo?.notifyMessages !== false
-      ) {
-        new Notification(String(evt.title || 'WAQAS CHAT'), {
-          body: String(evt.body || 'New message'),
-        });
+      } else if (evt.type === 'notify:event') {
+        if (evt.kind === 'device_linked') {
+          setSecurityAlert(String(evt.body || 'A new device was linked to your WAQAS CHAT account.'));
+        }
+        if (
+          'Notification' in window &&
+          Notification.permission === 'granted' &&
+          document.hidden &&
+          privateInfo?.notifyMessages !== false
+        ) {
+          new Notification(String(evt.title || 'WAQAS CHAT'), {
+            body: String(evt.body || 'New message'),
+          });
+        }
       }
     });
 
     return () => {
+      cancelled = true;
+      unsubDevices();
       unsubPresence();
       unsubInbox();
       unsubContacts();
@@ -594,6 +642,7 @@ export default function App() {
                       </p>
                     </div>
                     <div className="flex items-center gap-1">
+                      <PWAInstallButton compact />
                       <button
                         type="button"
                         onClick={() => setShowJoinGroup(true)}
@@ -799,7 +848,20 @@ export default function App() {
             <NearbyChatPanel myProfile={myProfile} language={language} />
           )}
 
-          {activeTab === 'updates' && <UpdatesPanel myProfile={myProfile} language={language} />}
+          {activeTab === 'updates' && (
+            <UpdatesPanel
+              myProfile={myProfile}
+              contacts={contacts}
+              language={language}
+              onOpenChatConv={(convId) => {
+                setSelectedConvId(convId);
+                setActiveTab('chats');
+              }}
+              onProfileUpdated={async () => {
+                if (firebaseUser) await loadAccountDocs(firebaseUser);
+              }}
+            />
+          )}
 
           {activeTab === 'calls' && (
             <CallsPanel
@@ -907,6 +969,37 @@ export default function App() {
             onClose={() => setActiveCall(null)}
           />
         )}
+
+        {securityAlert && (
+          <div className="fixed top-4 right-4 z-50 max-w-sm rounded-2xl bg-amber-50 dark:bg-[#111B21] border border-amber-300 dark:border-amber-800 p-3.5 shadow-xl flex items-start gap-2.5 text-xs">
+            <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+            <div className="flex-1 space-y-1">
+              <p className="font-semibold text-amber-900 dark:text-amber-300">Security Notice</p>
+              <p className="text-slate-700 dark:text-slate-300">{securityAlert}</p>
+              <button
+                type="button"
+                onClick={() => {
+                  setSecurityAlert('');
+                  setSettingsInitialSection('linkedDevices');
+                  setActiveTab('settings');
+                }}
+                className="text-emerald-700 dark:text-emerald-400 font-semibold underline"
+              >
+                Review Linked Devices
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSecurityAlert('')}
+              aria-label="Dismiss security alert"
+              className="p-1 text-slate-400 hover:text-slate-600"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        <OfflineIndicator />
       </div>
     </ErrorBoundary>
   );

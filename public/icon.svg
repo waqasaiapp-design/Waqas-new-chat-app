@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="waqas-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B685C" />
+      <stop offset="55%" stop-color="#128C7E" />
+      <stop offset="100%" stop-color="#19A674" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#waqas-grad)" />
+  <path
+    d="M256 108c-79.5 0-144 62.7-144 140 0 28.4 8.7 54.9 23.8 77.1l-22.4 76.1 78.6-20.6c20.2 10.6 43.2 16.4 64 16.4 79.5 0 144-62.7 144-140S335.5 108 256 108zm0 28c64.1 0 116 50.2 116 112s-51.9 112-116 112c-20.4 0-39.6-5.2-56.2-14.3l-9.2-5-46.8 12.2 13.3-45.2-6-9c-13.3-19.8-21.1-43.3-21.1-68.7 0-61.8 51.9-112 116-112z"
+    fill="#ffffff"
+  />
+  <path
+    d="M194 205l26 84 36-56 36 56 26-84"
+    fill="none"
+    stroke="#ffffff"
+    stroke-width="26"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+</svg>

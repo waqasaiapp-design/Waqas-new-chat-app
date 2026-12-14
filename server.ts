@@ -13,7 +13,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 
 dotenv.config();
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const ROOT_DIR = process.cwd();
 const UPLOADS_DIR = path.resolve(ROOT_DIR, 'uploads');
 
@@ -203,6 +203,80 @@ function getHashedResetKey(ip: string, email: string): { key: string; hashPrefix
   const normalized = email.toLowerCase().trim();
   const hash = crypto.createHash('sha256').update(normalized).digest('hex');
   return { key: `${ip}:${hash}`, hashPrefix: hash.slice(0, 12) };
+}
+
+interface DevicePairingSession {
+  pairId: string;
+  nonce: string;
+  deviceName: string;
+  osType: 'Android' | 'iPhone' | 'Web';
+  browserName: string;
+  status: 'pending' | 'approved' | 'rejected' | 'consumed';
+  createdAtMs: number;
+  expiresAtMs: number;
+  approvedUid?: string;
+  approvedDeviceId?: string;
+  approvedEmailHint?: string;
+  customToken?: string | null;
+  customTokenMode?: 'custom_token' | 'owner_reauth_required';
+}
+
+const DEVICE_PAIRING_TTL_MS = 120 * 1000; // 2-minute strict single-use expiry
+const devicePairingSessions = new Map<string, DevicePairingSession>();
+// uid -> Map<deviceId, revokedAtMs>
+const revokedDevicesByUid = new Map<string, Map<string, number>>();
+
+function pruneExpiredPairingSessions(): void {
+  const now = Date.now();
+  for (const [id, sess] of devicePairingSessions.entries()) {
+    if (sess.expiresAtMs + 60 * 1000 < now) {
+      devicePairingSessions.delete(id);
+    }
+  }
+}
+
+function timingSafeMatch(aStr: string, bStr: string): boolean {
+  if (!aStr || !bStr) return false;
+  const a = Buffer.from(aStr, 'utf8');
+  const b = Buffer.from(bStr, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function detectDeviceMeta(uaRaw: string, requestedOs?: unknown, requestedName?: unknown): {
+  deviceName: string;
+  osType: 'Android' | 'iPhone' | 'Web';
+  browserName: string;
+} {
+  const ua = (uaRaw || '').toLowerCase();
+  const osType: 'Android' | 'iPhone' | 'Web' =
+    requestedOs === 'Android' || requestedOs === 'iPhone' || requestedOs === 'Web'
+      ? requestedOs
+      : /iphone|ipad|ipod/.test(ua)
+        ? 'iPhone'
+        : /android/.test(ua)
+          ? 'Android'
+          : 'Web';
+  const browserName = /edg\//.test(ua)
+    ? 'Edge'
+    : /chrome|crios/.test(ua)
+      ? 'Chrome'
+      : /safari/.test(ua) && !/chrome/.test(ua)
+        ? 'Safari'
+        : /firefox|fxios/.test(ua)
+          ? 'Firefox'
+          : 'Browser';
+  const fallbackName =
+    osType === 'iPhone'
+      ? `iPhone (${browserName})`
+      : osType === 'Android'
+        ? `Android (${browserName})`
+        : `${browserName} Desktop`;
+  const cleanName =
+    typeof requestedName === 'string' && requestedName.trim()
+      ? requestedName.trim().slice(0, 64)
+      : fallbackName;
+  return { deviceName: cleanName, osType, browserName };
 }
 
 async function startServer(): Promise<void> {
@@ -507,6 +581,230 @@ async function startServer(): Promise<void> {
     res.sendFile(resolvedPath);
   });
 
+  const pairingCreateLimiter = rateLimit({
+    windowMs: 5 * 60 * 1000,
+    max: 30,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Too many device pairing QR requests. Please wait a few minutes.' },
+  });
+
+  // New device requests a single-use short-lived QR pairing token (no secrets or user info)
+  app.post('/api/devices/pairing/create', pairingCreateLimiter, (req, res) => {
+    pruneExpiredPairingSessions();
+    const { deviceName, osType, browserName } = detectDeviceMeta(
+      req.headers['user-agent'] || '',
+      req.body?.osType,
+      req.body?.deviceName
+    );
+    const pairId = crypto.randomBytes(12).toString('base64url');
+    const nonce = crypto.randomBytes(18).toString('base64url');
+    const now = Date.now();
+    const session: DevicePairingSession = {
+      pairId,
+      nonce,
+      deviceName,
+      osType,
+      browserName,
+      status: 'pending',
+      createdAtMs: now,
+      expiresAtMs: now + DEVICE_PAIRING_TTL_MS,
+    };
+    devicePairingSessions.set(pairId, session);
+    res.status(201).json({
+      pairId,
+      nonce,
+      deviceName,
+      osType,
+      expiresAtMs: session.expiresAtMs,
+    });
+  });
+
+  // Main phone inspects scanned QR pairing request before owner confirms
+  app.get('/api/devices/pairing/inspect/:pairId', requireFirebaseAuth, (req, res) => {
+    pruneExpiredPairingSessions();
+    const pairId = String(req.params.pairId || '').trim();
+    const nonce = typeof req.query.nonce === 'string' ? req.query.nonce.trim() : '';
+    const session = devicePairingSessions.get(pairId);
+    if (!session || !timingSafeMatch(session.nonce, nonce)) {
+      res.status(404).json({ error: 'QR code is invalid or no longer active.' });
+      return;
+    }
+    if (Date.now() > session.expiresAtMs) {
+      devicePairingSessions.delete(pairId);
+      res.status(410).json({ error: 'QR code has expired. Generate a fresh QR code on the new device.' });
+      return;
+    }
+    if (session.status !== 'pending') {
+      res.status(409).json({ error: 'This QR code has already been used.' });
+      return;
+    }
+    res.json({
+      pairId: session.pairId,
+      deviceName: session.deviceName,
+      osType: session.osType,
+      browserName: session.browserName,
+      expiresAtMs: session.expiresAtMs,
+      status: session.status,
+    });
+  });
+
+  // Main phone approves or rejects linking after biometric/PIN confirmation
+  app.post('/api/devices/pairing/approve', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
+    pruneExpiredPairingSessions();
+    const { pairId, nonce, deviceId, action } = req.body || {};
+    if (typeof pairId !== 'string' || typeof nonce !== 'string') {
+      res.status(400).json({ error: 'Invalid pairing approval payload.' });
+      return;
+    }
+    const session = devicePairingSessions.get(pairId.trim());
+    if (!session || !timingSafeMatch(session.nonce, nonce.trim())) {
+      res.status(404).json({ error: 'QR pairing session not found or nonce mismatch.' });
+      return;
+    }
+    if (Date.now() > session.expiresAtMs) {
+      devicePairingSessions.delete(pairId);
+      res.status(410).json({ error: 'QR code expired before approval.' });
+      return;
+    }
+    if (session.status !== 'pending') {
+      res.status(409).json({ error: 'QR code has already been processed.' });
+      return;
+    }
+
+    if (action === 'reject') {
+      session.status = 'rejected';
+      res.json({ ok: true, status: 'rejected' });
+      return;
+    }
+
+    const uid = req.authUid!;
+    const cleanDeviceId =
+      typeof deviceId === 'string' && /^[a-zA-Z0-9_-]{6,64}$/.test(deviceId)
+        ? deviceId
+        : `dev_${crypto.randomUUID().slice(0, 12)}`;
+
+    let customToken: string | null = null;
+    let customTokenMode: 'custom_token' | 'owner_reauth_required' = 'owner_reauth_required';
+
+    if (process.env.ENABLE_CUSTOM_TOKEN_LINKING === 'true') {
+      try {
+        customToken = await adminAuth.createCustomToken(uid, {
+          linkedDeviceId: cleanDeviceId,
+        });
+        customTokenMode = 'custom_token';
+      } catch (err) {
+        console.warn('[WAQAS LINKED DEVICES] Custom token creation unavailable (IAM SignBlob not configured):', err);
+      }
+    }
+
+    session.status = 'approved';
+    session.approvedUid = uid;
+    session.approvedDeviceId = cleanDeviceId;
+    session.approvedEmailHint = req.authEmail ? req.authEmail.replace(/(^.).*(@.*$)/, '$1***$2') : '';
+    session.customToken = customToken;
+    session.customTokenMode = customTokenMode;
+
+    // Broadcast real-time security notification to owner's active sessions
+    sendToUid(uid, {
+      type: 'notify:event',
+      kind: 'device_linked',
+      title: 'Security Alert: New Device Linked',
+      body: `${session.deviceName} (${session.osType}) was approved for your WAQAS CHAT account.`,
+    });
+
+    res.json({
+      ok: true,
+      status: 'approved',
+      deviceId: cleanDeviceId,
+      deviceName: session.deviceName,
+      osType: session.osType,
+      browserName: session.browserName,
+      customTokenMode,
+    });
+  });
+
+  // New device polls once-per-2s until main phone approves/rejects, burning token after claim
+  app.get('/api/devices/pairing/status/:pairId', (req, res) => {
+    pruneExpiredPairingSessions();
+    const pairId = String(req.params.pairId || '').trim();
+    const nonce = typeof req.query.nonce === 'string' ? req.query.nonce.trim() : '';
+    const session = devicePairingSessions.get(pairId);
+    if (!session || !timingSafeMatch(session.nonce, nonce)) {
+      res.status(404).json({ status: 'expired', error: 'Pairing session not found.' });
+      return;
+    }
+    if (Date.now() > session.expiresAtMs && session.status === 'pending') {
+      devicePairingSessions.delete(pairId);
+      res.json({ status: 'expired' });
+      return;
+    }
+    if (session.status === 'pending') {
+      res.json({ status: 'pending', expiresAtMs: session.expiresAtMs });
+      return;
+    }
+    if (session.status === 'rejected') {
+      devicePairingSessions.delete(pairId);
+      res.json({ status: 'rejected' });
+      return;
+    }
+    if (session.status === 'approved') {
+      const payload = {
+        status: 'approved',
+        deviceId: session.approvedDeviceId,
+        deviceName: session.deviceName,
+        osType: session.osType,
+        approvedUid: session.approvedUid,
+        approvedEmailHint: session.approvedEmailHint || '',
+        customToken: session.customToken || null,
+        customTokenMode: session.customTokenMode || 'owner_reauth_required',
+      };
+      // Single-use guarantee: consume & burn immediately upon retrieval
+      session.status = 'consumed';
+      session.customToken = null;
+      devicePairingSessions.delete(pairId);
+      res.json(payload);
+      return;
+    }
+    res.status(410).json({ status: 'expired' });
+  });
+
+  // Owner revokes a linked device immediately (kicks active WebSocket sessions)
+  app.post('/api/devices/revoke', requireFirebaseAuth, (req: AuthenticatedRequest, res) => {
+    const uid = req.authUid!;
+    const { deviceId } = req.body || {};
+    if (typeof deviceId !== 'string' || !/^[a-zA-Z0-9_-]{6,64}$/.test(deviceId)) {
+      res.status(400).json({ error: 'Invalid deviceId.' });
+      return;
+    }
+    let map = revokedDevicesByUid.get(uid);
+    if (!map) {
+      map = new Map<string, number>();
+      revokedDevicesByUid.set(uid, map);
+    }
+    map.set(deviceId, Date.now());
+
+    const sessions = userSessions.get(uid);
+    let closedCount = 0;
+    if (sessions) {
+      for (const s of Array.from(sessions.values())) {
+        if (s.deviceId === deviceId || s.sessionId === deviceId) {
+          try {
+            if (s.ws.readyState === WebSocket.OPEN) {
+              s.ws.send(JSON.stringify({ type: 'device:revoked', deviceId }));
+              s.ws.close(4009, 'Device removed by account owner');
+            }
+          } catch {
+            // ignore
+          }
+          detachSession(uid, s.sessionId, s.ws);
+          closedCount += 1;
+        }
+      }
+    }
+    res.json({ ok: true, revokedDeviceId: deviceId, disconnectedSockets: closedCount });
+  });
+
   const server = http.createServer(app);
 
   // Real-time WebSocket server for WebRTC signaling, typing indicators, and multi-device presence
@@ -517,6 +815,7 @@ async function startServer(): Promise<void> {
     ws: WebSocket;
     uid: string;
     sessionId: string;
+    deviceId: string;
     activity: ServerPresenceActivity;
     platform: string;
     connectedAtMs: number;
@@ -734,6 +1033,16 @@ async function startServer(): Promise<void> {
             typeof data.sessionId === 'string' && /^[a-zA-Z0-9_-]{4,64}$/.test(data.sessionId)
               ? data.sessionId
               : crypto.randomUUID();
+          const boundDeviceId =
+            typeof data.deviceId === 'string' && /^[a-zA-Z0-9_-]{4,64}$/.test(data.deviceId)
+              ? data.deviceId
+              : boundSessionId;
+          const revokedAt = revokedDevicesByUid.get(authedUid)?.get(boundDeviceId);
+          if (revokedAt) {
+            ws.send(JSON.stringify({ type: 'device:revoked', deviceId: boundDeviceId }));
+            ws.close(4009, 'Device access has been revoked');
+            return;
+          }
           const activity: ServerPresenceActivity =
             data.activity === 'online' ? 'online' : 'active';
           const platform =
@@ -760,6 +1069,7 @@ async function startServer(): Promise<void> {
             ws,
             uid: authedUid,
             sessionId: boundSessionId,
+            deviceId: boundDeviceId,
             activity,
             platform,
             connectedAtMs: now,
@@ -924,8 +1234,68 @@ async function startServer(): Promise<void> {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(ROOT_DIR, 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
+
+    // Explicit PWA manifest handler (never allow SPA fallback HTML)
+    app.get(['/manifest.webmanifest', '/manifest.json'], (_req, res) => {
+      const manifestPath = path.join(distDir, 'manifest.webmanifest');
+      if (!fs.existsSync(manifestPath)) {
+        res.status(404).json({ error: 'Web App Manifest not found.' });
+        return;
+      }
+      res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+      res.sendFile(manifestPath);
+    });
+
+    // Explicit Service Worker handlers (always fresh, proper JS MIME, scope '/')
+    app.get(['/sw.js', '/registerSW.js'], (req, res) => {
+      const fileName = path.basename(req.path);
+      const swPath = path.join(distDir, fileName);
+      if (!fs.existsSync(swPath)) {
+        res.status(404).type('application/javascript').send('// Service worker not built');
+        return;
+      }
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Service-Worker-Allowed', '/');
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      res.sendFile(swPath);
+    });
+
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('.webmanifest')) {
+            res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+          } else if (
+            filePath.endsWith('sw.js') ||
+            filePath.endsWith('registerSW.js') ||
+            path.basename(filePath).startsWith('workbox-')
+          ) {
+            res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+            res.setHeader('Service-Worker-Allowed', '/');
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else if (/\.(png|svg|ico|webp|jpg|jpeg)$/i.test(filePath)) {
+            res.setHeader('Cache-Control', 'public, max-age=86400');
+          }
+        },
+      })
+    );
+
+    // SPA HTML fallback strictly for route navigations — never return HTML for missing PWA/asset files
+    app.get('*', (req, res) => {
+      const ext = path.extname(req.path).toLowerCase();
+      if (
+        req.path.startsWith('/api/') ||
+        req.path.startsWith('/ws') ||
+        (ext && ext !== '.html')
+      ) {
+        res.status(404).json({ error: 'Resource not found.' });
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }

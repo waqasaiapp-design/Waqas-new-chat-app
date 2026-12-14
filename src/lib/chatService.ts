@@ -24,7 +24,9 @@ import {
   ConversationMember,
   InboxEntry,
   Language,
+  LinkedDeviceRecord,
   MessageType,
+  StatusPrivacyMode,
   StatusUpdate,
   StatusViewer,
   ThemeMode,
@@ -256,6 +258,9 @@ export async function updateUserProfile(
       | 'privacyOnline'
       | 'privacyReadReceipts'
       | 'privacyStatus'
+      | 'statusPrivacyMode'
+      | 'statusExcludedUids'
+      | 'statusIncludedUids'
       | 'allowEmailLookup'
       | 'allowPhoneLookup'
     >
@@ -1207,12 +1212,17 @@ export async function publishStatusUpdate(params: {
   type: 'text' | 'image' | 'video';
   text: string;
   bgColor: string;
+  fontStyle?: 'sans' | 'serif' | 'mono';
   mediaUrl: string;
   caption: string;
-  privacy: 'contacts' | 'everyone';
+  privacyMode: StatusPrivacyMode;
+  excludedUids?: string[];
+  includedUids?: string[];
 }): Promise<void> {
   const statusId = `st_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
   const path = `statuses/${statusId}`;
+  const legacyPrivacy: 'contacts' | 'everyone' =
+    params.privacyMode === 'everyone' ? 'everyone' : 'contacts';
   try {
     await setDoc(doc(db, 'statuses', statusId), {
       uid: params.myProfile.uid,
@@ -1220,10 +1230,14 @@ export async function publishStatusUpdate(params: {
       authorPhoto: params.myProfile.photoUrl || '',
       type: params.type,
       text: params.text.slice(0, 700),
-      bgColor: params.bgColor || '#15803D',
+      bgColor: (params.bgColor || '#15803D').slice(0, 32),
+      fontStyle: params.fontStyle || 'sans',
       mediaUrl: params.mediaUrl || '',
       caption: params.caption.slice(0, 300),
-      privacy: params.privacy,
+      privacy: legacyPrivacy,
+      privacyMode: params.privacyMode,
+      excludedUids: (params.excludedUids || []).slice(0, 200),
+      includedUids: (params.includedUids || []).slice(0, 200),
       createdAt: serverTimestamp(),
       expiresAtMs: Date.now() + 24 * 60 * 60 * 1000,
     });
@@ -1501,5 +1515,130 @@ export async function deleteAccountPermanently(
     await deleteUser(user);
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `users/${profile.uid}`);
+  }
+}
+
+export async function registerOrTouchCurrentDevice(
+  uid: string,
+  meta: {
+    deviceId: string;
+    deviceName: string;
+    osType: 'Android' | 'iPhone' | 'Web';
+    browserName: string;
+  },
+  maxDevices = 5
+): Promise<{ status: 'ok' | 'revoked' | 'limit_reached' }> {
+  const ref = doc(db, 'users', uid, 'linkedDevices', meta.deviceId);
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      const data = snap.data() as LinkedDeviceRecord;
+      if (data.status === 'revoked') {
+        return { status: 'revoked' };
+      }
+      await updateDoc(ref, {
+        deviceName: meta.deviceName.slice(0, 80),
+        osType: meta.osType,
+        browserName: meta.browserName.slice(0, 40),
+        status: 'active',
+        lastActiveAt: serverTimestamp(),
+      });
+      return { status: 'ok' };
+    }
+
+    const listSnap = await getDocs(query(collection(db, 'users', uid, 'linkedDevices'), limit(20)));
+    const activeCount = listSnap.docs.filter((d) => d.data()?.status === 'active').length;
+    if (activeCount >= maxDevices) {
+      return { status: 'limit_reached' };
+    }
+
+    await setDoc(ref, {
+      deviceId: meta.deviceId,
+      deviceName: meta.deviceName.slice(0, 80),
+      osType: meta.osType,
+      browserName: meta.browserName.slice(0, 40),
+      status: 'active',
+      isPrimary: activeCount === 0,
+      linkedAt: serverTimestamp(),
+      lastActiveAt: serverTimestamp(),
+    });
+    return { status: 'ok' };
+  } catch {
+    return { status: 'ok' };
+  }
+}
+
+export async function registerApprovedLinkedDevice(
+  uid: string,
+  meta: {
+    deviceId: string;
+    deviceName: string;
+    osType: 'Android' | 'iPhone' | 'Web';
+    browserName: string;
+  },
+  maxDevices = 5
+): Promise<void> {
+  const listSnap = await getDocs(query(collection(db, 'users', uid, 'linkedDevices'), limit(20)));
+  const activeCount = listSnap.docs.filter((d) => d.data()?.status === 'active').length;
+  if (activeCount >= maxDevices) {
+    throw new Error(`Device limit reached (${maxDevices} linked devices max). Remove an existing device first.`);
+  }
+  await setDoc(doc(db, 'users', uid, 'linkedDevices', meta.deviceId), {
+    deviceId: meta.deviceId,
+    deviceName: meta.deviceName.slice(0, 80),
+    osType: meta.osType,
+    browserName: meta.browserName.slice(0, 40),
+    status: 'active',
+    isPrimary: false,
+    linkedAt: serverTimestamp(),
+    lastActiveAt: serverTimestamp(),
+  });
+}
+
+export function subscribeLinkedDevices(
+  uid: string,
+  cb: (devices: LinkedDeviceRecord[]) => void
+): () => void {
+  const path = `users/${uid}/linkedDevices`;
+  const q = query(collection(db, 'users', uid, 'linkedDevices'), limit(20));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs.map((d) => d.data() as LinkedDeviceRecord);
+      list.sort((a, b) => {
+        const ta =
+          typeof (a.lastActiveAt as { toMillis?: () => number })?.toMillis === 'function'
+            ? (a.lastActiveAt as { toMillis: () => number }).toMillis()
+            : 0;
+        const tb =
+          typeof (b.lastActiveAt as { toMillis?: () => number })?.toMillis === 'function'
+            ? (b.lastActiveAt as { toMillis: () => number }).toMillis()
+            : 0;
+        return tb - ta;
+      });
+      cb(list);
+    },
+    (err) => handleFirestoreError(err, OperationType.LIST, path)
+  );
+}
+
+export async function revokeLinkedDeviceRecord(uid: string, deviceId: string): Promise<void> {
+  const path = `users/${uid}/linkedDevices/${deviceId}`;
+  try {
+    await updateDoc(doc(db, 'users', uid, 'linkedDevices', deviceId), {
+      status: 'revoked',
+      lastActiveAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function removeLinkedDeviceRecord(uid: string, deviceId: string): Promise<void> {
+  const path = `users/${uid}/linkedDevices/${deviceId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'linkedDevices', deviceId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
   }
 }

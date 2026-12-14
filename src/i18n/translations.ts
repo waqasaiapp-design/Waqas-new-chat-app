@@ -141,6 +141,13 @@ export const translations: Record<Language, Record<string, string>> = {
     noNearbyDevices: 'No real nearby WAQAS CHAT devices discovered yet.',
     noNearbyConversations: 'Connect with a nearby user to start an offline encrypted chat.',
     newNearbyGroup: 'Nearby Group',
+    linkedDevices: 'Linked Devices',
+    linkDevice: 'Link a Device',
+    linkExistingAccount: 'Link Existing Account',
+    statusPrivacy: 'Status Privacy',
+    contactsExcept: 'My contacts except...',
+    onlyShareWith: 'Only share with...',
+    replyToStatus: 'Reply privately to status...',
   },
   ur: {
     appName: 'WAQAS CHAT',
@@ -282,6 +289,13 @@ export const translations: Record<Language, Record<string, string>> = {
     noNearbyDevices: 'ابھی کوئی حقیقی قریبی WAQAS CHAT آلہ دریافت نہیں ہوا۔',
     noNearbyConversations: 'آف لائن انکرپٹڈ چیٹ شروع کرنے کے لیے کسی قریبی صارف سے جڑیں۔',
     newNearbyGroup: 'قریبی گروپ',
+    linkedDevices: 'منسلک آلات (Linked Devices)',
+    linkDevice: 'نیا آلہ جوڑیں',
+    linkExistingAccount: 'موجودہ اکاؤنٹ جوڑیں',
+    statusPrivacy: 'اسٹیٹس رازداری',
+    contactsExcept: 'میرے رابطے سوائے...',
+    onlyShareWith: 'صرف ان کے ساتھ شیئر کریں...',
+    replyToStatus: 'اسٹیٹس کا نجی جواب لکھیں...',
   },
 };
 

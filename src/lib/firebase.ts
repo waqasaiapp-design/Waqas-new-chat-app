@@ -2,6 +2,7 @@ import { initializeApp } from 'firebase/app';
 import { getAuth, User } from 'firebase/auth';
 import { Database, getDatabase } from 'firebase/database';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import { FirebaseStorage, getStorage } from 'firebase/storage';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 const resolvedDatabaseUrl =
@@ -14,6 +15,9 @@ const app = initializeApp(
 );
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
+export const storage: FirebaseStorage | null = firebaseConfig.storageBucket
+  ? getStorage(app, `gs://${firebaseConfig.storageBucket}`)
+  : getStorage(app);
 export const rtdb: Database | null = resolvedDatabaseUrl
   ? getDatabase(app, resolvedDatabaseUrl)
   : null;

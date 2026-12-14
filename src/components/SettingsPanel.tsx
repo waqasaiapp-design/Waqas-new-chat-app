@@ -20,10 +20,13 @@ import {
   LogOut,
   Moon,
   Shield,
+  Smartphone,
   Sun,
   Trash2,
   User,
 } from 'lucide-react';
+import { LinkedDevicesSection } from './LinkedDevicesSection';
+import { PWAInstallButton } from './PWAControls';
 import { t } from '../i18n/translations';
 import {
   deleteAccountPermanently,
@@ -58,6 +61,7 @@ interface SettingsPanelProps {
 export type SettingsSection =
   | 'profile'
   | 'account'
+  | 'linkedDevices'
   | 'privacy'
   | 'security'
   | 'notifications'
@@ -285,6 +289,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const menuItems: Array<{ id: SettingsSection; label: string; icon: React.ReactNode }> = [
     { id: 'profile', label: t(language, 'profile'), icon: <User className="w-4 h-4" /> },
     { id: 'account', label: t(language, 'account'), icon: <KeyRound className="w-4 h-4" /> },
+    { id: 'linkedDevices', label: t(language, 'linkedDevices'), icon: <Smartphone className="w-4 h-4" /> },
     { id: 'privacy', label: t(language, 'privacy'), icon: <Shield className="w-4 h-4" /> },
     { id: 'security', label: t(language, 'security'), icon: <Lock className="w-4 h-4" /> },
     { id: 'notifications', label: t(language, 'notifications'), icon: <Bell className="w-4 h-4" /> },
@@ -495,6 +500,15 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 </div>
               </div>
             </div>
+          )}
+
+          {section === 'linkedDevices' && (
+            <LinkedDevicesSection
+              myProfile={myProfile}
+              privateInfo={privateInfo}
+              onNotify={notify}
+              onError={(msg) => fail(msg)}
+            />
           )}
 
           {section === 'privacy' && (
@@ -821,6 +835,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 <p className="text-slate-500">
                   Email and Mobile Phone registrations are stored as separate accounts and never merged automatically. Use Account → Link Identity if you wish to connect both after authenticating.
                 </p>
+              </div>
+              <div className="pt-2">
+                <PWAInstallButton />
               </div>
             </div>
           )}

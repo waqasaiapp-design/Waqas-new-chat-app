@@ -2,6 +2,7 @@ export type Language = 'en' | 'ur';
 export type ThemeMode = 'light' | 'dark';
 export type MainTab = 'chats' | 'online' | 'nearby' | 'updates' | 'calls' | 'contacts' | 'settings';
 export type PrivacyScope = 'everyone' | 'contacts' | 'nobody';
+export type StatusPrivacyMode = 'contacts' | 'except' | 'only' | 'everyone';
 export type PresenceConnectionState = 'disconnected' | 'connecting' | 'reconnecting' | 'connected';
 export type UserPresenceActivity = 'active' | 'online' | 'connecting' | 'offline';
 
@@ -32,6 +33,9 @@ export interface UserProfile {
   privacyOnline: PrivacyScope;
   privacyReadReceipts: boolean;
   privacyStatus: 'contacts' | 'everyone';
+  statusPrivacyMode?: StatusPrivacyMode;
+  statusExcludedUids?: string[];
+  statusIncludedUids?: string[];
   allowEmailLookup: boolean;
   allowPhoneLookup: boolean;
   createdAt: unknown;
@@ -142,9 +146,13 @@ export interface StatusUpdate {
   type: 'text' | 'image' | 'video';
   text: string;
   bgColor: string;
+  fontStyle?: 'sans' | 'serif' | 'mono';
   mediaUrl: string;
   caption: string;
   privacy: 'contacts' | 'everyone';
+  privacyMode?: StatusPrivacyMode;
+  excludedUids?: string[];
+  includedUids?: string[];
   createdAt: unknown;
   expiresAtMs: number;
 }
@@ -153,6 +161,17 @@ export interface StatusViewer {
   viewerUid: string;
   viewerName: string;
   viewedAt: unknown;
+}
+
+export interface LinkedDeviceRecord {
+  deviceId: string;
+  deviceName: string;
+  osType: 'Android' | 'iPhone' | 'Web';
+  browserName: string;
+  status: 'active' | 'revoked';
+  isPrimary?: boolean;
+  linkedAt: unknown;
+  lastActiveAt: unknown;
 }
 
 export interface CallRecord {
