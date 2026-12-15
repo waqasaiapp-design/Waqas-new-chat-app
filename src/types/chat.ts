@@ -54,6 +54,11 @@ export interface UserPrivateInfo {
   notifyCalls: boolean;
   notifyGroups: boolean;
   notifyStatus: boolean;
+  notifySound?: boolean;
+  notifyVibrate?: boolean;
+  hideLockedPreviews?: boolean;
+  fcmToken?: string;
+  fcmUpdatedAtMs?: number;
   language: Language;
   theme: ThemeMode;
   updatedAt: unknown;
@@ -64,6 +69,12 @@ export interface ContactRecord {
   displayName: string;
   blocked: boolean;
   createdAt: unknown;
+}
+
+export interface BlockedPeerRecord {
+  blockedUid: string;
+  blocked: boolean;
+  updatedAt: unknown;
 }
 
 export interface InboxEntry {
@@ -78,6 +89,7 @@ export interface InboxEntry {
   unreadCount: number;
   pinned: boolean;
   archived: boolean;
+  locked?: boolean;
   mutedUntil: number;
   updatedAt: unknown;
 }
@@ -125,6 +137,10 @@ export interface ChatMessage {
   mediaSize?: number;
   mediaMime?: string;
   audioDuration?: number;
+  viewOnce?: boolean;
+  viewOnceConsumed?: boolean;
+  viewOnceOpenedAt?: unknown;
+  viewOnceOpenedByUid?: string;
   replyToId?: string;
   replyPreview?: string;
   forwarded: boolean;

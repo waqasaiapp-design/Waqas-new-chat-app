@@ -4,6 +4,7 @@ import express, { NextFunction, Request, Response } from 'express';
 import rateLimit from 'express-rate-limit';
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
+import { getMessaging } from 'firebase-admin/messaging';
 import fs from 'fs';
 import http from 'http';
 import multer from 'multer';
@@ -13,7 +14,10 @@ import { WebSocket, WebSocketServer } from 'ws';
 
 dotenv.config();
 
-const PORT = Number(process.env.PORT) || 3000;
+const rawPort = process.env.PORT?.trim();
+const parsedPort = rawPort ? Number(rawPort) : 3000;
+const PORT =
+  Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535 ? parsedPort : 3000;
 const ROOT_DIR = process.cwd();
 const UPLOADS_DIR = path.resolve(ROOT_DIR, 'uploads');
 
@@ -21,14 +25,28 @@ if (!fs.existsSync(UPLOADS_DIR)) {
   fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 }
 
+interface ParsedFirebaseAppletConfig {
+  projectId?: string;
+  appId?: string;
+  apiKey?: string;
+  authDomain?: string;
+  firestoreDatabaseId?: string;
+  storageBucket?: string;
+  messagingSenderId?: string;
+}
+
 // Load Firebase projectId from firebase-applet-config.json for ID token verification (no IAM required)
 const firebaseConfigPath = path.resolve(ROOT_DIR, 'firebase-applet-config.json');
-let firebaseProjectId = process.env.FIREBASE_PROJECT_ID || '';
+let parsedFirebaseConfig: ParsedFirebaseAppletConfig | null = null;
+let firebaseProjectId = (process.env.FIREBASE_PROJECT_ID || '').trim();
 if (fs.existsSync(firebaseConfigPath)) {
   try {
-    const rawConfig = JSON.parse(fs.readFileSync(firebaseConfigPath, 'utf-8'));
-    if (rawConfig?.projectId && rawConfig.projectId !== 'remixed-project-id') {
-      firebaseProjectId = rawConfig.projectId;
+    const rawConfig = JSON.parse(
+      fs.readFileSync(firebaseConfigPath, 'utf-8')
+    ) as ParsedFirebaseAppletConfig;
+    parsedFirebaseConfig = rawConfig;
+    if (!firebaseProjectId && rawConfig?.projectId && rawConfig.projectId !== 'remixed-project-id') {
+      firebaseProjectId = rawConfig.projectId.trim();
     }
   } catch (err) {
     console.error('Failed to read firebase-applet-config.json:', err);
@@ -39,9 +57,194 @@ const adminApp = getApps().length
   ? getApp()
   : initializeApp(firebaseProjectId ? { projectId: firebaseProjectId } : {});
 const adminAuth = getAuth(adminApp);
+const adminMessaging = getMessaging(adminApp);
 
-const MEDIA_HMAC_SECRET =
-  process.env.MEDIA_HMAC_SECRET || crypto.randomBytes(32).toString('hex');
+const rawMediaHmacSecret = (process.env.MEDIA_HMAC_SECRET || '').trim();
+const MEDIA_HMAC_SECRET = rawMediaHmacSecret || crypto.randomBytes(32).toString('hex');
+const MEDIA_SIGNING_MODE: 'env_secret' | 'ephemeral_random' = rawMediaHmacSecret
+  ? 'env_secret'
+  : 'ephemeral_random';
+
+const DEFAULT_STUN_SERVERS: Array<{ urls: string | string[]; username?: string; credential?: string }> = [
+  { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
+];
+
+type TurnStatus = 'configured' | 'stun_only' | 'invalid_config';
+
+interface RuntimeEnvironmentReport {
+  portValid: boolean;
+  firebaseConfigured: boolean;
+  firebaseMissingFields: string[];
+  appUrlValid: boolean;
+  turnStatus: TurnStatus;
+  turnWarnings: string[];
+  iceServers: Array<{ urls: string | string[]; username?: string; credential?: string }>;
+  fcmServerEnabled: boolean;
+  vapidConfigured: boolean;
+  customTokenLinkingEnabled: boolean;
+  mediaSigningMode: 'env_secret' | 'ephemeral_random';
+  warnings: string[];
+}
+
+function parseTurnIceConfiguration(): {
+  turnStatus: TurnStatus;
+  iceServers: Array<{ urls: string | string[]; username?: string; credential?: string }>;
+  warnings: string[];
+} {
+  const warnings: string[] = [];
+  const rawTurnUrl = (process.env.TURN_URL || '').trim();
+  const rawTurnUser = (process.env.TURN_USERNAME || '').trim();
+  const rawTurnCred = (process.env.TURN_CREDENTIAL || '').trim();
+
+  if (!rawTurnUrl) {
+    if (rawTurnUser || rawTurnCred) {
+      warnings.push('TURN_USERNAME/TURN_CREDENTIAL set without TURN_URL; using STUN-only fallback.');
+      return { turnStatus: 'invalid_config', iceServers: [...DEFAULT_STUN_SERVERS], warnings };
+    }
+    return { turnStatus: 'stun_only', iceServers: [...DEFAULT_STUN_SERVERS], warnings };
+  }
+
+  const candidateUrls = rawTurnUrl
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+
+  const validUrls: string[] = [];
+  for (const uri of candidateUrls) {
+    if (!/^(turns?|stuns?):[^\s]+$/i.test(uri)) {
+      warnings.push(`Ignored invalid TURN/STUN URI format in TURN_URL: "${uri}".`);
+      continue;
+    }
+    if (/example\.com|your-turn|changeme|placeholder/i.test(uri)) {
+      warnings.push(`Ignored placeholder TURN_URL entry: "${uri}".`);
+      continue;
+    }
+    validUrls.push(uri);
+  }
+
+  if (validUrls.length === 0) {
+    warnings.push('No valid TURN_URL entries found; using STUN-only fallback.');
+    return { turnStatus: 'invalid_config', iceServers: [...DEFAULT_STUN_SERVERS], warnings };
+  }
+
+  const requiresRelayAuth = validUrls.some((u) => /^turns?:/i.test(u));
+  if (requiresRelayAuth && (!rawTurnUser || !rawTurnCred)) {
+    warnings.push(
+      'TURN_URL uses turn:/turns: but TURN_USERNAME or TURN_CREDENTIAL is missing; using STUN-only fallback.'
+    );
+    return { turnStatus: 'invalid_config', iceServers: [...DEFAULT_STUN_SERVERS], warnings };
+  }
+
+  const iceServers: Array<{ urls: string | string[]; username?: string; credential?: string }> = [
+    ...DEFAULT_STUN_SERVERS,
+    {
+      urls: validUrls.length === 1 ? validUrls[0] : validUrls,
+      ...(rawTurnUser ? { username: rawTurnUser } : {}),
+      ...(rawTurnCred ? { credential: rawTurnCred } : {}),
+    },
+  ];
+  return { turnStatus: 'configured', iceServers, warnings };
+}
+
+function validateAndResolveRuntimeConfig(): RuntimeEnvironmentReport {
+  const warnings: string[] = [];
+  const portValid = !rawPort || (Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535);
+  if (!portValid) {
+    warnings.push(`Invalid PORT="${rawPort}" detected; defaulting to 3000.`);
+  }
+
+  const requiredFirebaseFields: Array<keyof ParsedFirebaseAppletConfig> = [
+    'projectId',
+    'appId',
+    'apiKey',
+    'authDomain',
+    'firestoreDatabaseId',
+  ];
+  const firebaseMissingFields = requiredFirebaseFields.filter((field) => {
+    const val = parsedFirebaseConfig?.[field];
+    return typeof val !== 'string' || !val.trim() || val === 'remixed-project-id';
+  });
+  const firebaseConfigured = Boolean(firebaseProjectId) && firebaseMissingFields.length === 0;
+  if (!firebaseConfigured) {
+    warnings.push(
+      `Firebase configuration incomplete (missing: ${firebaseMissingFields.join(', ') || 'projectId'}).`
+    );
+  }
+
+  const rawAppUrl = (process.env.APP_URL || '').trim();
+  let appUrlValid = true;
+  if (rawAppUrl && rawAppUrl !== 'MY_APP_URL') {
+    try {
+      const parsed = new URL(rawAppUrl);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        appUrlValid = false;
+        warnings.push(`APP_URL must use http: or https: (got ${parsed.protocol}).`);
+      }
+    } catch {
+      appUrlValid = false;
+      warnings.push('APP_URL is not a valid URL.');
+    }
+  }
+
+  if (rawMediaHmacSecret && rawMediaHmacSecret.length < 32) {
+    warnings.push('MEDIA_HMAC_SECRET is shorter than 32 characters; consider using a 64-char hex secret.');
+  }
+
+  const rawFcmFlag = (process.env.ENABLE_FCM_PUSH || '').trim().toLowerCase();
+  if (rawFcmFlag && rawFcmFlag !== 'true' && rawFcmFlag !== 'false') {
+    warnings.push(`Invalid ENABLE_FCM_PUSH="${process.env.ENABLE_FCM_PUSH}"; expected "true" or "false".`);
+  }
+  const fcmServerEnabled = rawFcmFlag === 'true';
+
+  const rawCustomTokenFlag = (process.env.ENABLE_CUSTOM_TOKEN_LINKING || '').trim().toLowerCase();
+  if (rawCustomTokenFlag && rawCustomTokenFlag !== 'true' && rawCustomTokenFlag !== 'false') {
+    warnings.push(
+      `Invalid ENABLE_CUSTOM_TOKEN_LINKING="${process.env.ENABLE_CUSTOM_TOKEN_LINKING}"; expected "true" or "false".`
+    );
+  }
+  const customTokenLinkingEnabled = rawCustomTokenFlag === 'true';
+
+  const vapidConfigured = Boolean((process.env.VITE_FIREBASE_VAPID_KEY || '').trim());
+  if (fcmServerEnabled && !vapidConfigured) {
+    warnings.push('ENABLE_FCM_PUSH=true without VITE_FIREBASE_VAPID_KEY; web clients cannot register FCM tokens.');
+  } else if (vapidConfigured && !fcmServerEnabled) {
+    warnings.push('VITE_FIREBASE_VAPID_KEY is set while ENABLE_FCM_PUSH is false; server-side FCM dispatch remains disabled.');
+  }
+
+  const turnConfig = parseTurnIceConfiguration();
+  warnings.push(...turnConfig.warnings);
+
+  return {
+    portValid,
+    firebaseConfigured,
+    firebaseMissingFields,
+    appUrlValid,
+    turnStatus: turnConfig.turnStatus,
+    turnWarnings: turnConfig.warnings,
+    iceServers: turnConfig.iceServers,
+    fcmServerEnabled,
+    vapidConfigured,
+    customTokenLinkingEnabled,
+    mediaSigningMode: MEDIA_SIGNING_MODE,
+    warnings,
+  };
+}
+
+const runtimeEnv = validateAndResolveRuntimeConfig();
+console.info('[WAQAS ENV] Runtime configuration summary:', {
+  port: PORT,
+  nodeEnv: process.env.NODE_ENV || 'development',
+  firebaseProjectId: firebaseProjectId || null,
+  firebaseConfigured: runtimeEnv.firebaseConfigured,
+  turnStatus: runtimeEnv.turnStatus,
+  fcmServerEnabled: runtimeEnv.fcmServerEnabled,
+  vapidConfigured: runtimeEnv.vapidConfigured,
+  customTokenLinkingEnabled: runtimeEnv.customTokenLinkingEnabled,
+  mediaSigningMode: runtimeEnv.mediaSigningMode,
+});
+if (runtimeEnv.warnings.length > 0) {
+  console.warn('[WAQAS ENV] Configuration notices:', runtimeEnv.warnings);
+}
 
 function signMediaFilename(filename: string): string {
   return crypto
@@ -225,6 +428,19 @@ const DEVICE_PAIRING_TTL_MS = 120 * 1000; // 2-minute strict single-use expiry
 const devicePairingSessions = new Map<string, DevicePairingSession>();
 // uid -> Map<deviceId, revokedAtMs>
 const revokedDevicesByUid = new Map<string, Map<string, number>>();
+// uid -> Set<fcmToken>
+const fcmTokensByUid = new Map<string, Set<string>>();
+// uid -> push notification privacy preferences
+const pushPrefsByUid = new Map<string, { notifySound: boolean; notifyVibrate: boolean; hideLockedPreviews: boolean }>();
+// blockerUid -> Set<blockedUid> (synced by verified clients to block WS call invites & push notifications server-side)
+const blockedPeersByUid = new Map<string, Set<string>>();
+
+function isBlockedPair(uidA: string, uidB: string): boolean {
+  if (!uidA || !uidB) return false;
+  return Boolean(
+    blockedPeersByUid.get(uidA)?.has(uidB) || blockedPeersByUid.get(uidB)?.has(uidA)
+  );
+}
 
 function pruneExpiredPairingSessions(): void {
   const now = Date.now();
@@ -301,9 +517,19 @@ async function startServer(): Promise<void> {
 
   app.use('/api', apiLimiter);
 
-  // Health check
+  // Health check (non-secret runtime diagnostics)
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, service: 'waqas-chat-server' });
+    res.json({
+      ok: true,
+      service: 'waqas-chat-server',
+      firebaseConfigured: runtimeEnv.firebaseConfigured,
+      hasTurn: runtimeEnv.turnStatus === 'configured',
+      turnStatus: runtimeEnv.turnStatus,
+      fcmServerEnabled: runtimeEnv.fcmServerEnabled,
+      vapidConfigured: runtimeEnv.vapidConfigured,
+      customTokenLinkingEnabled: runtimeEnv.customTokenLinkingEnabled,
+      mediaSigningMode: runtimeEnv.mediaSigningMode,
+    });
   });
 
   // Login attempt rate-limit guard
@@ -419,19 +645,14 @@ async function startServer(): Promise<void> {
     });
   });
 
-  // WebRTC ICE / TURN configuration
+  // WebRTC ICE / TURN configuration (validated at startup; falls back to Google STUN when TURN is not configured)
   app.get('/api/webrtc/ice-servers', requireFirebaseAuth, (_req, res) => {
-    const iceServers: Array<{ urls: string | string[]; username?: string; credential?: string }> = [
-      { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
-    ];
-    if (process.env.TURN_URL) {
-      iceServers.push({
-        urls: process.env.TURN_URL,
-        ...(process.env.TURN_USERNAME ? { username: process.env.TURN_USERNAME } : {}),
-        ...(process.env.TURN_CREDENTIAL ? { credential: process.env.TURN_CREDENTIAL } : {}),
-      });
-    }
-    res.json({ iceServers, hasTurn: Boolean(process.env.TURN_URL) });
+    const latestTurn = parseTurnIceConfiguration();
+    res.json({
+      iceServers: latestTurn.iceServers,
+      hasTurn: latestTurn.turnStatus === 'configured',
+      turnStatus: latestTurn.turnStatus,
+    });
   });
 
   // Authenticated media upload (supports purpose=avatar with 5MB image-only enforcement)
@@ -581,6 +802,145 @@ async function startServer(): Promise<void> {
     res.sendFile(resolvedPath);
   });
 
+  // Delete ephemeral / View Once media file after consumption or message deletion
+  app.delete('/api/media/:filename', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const filename = path.basename(String(req.params.filename || ''));
+    if (!filename || !/^[a-zA-Z0-9._-]+$/.test(filename)) {
+      res.status(400).json({ error: 'Invalid filename.' });
+      return;
+    }
+    const sig = typeof req.query.sig === 'string' ? req.query.sig : '';
+    if (!verifyMediaSignature(filename, sig)) {
+      res.status(403).json({ error: 'Valid media signature required to delete media.' });
+      return;
+    }
+    const resolvedPath = path.resolve(UPLOADS_DIR, filename);
+    if (!resolvedPath.startsWith(UPLOADS_DIR + path.sep)) {
+      res.status(403).json({ error: 'Forbidden file path.' });
+      return;
+    }
+    try {
+      if (fs.existsSync(resolvedPath)) {
+        fs.unlinkSync(resolvedPath);
+      }
+      res.json({ ok: true, deleted: true });
+    } catch {
+      res.status(500).json({ error: 'Failed to delete media file.' });
+    }
+  });
+
+  // Sync user's blocked UIDs for server-side call/push enforcement
+  app.post('/api/push/block-sync', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const uid = req.authUid!;
+    const blockedUids = Array.isArray(req.body?.blockedUids)
+      ? req.body.blockedUids.filter((id: unknown): id is string => typeof id === 'string' && id.length <= 128)
+      : [];
+    blockedPeersByUid.set(uid, new Set(blockedUids.slice(0, 500)));
+    res.json({ ok: true, count: blockedPeersByUid.get(uid)?.size || 0 });
+  });
+
+  // Register FCM Web Push token & notification privacy preferences
+  app.post('/api/push/register', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const uid = req.authUid!;
+    const { token, notifySound, notifyVibrate, hideLockedPreviews } = req.body || {};
+    if (typeof token === 'string' && token.trim().length > 10 && token.trim().length <= 512) {
+      let set = fcmTokensByUid.get(uid);
+      if (!set) {
+        set = new Set<string>();
+        fcmTokensByUid.set(uid, set);
+      }
+      set.add(token.trim());
+    }
+    pushPrefsByUid.set(uid, {
+      notifySound: typeof notifySound === 'boolean' ? notifySound : true,
+      notifyVibrate: typeof notifyVibrate === 'boolean' ? notifyVibrate : true,
+      hideLockedPreviews: typeof hideLockedPreviews === 'boolean' ? hideLockedPreviews : true,
+    });
+    res.json({
+      ok: true,
+      tokenCount: fcmTokensByUid.get(uid)?.size || 0,
+      fcmServerEnabled: runtimeEnv.fcmServerEnabled,
+    });
+  });
+
+  // Dispatch background FCM Web Push (calls & messages) while enforcing block rules
+  app.post('/api/push/send', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const senderUid = req.authUid!;
+    const {
+      targetUids,
+      kind,
+      convId,
+      callId,
+      callType,
+      callerName,
+      callerPhoto,
+      title,
+      body,
+      lockedChat,
+    } = req.body || {};
+
+    const targets = Array.isArray(targetUids)
+      ? targetUids.filter((id: unknown): id is string => typeof id === 'string' && id !== senderUid)
+      : [];
+
+    if (targets.length === 0) {
+      res.json({ ok: true, sent: 0, reason: 'no_targets' });
+      return;
+    }
+
+    const tokensToSend: string[] = [];
+    for (const targetUid of targets.slice(0, 50)) {
+      if (isBlockedPair(senderUid, targetUid)) continue;
+      const set = fcmTokensByUid.get(targetUid);
+      if (set) {
+        for (const tkn of set.values()) {
+          tokensToSend.push(tkn);
+        }
+      }
+    }
+
+    if (tokensToSend.length === 0) {
+      res.json({ ok: true, sent: 0, reason: 'no_registered_tokens' });
+      return;
+    }
+
+    if (!runtimeEnv.fcmServerEnabled) {
+      res.json({ ok: true, sent: 0, reason: 'fcm_admin_disabled' });
+      return;
+    }
+
+    try {
+      const response = await adminMessaging.sendEachForMulticast({
+        tokens: tokensToSend.slice(0, 500),
+        data: {
+          kind: typeof kind === 'string' ? kind : 'message',
+          convId: typeof convId === 'string' ? convId : '',
+          callId: typeof callId === 'string' ? callId : '',
+          callType: typeof callType === 'string' ? callType : 'voice',
+          callerId: senderUid,
+          callerName: typeof callerName === 'string' ? callerName.slice(0, 80) : '',
+          callerPhoto: typeof callerPhoto === 'string' ? callerPhoto.slice(0, 1000) : '',
+          title: typeof title === 'string' ? title.slice(0, 80) : 'WAQAS CHAT',
+          body: typeof body === 'string' ? body.slice(0, 200) : 'New message',
+          lockedChat: lockedChat === true ? 'true' : 'false',
+        },
+        webpush: {
+          headers: {
+            Urgency: 'high',
+          },
+        },
+      });
+      res.json({
+        ok: true,
+        sent: response.successCount,
+        failed: response.failureCount,
+      });
+    } catch (err) {
+      console.warn('[WAQAS PUSH] FCM send failed (check Admin IAM Messaging permissions):', err);
+      res.json({ ok: false, sent: 0, reason: 'fcm_admin_credentials_unavailable' });
+    }
+  });
+
   const pairingCreateLimiter = rateLimit({
     windowMs: 5 * 60 * 1000,
     max: 30,
@@ -687,7 +1047,7 @@ async function startServer(): Promise<void> {
     let customToken: string | null = null;
     let customTokenMode: 'custom_token' | 'owner_reauth_required' = 'owner_reauth_required';
 
-    if (process.env.ENABLE_CUSTOM_TOKEN_LINKING === 'true') {
+    if (runtimeEnv.customTokenLinkingEnabled) {
       try {
         customToken = await adminAuth.createCustomToken(uid, {
           linkedDeviceId: cleanDeviceId,
@@ -808,7 +1168,23 @@ async function startServer(): Promise<void> {
   const server = http.createServer(app);
 
   // Real-time WebSocket server for WebRTC signaling, typing indicators, and multi-device presence
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  const wss = new WebSocketServer({ noServer: true });
+  server.on('upgrade', (request, socket, head) => {
+    try {
+      const reqUrl = new URL(request.url || '/', 'http://localhost');
+      if (reqUrl.pathname === '/ws') {
+        wss.handleUpgrade(request, socket, head, (ws) => {
+          wss.emit('connection', ws, request);
+        });
+        return;
+      }
+      if (reqUrl.pathname !== '/__vite_hmr') {
+        socket.destroy();
+      }
+    } catch {
+      socket.destroy();
+    }
+  });
 
   type ServerPresenceActivity = 'active' | 'online';
   interface ActiveWsSession {
@@ -1121,6 +1497,16 @@ async function startServer(): Promise<void> {
 
         case 'call:invite': {
           if (typeof data.targetUid !== 'string') break;
+          if (isBlockedPair(authedUid, data.targetUid)) {
+            ws.send(
+              JSON.stringify({
+                type: 'call:blocked',
+                callId: data.callId,
+                targetUid: data.targetUid,
+              })
+            );
+            break;
+          }
           const delivered = sendToUid(data.targetUid, {
             type: 'call:invite',
             callId: data.callId,
@@ -1160,7 +1546,7 @@ async function startServer(): Promise<void> {
             ? data.targetUids.filter((id): id is string => typeof id === 'string')
             : [];
           for (const targetUid of targetUids) {
-            if (targetUid !== authedUid) {
+            if (targetUid !== authedUid && !isBlockedPair(authedUid, targetUid)) {
               sendToUid(targetUid, {
                 type: 'notify:event',
                 convId: data.convId,
@@ -1228,7 +1614,15 @@ async function startServer(): Promise<void> {
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        allowedHosts: true,
+        hmr: process.env.DISABLE_HMR !== 'true',
+        ws: {
+          server,
+          path: '/__vite_hmr',
+        },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -1248,7 +1642,7 @@ async function startServer(): Promise<void> {
     });
 
     // Explicit Service Worker handlers (always fresh, proper JS MIME, scope '/')
-    app.get(['/sw.js', '/registerSW.js'], (req, res) => {
+    app.get(['/sw.js', '/registerSW.js', '/push-sw.js'], (req, res) => {
       const fileName = path.basename(req.path);
       const swPath = path.join(distDir, fileName);
       if (!fs.existsSync(swPath)) {
@@ -1269,6 +1663,7 @@ async function startServer(): Promise<void> {
             res.setHeader('Cache-Control', 'no-cache, must-revalidate');
           } else if (
             filePath.endsWith('sw.js') ||
+            filePath.endsWith('push-sw.js') ||
             filePath.endsWith('registerSW.js') ||
             path.basename(filePath).startsWith('workbox-')
           ) {

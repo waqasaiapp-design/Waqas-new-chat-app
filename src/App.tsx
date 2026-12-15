@@ -3,7 +3,9 @@ import { onAuthStateChanged, signOut, User } from 'firebase/auth';
 import {
   Activity,
   Archive,
+  ArrowLeft,
   Link2,
+  Lock,
   MessageSquare,
   Phone,
   Pin,
@@ -12,6 +14,7 @@ import {
   Search,
   Settings,
   ShieldAlert,
+  Unlock,
   Users,
   Wifi,
   X,
@@ -29,7 +32,11 @@ import {
 } from './components/GroupModals';
 import { NearbyChatPanel } from './components/NearbyChatPanel';
 import { OnlineStatusPanel } from './components/OnlineStatusPanel';
-import { PinLockOverlay } from './components/PinLockOverlay';
+import {
+  CreatePinModal,
+  PinLockOverlay,
+  VerifyPinModal,
+} from './components/PinLockOverlay';
 import { ProfileSetupView } from './components/ProfileSetupView';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAControls';
 import { SettingsPanel, SettingsSection } from './components/SettingsPanel';
@@ -41,6 +48,8 @@ import {
   fetchAllowedContactViewerMap,
   getMyPrivateInfo,
   getMyProfile,
+  isBlockedBetweenUsers,
+  markConversationMessagesDelivered,
   registerOrTouchCurrentDevice,
   startDirectConversation,
   subscribeContacts,
@@ -48,6 +57,9 @@ import {
   subscribeLinkedDevices,
   subscribeUserProfile,
   syncAllowedViewersFromContacts,
+  syncBlockedUsersFromContacts,
+  updateCallRecordStatus,
+  updateInboxFlags,
   updatePrivatePreferences,
   updateUserPresenceTimestamp,
   updateUserProfile,
@@ -62,6 +74,14 @@ import {
 } from './lib/firebase';
 import { presenceService } from './lib/presenceService';
 import { canSeeUserProfilePhoto, resolveVisiblePresence } from './lib/presenceUtils';
+import {
+  playNotificationTone,
+  registerWebPushNotifications,
+  showServiceWorkerNotification,
+  syncBlockedPeersToServer,
+  syncPushPrefsToServiceWorker,
+  triggerNotificationVibration,
+} from './lib/pushService';
 import { wsClient } from './lib/wsClient';
 import {
   ContactRecord,
@@ -115,7 +135,20 @@ export default function App() {
   const [peerAllowedMap, setPeerAllowedMap] = useState<Record<string, boolean>>({});
   const [, setPresenceTick] = useState(0);
 
-  // Modals & Call state
+  // Chat Lock drawer & verification modals
+  const [lockedDrawerUnlocked, setLockedDrawerUnlocked] = useState(false);
+  const [viewingLockedDrawer, setViewingLockedDrawer] = useState(false);
+  const [verifyPinModal, setVerifyPinModal] = useState<{
+    title: string;
+    description: string;
+    onVerified: () => void | Promise<void>;
+  } | null>(null);
+  const [createPinForLock, setCreatePinForLock] = useState<{
+    convId: string;
+    title: string;
+  } | null>(null);
+
+  // Modals, Alerts & Call state
   const [showNewGroup, setShowNewGroup] = useState(false);
   const [showJoinGroup, setShowJoinGroup] = useState(false);
   const [infoModal, setInfoModal] = useState<{
@@ -124,7 +157,21 @@ export default function App() {
   } | null>(null);
   const [activeCall, setActiveCall] = useState<ActiveCallSession | null>(null);
   const [securityAlert, setSecurityAlert] = useState('');
+  const [actionAlert, setActionAlert] = useState('');
+  const [pendingOpenConvId, setPendingOpenConvId] = useState<string | null>(null);
+
   const handleSafeSignOutRef = useRef<() => Promise<void>>(async () => {});
+  const inboxRef = useRef<InboxEntry[]>([]);
+  const activeCallRef = useRef<ActiveCallSession | null>(null);
+  const pendingCallActionRef = useRef<{ callId: string; action: 'answer' | 'decline' } | null>(null);
+
+  useEffect(() => {
+    inboxRef.current = inbox;
+  }, [inbox]);
+
+  useEffect(() => {
+    activeCallRef.current = activeCall;
+  }, [activeCall]);
 
   // Sync HTML dir/lang and dark class
   useEffect(() => {
@@ -167,7 +214,13 @@ export default function App() {
       }
     } catch (err) {
       const cachedRaw = localStorage.getItem(`waqas_cached_profile_${user.uid}`);
-      if (!navigator.onLine && cachedRaw) {
+      const errText = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+      const isConnectivityError =
+        !navigator.onLine ||
+        errText.includes('unavailable') ||
+        errText.includes('offline') ||
+        errText.includes('could not reach cloud firestore');
+      if (isConnectivityError && cachedRaw) {
         try {
           const cachedProf = JSON.parse(cachedRaw) as UserProfile;
           setMyProfile(cachedProf);
@@ -193,6 +246,8 @@ export default function App() {
     setMyProfile(null);
     setPrivateInfo(null);
     setPinUnlocked(false);
+    setLockedDrawerUnlocked(false);
+    setViewingLockedDrawer(false);
     setProfileLoadError('');
     setSelectedConvId(null);
     setPeerProfiles({});
@@ -214,12 +269,145 @@ export default function App() {
         setMyProfile(null);
         setPrivateInfo(null);
         setPinUnlocked(false);
+        setLockedDrawerUnlocked(false);
+        setViewingLockedDrawer(false);
         setProfileLoadError('');
         await presenceService.stop(false).catch(() => {});
       }
     });
     return unsub;
   }, [loadAccountDocs]);
+
+  // Sync push preferences & silent FCM registration when profile & private prefs load
+  useEffect(() => {
+    if (!myProfile) return;
+    const prefs = {
+      notifySound: privateInfo?.notifySound !== false,
+      notifyVibrate: privateInfo?.notifyVibrate !== false,
+      hideLockedPreviews: privateInfo?.hideLockedPreviews !== false,
+    };
+    syncPushPrefsToServiceWorker(prefs);
+    registerWebPushNotifications(myProfile.uid, prefs, false).catch(() => {});
+  }, [
+    myProfile?.uid,
+    privateInfo?.notifySound,
+    privateInfo?.notifyVibrate,
+    privateInfo?.hideLockedPreviews,
+  ]);
+
+  // Parse notification query parameters on initial launch / notification click
+  useEffect(() => {
+    if (!myProfile) return;
+    const params = new URLSearchParams(window.location.search);
+    const openConv = params.get('openConv');
+    const incomingCall = params.get('incomingCall');
+    const callAction = params.get('callAction');
+    const callerId = params.get('callerId');
+
+    if (openConv) {
+      setActiveTab('chats');
+      setPendingOpenConvId(openConv);
+    }
+
+    if (incomingCall) {
+      if (callAction === 'decline') {
+        pendingCallActionRef.current = { callId: incomingCall, action: 'decline' };
+        if (callerId) {
+          wsClient.send({
+            type: 'call:reject',
+            callId: incomingCall,
+            targetUid: callerId,
+          });
+        }
+        updateCallRecordStatus(incomingCall, 'rejected', 0).catch(() => {});
+      } else if (callAction === 'answer') {
+        pendingCallActionRef.current = { callId: incomingCall, action: 'answer' };
+      }
+    }
+
+    if (openConv || incomingCall) {
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+  }, [myProfile?.uid]);
+
+  // Handle Service Worker notification actions while app is open
+  useEffect(() => {
+    if (!myProfile || !('serviceWorker' in navigator)) return;
+    const handler = (event: MessageEvent) => {
+      const data = event.data as
+        | {
+            type?: string;
+            action?: string;
+            convId?: string;
+            callId?: string;
+            callerId?: string;
+          }
+        | undefined;
+      if (!data || data.type !== 'WAQAS_NOTIFICATION_ACTION') return;
+
+      if (data.convId && data.action !== 'decline') {
+        setActiveTab('chats');
+        setPendingOpenConvId(data.convId);
+      }
+
+      if (data.callId) {
+        const current = activeCallRef.current;
+        if (data.action === 'decline') {
+          if (current && current.callId === data.callId) {
+            wsClient.send({
+              type: 'call:reject',
+              callId: current.callId,
+              targetUid: current.peerUid,
+            });
+            updateCallRecordStatus(current.callId, 'rejected', 0).catch(() => {});
+            setActiveCall(null);
+          } else {
+            pendingCallActionRef.current = { callId: data.callId, action: 'decline' };
+            if (data.callerId) {
+              wsClient.send({
+                type: 'call:reject',
+                callId: data.callId,
+                targetUid: data.callerId,
+              });
+            }
+            updateCallRecordStatus(data.callId, 'rejected', 0).catch(() => {});
+          }
+        } else if (data.action === 'answer') {
+          if (current && current.callId === data.callId) {
+            setActiveCall({ ...current, autoAnswer: true });
+          } else {
+            pendingCallActionRef.current = { callId: data.callId, action: 'answer' };
+          }
+        }
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', handler);
+    return () => {
+      navigator.serviceWorker.removeEventListener('message', handler);
+    };
+  }, [myProfile?.uid]);
+
+  // Open pending conversation from notification click, respecting Chat Lock
+  useEffect(() => {
+    if (!pendingOpenConvId || inbox.length === 0) return;
+    const entry = inbox.find((e) => e.convId === pendingOpenConvId);
+    if (!entry) return;
+    setPendingOpenConvId(null);
+    if (entry.locked && !lockedDrawerUnlocked) {
+      setVerifyPinModal({
+        title: t(language, 'lockedChats'),
+        description: 'Enter your App PIN or biometrics to open this locked conversation.',
+        onVerified: () => {
+          setLockedDrawerUnlocked(true);
+          setViewingLockedDrawer(true);
+          setSelectedConvId(entry.convId);
+          setVerifyPinModal(null);
+        },
+      });
+    } else {
+      setSelectedConvId(entry.convId);
+    }
+  }, [pendingOpenConvId, inbox, lockedDrawerUnlocked, language]);
 
   // Connect real-time Presence Service, Device Tracking, WebSocket, Inbox, and Contacts once profile is ready
   useEffect(() => {
@@ -264,10 +452,25 @@ export default function App() {
       }
     });
 
-    const unsubInbox = subscribeInbox(myProfile.uid, setInbox);
+    const deliveredTracker = new Set<string>();
+    const unsubInbox = subscribeInbox(myProfile.uid, (entries) => {
+      setInbox(entries);
+      entries.forEach((entry) => {
+        if (entry.unreadCount > 0 && entry.lastMessageSenderId !== myProfile.uid) {
+          const sig = `${entry.convId}:${entry.unreadCount}`;
+          if (!deliveredTracker.has(sig)) {
+            deliveredTracker.add(sig);
+            markConversationMessagesDelivered(entry.convId, myProfile.uid).catch(() => {});
+          }
+        }
+      });
+    });
+
     const unsubContacts = subscribeContacts(myProfile.uid, (list) => {
       setContacts(list);
       syncAllowedViewersFromContacts(myProfile.uid, list).catch(() => {});
+      syncBlockedUsersFromContacts(myProfile.uid, list).catch(() => {});
+      syncBlockedPeersToServer(list.filter((c) => c.blocked).map((c) => c.contactUid)).catch(() => {});
     });
 
     const unsubWs = wsClient.subscribe((evt) => {
@@ -275,7 +478,28 @@ export default function App() {
         handleSafeSignOutRef.current().catch(() => {});
         return;
       }
+      if (evt.type === 'notify:event' && typeof evt.convId === 'string') {
+        markConversationMessagesDelivered(evt.convId, myProfile.uid).catch(() => {});
+      }
+      const soundOn = privateInfo?.notifySound !== false;
+      const vibrateOn = privateInfo?.notifyVibrate !== false;
+      const hideLocked = privateInfo?.hideLockedPreviews !== false;
+
       if (evt.type === 'call:invite' && typeof evt.callId === 'string') {
+        const pendingAction = pendingCallActionRef.current;
+        if (pendingAction && pendingAction.callId === evt.callId) {
+          pendingCallActionRef.current = null;
+          if (pendingAction.action === 'decline') {
+            wsClient.send({
+              type: 'call:reject',
+              callId: evt.callId,
+              targetUid: String(evt.callerId),
+            });
+            updateCallRecordStatus(evt.callId, 'rejected', 0).catch(() => {});
+            return;
+          }
+        }
+
         setActiveCall({
           callId: evt.callId,
           direction: 'incoming',
@@ -284,29 +508,51 @@ export default function App() {
           peerName: String(evt.callerName || 'Incoming Call'),
           peerPhoto: String(evt.callerPhoto || ''),
           remoteOffer: evt.offer as RTCSessionDescriptionInit,
+          autoAnswer: pendingAction?.callId === evt.callId && pendingAction.action === 'answer',
         });
-        if (
-          'Notification' in window &&
-          Notification.permission === 'granted' &&
-          document.hidden &&
-          privateInfo?.notifyCalls !== false
-        ) {
-          new Notification(`Incoming ${evt.callType} call`, {
+
+        playNotificationTone('call', soundOn);
+        triggerNotificationVibration('call', vibrateOn);
+
+        if (document.hidden && privateInfo?.notifyCalls !== false) {
+          showServiceWorkerNotification({
+            kind: 'call',
+            callId: evt.callId,
+            callType: evt.callType === 'video' ? 'video' : 'voice',
+            callerId: String(evt.callerId || ''),
+            callerName: String(evt.callerName || 'Incoming Call'),
+            callerPhoto: String(evt.callerPhoto || ''),
+            title: `Incoming ${evt.callType === 'video' ? 'video' : 'voice'} call`,
             body: String(evt.callerName || 'WAQAS CHAT'),
+            notifySound: soundOn,
+            notifyVibrate: vibrateOn,
           });
         }
       } else if (evt.type === 'notify:event') {
         if (evt.kind === 'device_linked') {
           setSecurityAlert(String(evt.body || 'A new device was linked to your WAQAS CHAT account.'));
+        } else if (privateInfo?.notifyMessages !== false) {
+          playNotificationTone('message', soundOn);
+          triggerNotificationVibration('message', vibrateOn);
         }
-        if (
-          'Notification' in window &&
-          Notification.permission === 'granted' &&
-          document.hidden &&
-          privateInfo?.notifyMessages !== false
-        ) {
-          new Notification(String(evt.title || 'WAQAS CHAT'), {
+
+        if (document.hidden && privateInfo?.notifyMessages !== false) {
+          const matchedEntry = typeof evt.convId === 'string'
+            ? inboxRef.current.find((e) => e.convId === evt.convId)
+            : undefined;
+          const isLocked = Boolean(matchedEntry?.locked);
+          showServiceWorkerNotification({
+            kind: evt.kind === 'device_linked'
+              ? 'device_linked'
+              : evt.kind === 'group'
+                ? 'group'
+                : 'message',
+            convId: typeof evt.convId === 'string' ? evt.convId : undefined,
+            title: String(evt.title || 'WAQAS CHAT'),
             body: String(evt.body || 'New message'),
+            lockedChat: isLocked && hideLocked,
+            notifySound: soundOn,
+            notifyVibrate: vibrateOn,
           });
         }
       }
@@ -320,7 +566,14 @@ export default function App() {
       unsubContacts();
       unsubWs();
     };
-  }, [myProfile?.uid, privateInfo?.notifyCalls, privateInfo?.notifyMessages]);
+  }, [
+    myProfile?.uid,
+    privateInfo?.notifyCalls,
+    privateInfo?.notifyMessages,
+    privateInfo?.notifySound,
+    privateInfo?.notifyVibrate,
+    privateInfo?.hideLockedPreviews,
+  ]);
 
   const directPeerUids = useMemo(() => {
     const set = new Set<string>();
@@ -334,7 +587,7 @@ export default function App() {
 
   const directPeerKey = directPeerUids.join(',');
 
-  // Live onSnapshot subscriptions for active direct chat peers (privacy, photo, lastSeen updates reflect live)
+  // Live onSnapshot subscriptions for active direct chat peers
   useEffect(() => {
     if (!myProfile || directPeerUids.length === 0) return;
     const boundedUids = directPeerUids.slice(0, 25);
@@ -374,6 +627,12 @@ export default function App() {
 
   const handleStartCallWithPeer = async (peer: UserProfile, callType: 'voice' | 'video') => {
     if (!myProfile) return;
+    const blockedLocally = contacts.find((c) => c.contactUid === peer.uid)?.blocked;
+    if (blockedLocally || (await isBlockedBetweenUsers(myProfile.uid, peer.uid))) {
+      setActionAlert(`Cannot call ${peer.fullName} because one of you has blocked the other.`);
+      return;
+    }
+
     const callId = `call_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
     await createCallRecord({
       callId,
@@ -402,6 +661,55 @@ export default function App() {
     );
   };
 
+  const handleToggleLockChat = (entry: InboxEntry) => {
+    if (!myProfile) return;
+    if (entry.locked) {
+      setVerifyPinModal({
+        title: t(language, 'unlockChat'),
+        description: `Enter your App PIN or biometrics to unlock "${entry.title}".`,
+        onVerified: async () => {
+          await updateInboxFlags(myProfile.uid, entry.convId, { locked: false });
+          setVerifyPinModal(null);
+        },
+      });
+      return;
+    }
+
+    if (!privateInfo?.pinHash && !privateInfo?.biometricEnabled) {
+      setCreatePinForLock({ convId: entry.convId, title: entry.title });
+      return;
+    }
+
+    updateInboxFlags(myProfile.uid, entry.convId, { locked: true })
+      .then(() => {
+        if (selectedConvId === entry.convId && !viewingLockedDrawer) {
+          setSelectedConvId(null);
+        }
+      })
+      .catch((err) => setActionAlert(formatAppError(err, 'firestore')));
+  };
+
+  const handleOpenLockedDrawer = () => {
+    if (lockedDrawerUnlocked) {
+      setViewingLockedDrawer(true);
+      return;
+    }
+    if (!privateInfo?.pinHash && !privateInfo?.biometricEnabled) {
+      setLockedDrawerUnlocked(true);
+      setViewingLockedDrawer(true);
+      return;
+    }
+    setVerifyPinModal({
+      title: t(language, 'lockedChats'),
+      description: 'Verify with your App PIN or device biometrics to view Locked Chats.',
+      onVerified: () => {
+        setLockedDrawerUnlocked(true);
+        setViewingLockedDrawer(true);
+        setVerifyPinModal(null);
+      },
+    });
+  };
+
   const handleLanguageChange = async (lang: Language) => {
     setLanguage(lang);
     if (myProfile) {
@@ -416,20 +724,28 @@ export default function App() {
     }
   };
 
+  const lockedInboxEntries = useMemo(
+    () => inbox.filter((e) => Boolean(e.locked) && !e.archived),
+    [inbox]
+  );
+
   const filteredInbox = useMemo(() => {
     const q = chatSearch.trim().toLowerCase();
-    return inbox
-      .filter((entry) => {
-        if (chatFilter === 'archived') return entry.archived;
-        if (chatFilter === 'unread') return !entry.archived && entry.unreadCount > 0;
-        return !entry.archived;
-      })
+    const base = viewingLockedDrawer
+      ? lockedInboxEntries
+      : inbox.filter((entry) => {
+          if (chatFilter === 'archived') return entry.archived;
+          if (chatFilter === 'unread') return !entry.archived && !entry.locked && entry.unreadCount > 0;
+          return !entry.archived && !entry.locked;
+        });
+
+    return base
       .filter((entry) => !q || entry.title.toLowerCase().includes(q))
       .sort((a, b) => {
         if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
         return 0;
       });
-  }, [inbox, chatSearch, chatFilter]);
+  }, [inbox, lockedInboxEntries, viewingLockedDrawer, chatSearch, chatFilter]);
 
   const selectedEntry = useMemo(
     () => inbox.find((e) => e.convId === selectedConvId) || null,
@@ -560,9 +876,22 @@ export default function App() {
     { id: 'settings', label: t(language, 'settings'), icon: <Settings className="w-5 h-5" /> },
   ];
 
+  const isMobileChatOpen = activeTab === 'chats' && Boolean(selectedEntry);
+
+  const infoModalEntry = infoModal
+    ? inbox.find((e) => e.convId === infoModal.conv.convId) || null
+    : null;
+  const infoModalPeerUid =
+    infoModal?.conv.type === 'direct'
+      ? infoModal.members.find((m) => m.uid !== myProfile.uid)?.uid
+      : undefined;
+  const infoModalBlocked = Boolean(
+    infoModalPeerUid && contacts.find((c) => c.contactUid === infoModalPeerUid)?.blocked
+  );
+
   return (
     <ErrorBoundary>
-      <div className="h-screen w-screen overflow-hidden bg-white dark:bg-[#0B141A] text-slate-900 dark:text-slate-100 flex flex-col md:flex-row">
+      <div className="h-[100dvh] w-full overflow-hidden bg-white dark:bg-[#0B141A] text-slate-900 dark:text-slate-100 flex flex-col md:flex-row">
         {privateInfo?.pinHash && !pinUnlocked && (
           <PinLockOverlay
             uid={myProfile.uid}
@@ -622,7 +951,7 @@ export default function App() {
         </aside>
 
         {/* Main Content Region */}
-        <div className="flex-1 flex min-w-0 overflow-hidden pb-16 md:pb-0">
+        <div className={`flex-1 flex min-w-0 min-h-0 overflow-hidden ${isMobileChatOpen ? 'pb-0' : 'pb-16 md:pb-0'}`}>
           {activeTab === 'chats' && (
             <>
               {/* Conversation List Pane */}
@@ -632,43 +961,80 @@ export default function App() {
                 } flex-col w-full md:w-[340px] lg:w-[370px] border-e border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111B21] shrink-0`}
               >
                 <div className="p-4 border-b border-slate-200 dark:border-slate-800 space-y-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <div>
-                      <h1 className="font-display font-bold text-lg text-slate-900 dark:text-white">
-                        {t(language, 'appName')}
-                      </h1>
-                      <p className="text-[11px] text-emerald-600 dark:text-emerald-400">
-                        {t(language, 'tagline')}
-                      </p>
+                  {viewingLockedDrawer ? (
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setViewingLockedDrawer(false)}
+                          className="p-2 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800"
+                          title="Back to chats"
+                        >
+                          <ArrowLeft className="w-4 h-4" />
+                        </button>
+                        <div>
+                          <h1 className="font-display font-bold text-base text-slate-900 dark:text-white flex items-center gap-1.5">
+                            <Lock className="w-4 h-4 text-emerald-600" />
+                            <span>{t(language, 'lockedChats')}</span>
+                          </h1>
+                          <p className="text-[11px] text-slate-500">
+                            {lockedInboxEntries.length} locked conversation(s)
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLockedDrawerUnlocked(false);
+                          setViewingLockedDrawer(false);
+                          if (selectedEntry?.locked) setSelectedConvId(null);
+                        }}
+                        className="px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-[11px] font-medium flex items-center gap-1"
+                        title="Relock Locked Chats drawer"
+                      >
+                        <Lock className="w-3.5 h-3.5 text-emerald-600" />
+                        <span>Relock</span>
+                      </button>
                     </div>
-                    <div className="flex items-center gap-1">
-                      <PWAInstallButton compact />
-                      <button
-                        type="button"
-                        onClick={() => setShowJoinGroup(true)}
-                        className="p-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-emerald-50 dark:hover:bg-slate-800"
-                        title={t(language, 'joinGroup')}
-                      >
-                        <Link2 className="w-4 h-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setShowNewGroup(true)}
-                        className="p-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-emerald-50 dark:hover:bg-slate-800"
-                        title={t(language, 'newGroup')}
-                      >
-                        <Users className="w-4 h-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setActiveTab('contacts')}
-                        className="p-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white"
-                        title={t(language, 'newChat')}
-                      >
-                        <Plus className="w-4 h-4" />
-                      </button>
+                  ) : (
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <h1 className="font-display font-bold text-lg text-slate-900 dark:text-white">
+                          {t(language, 'appName')}
+                        </h1>
+                        <p className="text-[11px] text-emerald-600 dark:text-emerald-400">
+                          {t(language, 'tagline')}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1">
+                        <PWAInstallButton compact />
+                        <button
+                          type="button"
+                          onClick={() => setShowJoinGroup(true)}
+                          className="p-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-emerald-50 dark:hover:bg-slate-800"
+                          title={t(language, 'joinGroup')}
+                        >
+                          <Link2 className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowNewGroup(true)}
+                          className="p-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-emerald-50 dark:hover:bg-slate-800"
+                          title={t(language, 'newGroup')}
+                        >
+                          <Users className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('contacts')}
+                          className="p-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white"
+                          title={t(language, 'newChat')}
+                        >
+                          <Plus className="w-4 h-4" />
+                        </button>
+                      </div>
                     </div>
-                  </div>
+                  )}
 
                   <div className="relative">
                     <Search className="w-4 h-4 text-slate-400 absolute top-2.5 left-3" />
@@ -681,41 +1047,83 @@ export default function App() {
                     />
                   </div>
 
-                  <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-emerald-50/70 dark:bg-[#0B141A]">
-                    {(['all', 'unread', 'archived'] as const).map((f) => (
-                      <button
-                        key={f}
-                        type="button"
-                        onClick={() => setChatFilter(f)}
-                        className={`py-1.5 rounded-lg text-xs font-medium ${
-                          chatFilter === f
-                            ? 'bg-white dark:bg-emerald-700 text-emerald-700 dark:text-white shadow-sm'
-                            : 'text-slate-600 dark:text-slate-400'
-                        }`}
-                      >
-                        {f === 'all'
-                          ? t(language, 'allFilter')
-                          : f === 'unread'
-                            ? t(language, 'unreadFilter')
-                            : t(language, 'archivedChats')}
-                      </button>
-                    ))}
-                  </div>
+                  {!viewingLockedDrawer && (
+                    <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-emerald-50/70 dark:bg-[#0B141A]">
+                      {(['all', 'unread', 'archived'] as const).map((f) => (
+                        <button
+                          key={f}
+                          type="button"
+                          onClick={() => setChatFilter(f)}
+                          className={`py-1.5 rounded-lg text-xs font-medium ${
+                            chatFilter === f
+                              ? 'bg-white dark:bg-emerald-700 text-emerald-700 dark:text-white shadow-sm'
+                              : 'text-slate-600 dark:text-slate-400'
+                          }`}
+                        >
+                          {f === 'all'
+                            ? t(language, 'allFilter')
+                            : f === 'unread'
+                              ? t(language, 'unreadFilter')
+                              : t(language, 'archivedChats')}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 {/* Chat list */}
                 <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
-                  {filteredInbox.length === 0 ? (
-                    <div className="p-8 text-center space-y-3">
-                      <p className="text-sm font-semibold">{t(language, 'noChatsTitle')}</p>
-                      <p className="text-xs text-slate-500">{t(language, 'noChatsHint')}</p>
+                  {!viewingLockedDrawer &&
+                    chatFilter === 'all' &&
+                    !chatSearch.trim() &&
+                    lockedInboxEntries.length > 0 && (
                       <button
                         type="button"
-                        onClick={() => setActiveTab('contacts')}
-                        className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-semibold"
+                        onClick={handleOpenLockedDrawer}
+                        className="w-full px-4 py-3 flex items-center justify-between gap-3 bg-emerald-50/50 dark:bg-emerald-950/20 hover:bg-emerald-100/60 dark:hover:bg-emerald-950/40 transition-colors text-left"
                       >
-                        {t(language, 'newChat')}
+                        <div className="flex items-center gap-3">
+                          <div className="w-9 h-9 rounded-full bg-emerald-100 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300 flex items-center justify-center">
+                            {lockedDrawerUnlocked ? (
+                              <Unlock className="w-4 h-4" />
+                            ) : (
+                              <Lock className="w-4 h-4" />
+                            )}
+                          </div>
+                          <div>
+                            <p className="text-xs font-bold text-slate-900 dark:text-white">
+                              {t(language, 'lockedChats')}
+                            </p>
+                            <p className="text-[11px] text-slate-500">
+                              {lockedDrawerUnlocked ? 'Unlocked — tap to open' : 'Protected with App PIN / Biometrics'}
+                            </p>
+                          </div>
+                        </div>
+                        <span className="px-2 py-0.5 rounded-full bg-emerald-600 text-white text-[11px] font-bold tabular-nums">
+                          {lockedInboxEntries.length}
+                        </span>
                       </button>
+                    )}
+
+                  {filteredInbox.length === 0 ? (
+                    <div className="p-8 text-center space-y-3">
+                      <p className="text-sm font-semibold">
+                        {viewingLockedDrawer ? 'No locked chats' : t(language, 'noChatsTitle')}
+                      </p>
+                      <p className="text-xs text-slate-500">
+                        {viewingLockedDrawer
+                          ? 'Use Lock Chat from any conversation menu to protect sensitive chats.'
+                          : t(language, 'noChatsHint')}
+                      </p>
+                      {!viewingLockedDrawer && (
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('contacts')}
+                          className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-semibold"
+                        >
+                          {t(language, 'newChat')}
+                        </button>
+                      )}
                     </div>
                   ) : (
                     filteredInbox.map((entry) => {
@@ -742,11 +1150,28 @@ export default function App() {
                         ? canSeeUserProfilePhoto(myProfile.uid, peerProf, allowsPeerContact)
                         : Boolean(entry.photoUrl);
 
+                      const hidePreview =
+                        Boolean(entry.locked) && privateInfo?.hideLockedPreviews !== false;
+
                       return (
                         <button
                           key={entry.convId}
                           type="button"
-                          onClick={() => setSelectedConvId(entry.convId)}
+                          onClick={() => {
+                            if (entry.locked && !lockedDrawerUnlocked) {
+                              setVerifyPinModal({
+                                title: t(language, 'lockedChats'),
+                                description: 'Verify with App PIN or biometrics to open this locked chat.',
+                                onVerified: () => {
+                                  setLockedDrawerUnlocked(true);
+                                  setSelectedConvId(entry.convId);
+                                  setVerifyPinModal(null);
+                                },
+                              });
+                            } else {
+                              setSelectedConvId(entry.convId);
+                            }
+                          }}
                           className={`w-full p-3.5 text-left flex items-center gap-3 transition-colors ${
                             active
                               ? 'bg-emerald-50 dark:bg-emerald-950/40'
@@ -775,9 +1200,10 @@ export default function App() {
                             </div>
                             <div className="flex items-center justify-between gap-2 mt-0.5">
                               <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                                {entry.lastMessagePreview}
+                                {hidePreview ? 'Locked chat message' : entry.lastMessagePreview}
                               </p>
                               <div className="flex items-center gap-1 shrink-0">
+                                {entry.locked && <Lock className="w-3 h-3 text-emerald-600" />}
                                 {entry.pinned && <Pin className="w-3 h-3 text-emerald-600" />}
                                 {entry.archived && <Archive className="w-3 h-3 text-slate-400" />}
                                 {entry.unreadCount > 0 && (
@@ -803,11 +1229,13 @@ export default function App() {
                   peerProfile={selectedPeer}
                   isBlocked={isSelectedBlocked}
                   language={language}
+                  theme={theme}
                   allInboxEntries={inbox}
                   onBack={() => setSelectedConvId(null)}
                   onStartCall={handleStartCallWithPeer}
                   onOpenInfo={(conv, members) => setInfoModal({ conv, members })}
                   onToggleBlockPeer={handleToggleBlockPeer}
+                  onToggleLockChat={handleToggleLockChat}
                 />
               ) : (
                 <div className="hidden md:flex flex-1 flex-col items-center justify-center p-8 text-center bg-[#F7FBF8] dark:bg-[#0B141A]">
@@ -854,7 +1282,7 @@ export default function App() {
               contacts={contacts}
               language={language}
               onOpenChatConv={(convId) => {
-                setSelectedConvId(convId);
+                setPendingOpenConvId(convId);
                 setActiveTab('chats');
               }}
               onProfileUpdated={async () => {
@@ -899,28 +1327,30 @@ export default function App() {
           )}
         </div>
 
-        {/* Mobile Bottom Tab Navigation (<= 15% sticky height, >= 44px touch targets) */}
-        <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-white/95 dark:bg-[#111B21]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid grid-cols-7 items-center">
-          {navItems.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => {
-                if (item.id === 'settings') setSettingsInitialSection('profile');
-                setActiveTab(item.id);
-                if (item.id !== 'chats') setSelectedConvId(null);
-              }}
-              className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 ${
-                activeTab === item.id
-                  ? 'text-emerald-600 dark:text-emerald-400'
-                  : 'text-slate-500 dark:text-slate-400'
-              }`}
-            >
-              {item.icon}
-              <span className="text-[10px] font-medium truncate max-w-full px-0.5">{item.label}</span>
-            </button>
-          ))}
-        </nav>
+        {/* Mobile Bottom Tab Navigation (hidden inside active chat) */}
+        {!isMobileChatOpen && (
+          <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-white/95 dark:bg-[#111B21]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid grid-cols-7 items-center">
+            {navItems.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  if (item.id === 'settings') setSettingsInitialSection('profile');
+                  setActiveTab(item.id);
+                  if (item.id !== 'chats') setSelectedConvId(null);
+                }}
+                className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 ${
+                  activeTab === item.id
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : 'text-slate-500 dark:text-slate-400'
+                }`}
+              >
+                {item.icon}
+                <span className="text-[10px] font-medium truncate max-w-full px-0.5">{item.label}</span>
+              </button>
+            ))}
+          </nav>
+        )}
 
         {/* Modals & Call Overlay */}
         {showNewGroup && (
@@ -954,11 +1384,46 @@ export default function App() {
             conversation={infoModal.conv}
             members={infoModal.members}
             contacts={contacts}
+            isBlocked={infoModalBlocked}
+            isLocked={Boolean(infoModalEntry?.locked)}
+            onToggleBlockPeer={handleToggleBlockPeer}
+            onToggleLockChat={
+              infoModalEntry ? () => handleToggleLockChat(infoModalEntry) : undefined
+            }
             onClose={() => setInfoModal(null)}
             onLeftGroup={() => {
               setInfoModal(null);
               setSelectedConvId(null);
             }}
+          />
+        )}
+
+        {verifyPinModal && (
+          <VerifyPinModal
+            uid={myProfile.uid}
+            pinHash={privateInfo?.pinHash}
+            biometricEnabled={privateInfo?.biometricEnabled}
+            title={verifyPinModal.title}
+            description={verifyPinModal.description}
+            onSuccess={verifyPinModal.onVerified}
+            onCancel={() => setVerifyPinModal(null)}
+          />
+        )}
+
+        {createPinForLock && (
+          <CreatePinModal
+            uid={myProfile.uid}
+            description={`Set a 4–6 digit App PIN to lock "${createPinForLock.title}".`}
+            onCreated={async () => {
+              const targetConvId = createPinForLock.convId;
+              setCreatePinForLock(null);
+              if (firebaseUser) await loadAccountDocs(firebaseUser);
+              await updateInboxFlags(myProfile.uid, targetConvId, { locked: true });
+              if (selectedConvId === targetConvId && !viewingLockedDrawer) {
+                setSelectedConvId(null);
+              }
+            }}
+            onCancel={() => setCreatePinForLock(null)}
           />
         )}
 
@@ -968,6 +1433,20 @@ export default function App() {
             language={language}
             onClose={() => setActiveCall(null)}
           />
+        )}
+
+        {actionAlert && (
+          <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 max-w-sm rounded-2xl bg-rose-50 dark:bg-[#111B21] border border-rose-300 dark:border-rose-800 px-4 py-3 shadow-xl flex items-center gap-2.5 text-xs">
+            <ShieldAlert className="w-4 h-4 text-rose-600 shrink-0" />
+            <span className="text-rose-800 dark:text-rose-300 flex-1">{actionAlert}</span>
+            <button
+              type="button"
+              onClick={() => setActionAlert('')}
+              className="p-1 text-slate-400 hover:text-slate-600"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
         )}
 
         {securityAlert && (

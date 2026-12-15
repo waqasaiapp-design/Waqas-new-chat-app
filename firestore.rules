@@ -65,6 +65,19 @@ service cloud.firestore {
         get(/databases/$(database)/documents/conversations/$(convId)/members/$(request.auth.uid)).data.role == 'admin';
     }
 
+    function otherDirectPeer(convId) {
+      return convId.split('__')[0] == request.auth.uid ? convId.split('__')[1] : convId.split('__')[0];
+    }
+
+    function isDirectPeerBlocked(convId) {
+      return get(/databases/$(database)/documents/conversations/$(convId)).data.type == 'direct' &&
+        convId.split('__').size() == 2 &&
+        (
+          exists(/databases/$(database)/documents/users/$(otherDirectPeer(convId))/blockedUsers/$(request.auth.uid)) ||
+          exists(/databases/$(database)/documents/users/$(request.auth.uid)/blockedUsers/$(otherDirectPeer(convId)))
+        );
+    }
+
     // --- Validation Blueprints ---
     function isValidUserProfile(data) {
       return data.keys().hasAll([
@@ -115,7 +128,9 @@ service cloud.firestore {
         data.keys().hasOnly([
           'uid', 'email', 'emailLower', 'phoneNumber', 'authMethod',
           'pinHash', 'biometricEnabled', 'notifyMessages', 'notifyCalls',
-          'notifyGroups', 'notifyStatus', 'language', 'theme', 'updatedAt'
+          'notifyGroups', 'notifyStatus', 'notifySound', 'notifyVibrate',
+          'hideLockedPreviews', 'fcmToken', 'fcmUpdatedAtMs',
+          'language', 'theme', 'updatedAt'
         ]) &&
         isValidId(data.uid) &&
         (!('email' in data) || isStringBounded(data.email, 0, 254)) &&
@@ -128,6 +143,11 @@ service cloud.firestore {
         data.notifyCalls is bool &&
         data.notifyGroups is bool &&
         data.notifyStatus is bool &&
+        (!('notifySound' in data) || data.notifySound is bool) &&
+        (!('notifyVibrate' in data) || data.notifyVibrate is bool) &&
+        (!('hideLockedPreviews' in data) || data.hideLockedPreviews is bool) &&
+        (!('fcmToken' in data) || isStringBounded(data.fcmToken, 0, 512)) &&
+        (!('fcmUpdatedAtMs' in data) || data.fcmUpdatedAtMs is number) &&
         data.language in ['en', 'ur'] &&
         data.theme in ['light', 'dark'] &&
         data.updatedAt is timestamp;
@@ -169,6 +189,14 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidBlockedPeer(data) {
+      return data.keys().hasAll(['blockedUid', 'blocked', 'updatedAt']) &&
+        data.keys().hasOnly(['blockedUid', 'blocked', 'updatedAt']) &&
+        isValidId(data.blockedUid) &&
+        data.blocked is bool &&
+        data.updatedAt is timestamp;
+    }
+
     function isValidInboxEntry(data) {
       return data.keys().hasAll([
           'convId', 'type', 'title', 'photoUrl', 'lastMessagePreview',
@@ -178,7 +206,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'convId', 'type', 'peerUid', 'title', 'photoUrl', 'lastMessagePreview',
           'lastMessageSenderId', 'lastMessageAt', 'unreadCount',
-          'pinned', 'archived', 'mutedUntil', 'updatedAt'
+          'pinned', 'archived', 'locked', 'mutedUntil', 'updatedAt'
         ]) &&
         isValidId(data.convId) &&
         data.type in ['direct', 'group'] &&
@@ -191,6 +219,7 @@ service cloud.firestore {
         data.unreadCount is number && data.unreadCount >= 0 && data.unreadCount <= 100000 &&
         data.pinned is bool &&
         data.archived is bool &&
+        (!('locked' in data) || data.locked is bool) &&
         data.mutedUntil is number && data.mutedUntil >= 0 &&
         data.updatedAt is timestamp;
     }
@@ -254,6 +283,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'senderId', 'senderName', 'type', 'text', 'ciphertext', 'iv', 'senderPublicKeyJwk',
           'isEncrypted', 'mediaUrl', 'mediaName', 'mediaSize', 'mediaMime', 'audioDuration',
+          'viewOnce', 'viewOnceConsumed', 'viewOnceOpenedAt', 'viewOnceOpenedByUid',
           'replyToId', 'replyPreview', 'forwarded', 'edited', 'deletedForEveryone',
           'deletedForIds', 'deliveredByIds', 'readByIds', 'reactionEntries',
           'createdAt', 'updatedAt'
@@ -271,6 +301,10 @@ service cloud.firestore {
         (!('mediaSize' in data) || (data.mediaSize is number && data.mediaSize >= 0)) &&
         (!('mediaMime' in data) || isStringBounded(data.mediaMime, 0, 120)) &&
         (!('audioDuration' in data) || (data.audioDuration is number && data.audioDuration >= 0)) &&
+        (!('viewOnce' in data) || data.viewOnce is bool) &&
+        (!('viewOnceConsumed' in data) || data.viewOnceConsumed is bool) &&
+        (!('viewOnceOpenedAt' in data) || data.viewOnceOpenedAt is timestamp) &&
+        (!('viewOnceOpenedByUid' in data) || isStringBounded(data.viewOnceOpenedByUid, 0, 128)) &&
         (!('replyToId' in data) || isStringBounded(data.replyToId, 0, 128)) &&
         (!('replyPreview' in data) || isStringBounded(data.replyPreview, 0, 200)) &&
         data.forwarded is bool &&
@@ -433,6 +467,7 @@ service cloud.firestore {
           incoming().diff(existing()).affectedKeys().hasOnly([
             'email', 'emailLower', 'phoneNumber', 'pinHash', 'biometricEnabled',
             'notifyMessages', 'notifyCalls', 'notifyGroups', 'notifyStatus',
+            'notifySound', 'notifyVibrate', 'hideLockedPreviews', 'fcmToken', 'fcmUpdatedAtMs',
             'language', 'theme', 'updatedAt'
           ]);
         allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(docId) && isOwner(userId);
@@ -481,6 +516,30 @@ service cloud.firestore {
           incoming().updatedAt == request.time &&
           incoming().diff(existing()).affectedKeys().hasOnly(['allowed', 'updatedAt']);
         allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(viewerUid) && isOwner(userId);
+      }
+
+      // Mutual non-PII block enforcement gate (readable only by owner or blocked targetUid)
+      match /blockedUsers/{targetUid} {
+        allow get: if isVerifiedUser() && isValidId(userId) && isValidId(targetUid) &&
+          (isOwner(userId) || request.auth.uid == targetUid);
+        allow list: if isVerifiedUser() && isOwner(userId);
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(targetUid) &&
+          isOwner(userId) &&
+          isValidBlockedPeer(incoming()) &&
+          incoming().blockedUid == targetUid &&
+          incoming().blocked == true &&
+          incoming().updatedAt == request.time;
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(targetUid) &&
+          isOwner(userId) &&
+          isValidBlockedPeer(incoming()) &&
+          incoming().blockedUid == existing().blockedUid &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['blocked', 'updatedAt']);
+        allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(targetUid) && isOwner(userId);
       }
 
       // Per-user conversation inbox index
@@ -721,6 +780,7 @@ service cloud.firestore {
           isValidId(convId) &&
           isValidId(messageId) &&
           isConversationMember(convId) &&
+          !isDirectPeerBlocked(convId) &&
           isValidMessage(incoming()) &&
           incoming().senderId == request.auth.uid &&
           incoming().createdAt == request.time &&
@@ -743,7 +803,21 @@ service cloud.firestore {
             (
               existing().senderId == request.auth.uid &&
               incoming().diff(existing()).affectedKeys().hasOnly([
-                'text', 'ciphertext', 'iv', 'edited', 'deletedForEveryone', 'updatedAt'
+                'text', 'ciphertext', 'iv', 'edited', 'deletedForEveryone', 'mediaUrl', 'updatedAt'
+              ])
+            ) ||
+            (
+              existing().senderId != request.auth.uid &&
+              ('viewOnce' in existing()) &&
+              existing().viewOnce == true &&
+              (!('viewOnceConsumed' in existing()) || existing().viewOnceConsumed == false) &&
+              incoming().viewOnce == true &&
+              incoming().viewOnceConsumed == true &&
+              incoming().viewOnceOpenedByUid == request.auth.uid &&
+              incoming().viewOnceOpenedAt == request.time &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'viewOnceConsumed', 'viewOnceOpenedAt', 'viewOnceOpenedByUid',
+                'mediaUrl', 'deliveredByIds', 'readByIds', 'updatedAt'
               ])
             ) ||
             (
@@ -796,6 +870,8 @@ service cloud.firestore {
         incoming().callId == callId &&
         incoming().callerId == request.auth.uid &&
         request.auth.uid in incoming().participantIds &&
+        !exists(/databases/$(database)/documents/users/$(incoming().calleeId)/blockedUsers/$(request.auth.uid)) &&
+        !exists(/databases/$(database)/documents/users/$(request.auth.uid)/blockedUsers/$(incoming().calleeId)) &&
         incoming().startedAt == request.time &&
         incoming().updatedAt == request.time;
       allow update: if isVerifiedUser() &&

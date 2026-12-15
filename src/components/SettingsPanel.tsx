@@ -19,6 +19,7 @@ import {
   Lock,
   LogOut,
   Moon,
+  Palette,
   Shield,
   Smartphone,
   Sun,
@@ -27,6 +28,7 @@ import {
 } from 'lucide-react';
 import { LinkedDevicesSection } from './LinkedDevicesSection';
 import { PWAInstallButton } from './PWAControls';
+import { WallpaperPickerModal } from './WallpaperPickerModal';
 import { t } from '../i18n/translations';
 import {
   deleteAccountPermanently,
@@ -36,6 +38,12 @@ import {
 import { hashAppPin } from '../lib/crypto';
 import { auth, formatAppError } from '../lib/firebase';
 import { uploadProfilePhoto } from '../lib/mediaUpload';
+import {
+  PushRegistrationStatus,
+  registerWebPushNotifications,
+  showServiceWorkerNotification,
+  syncPushPrefsToServiceWorker,
+} from '../lib/pushService';
 import {
   ContactRecord,
   Language,
@@ -84,12 +92,32 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const [section, setSection] = useState<SettingsSection>(initialSection || 'profile');
   const [statusBanner, setStatusBanner] = useState('');
   const [errorBanner, setErrorBanner] = useState('');
+  const [showWallpaperModal, setShowWallpaperModal] = useState(false);
+  const [pushStatus, setPushStatus] = useState<PushRegistrationStatus | null>(null);
+  const [checkingPush, setCheckingPush] = useState(false);
 
   useEffect(() => {
     if (initialSection) {
       setSection(initialSection);
     }
   }, [initialSection]);
+
+  const currentPushPrefs = {
+    notifySound: privateInfo?.notifySound !== false,
+    notifyVibrate: privateInfo?.notifyVibrate !== false,
+    hideLockedPreviews: privateInfo?.hideLockedPreviews !== false,
+  };
+
+  useEffect(() => {
+    if (section !== 'notifications') return;
+    let active = true;
+    registerWebPushNotifications(myProfile.uid, currentPushPrefs, false).then((st) => {
+      if (active) setPushStatus(st);
+    });
+    return () => {
+      active = false;
+    };
+  }, [section, myProfile.uid, privateInfo?.notifySound, privateInfo?.notifyVibrate, privateInfo?.hideLockedPreviews]);
 
   // Profile edit state
   const [fullName, setFullName] = useState(myProfile.fullName);
@@ -259,18 +287,26 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   };
 
   const handleRequestBrowserNotifications = async () => {
-    if (!('Notification' in window)) {
-      fail('Browser notifications are not supported on this device.');
-      return;
-    }
-    const perm = await Notification.requestPermission();
-    if (perm === 'granted') {
-      new Notification('WAQAS CHAT', {
-        body: 'Push notifications are now active.',
-      });
-      notify('Notification permission granted.');
-    } else {
-      fail(`Notification permission status: ${perm}`);
+    setCheckingPush(true);
+    try {
+      const status = await registerWebPushNotifications(myProfile.uid, currentPushPrefs, true);
+      setPushStatus(status);
+      if (status.permission === 'granted') {
+        await showServiceWorkerNotification({
+          kind: 'message',
+          title: 'WAQAS CHAT',
+          body: 'Background message and incoming call alerts are enabled.',
+          notifySound: currentPushPrefs.notifySound,
+          notifyVibrate: currentPushPrefs.notifyVibrate,
+        });
+        notify(status.note);
+      } else {
+        fail(status.note);
+      }
+    } catch (err) {
+      fail(err);
+    } finally {
+      setCheckingPush(false);
     }
   };
 
@@ -694,24 +730,54 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
 
           {section === 'notifications' && (
             <div className="space-y-4 text-xs">
-              <button
-                type="button"
-                onClick={handleRequestBrowserNotifications}
-                className="px-4 py-2.5 rounded-xl bg-emerald-600 text-white font-semibold"
-              >
-                Enable Browser Push Notifications
-              </button>
+              <div className="p-3.5 rounded-xl bg-emerald-50/70 dark:bg-[#0B141A] border border-emerald-200 dark:border-slate-800 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="font-semibold text-sm text-slate-900 dark:text-white">
+                      Background & Call Alerts
+                    </p>
+                    <p className="text-[11px] text-slate-500">
+                      Permission: <strong>{pushStatus?.permission || (typeof Notification !== 'undefined' ? Notification.permission : 'unsupported')}</strong>
+                      {pushStatus?.swReady ? ' · Service Worker Active' : ''}
+                      {pushStatus?.token ? ' · FCM Token Registered' : ''}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={checkingPush}
+                    onClick={handleRequestBrowserNotifications}
+                    className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-semibold"
+                  >
+                    {checkingPush ? 'Checking...' : 'Enable Push & Call Alerts'}
+                  </button>
+                </div>
+                {pushStatus?.note && (
+                  <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+                    {pushStatus.note}
+                  </p>
+                )}
+              </div>
+
               {[
                 { key: 'notifyMessages', label: 'New Message Notifications' },
                 { key: 'notifyCalls', label: 'Incoming & Missed Call Notifications' },
                 { key: 'notifyGroups', label: 'Group Message Notifications' },
                 { key: 'notifyStatus', label: 'Status Update Notifications' },
+                { key: 'notifySound', label: 'Notification & Ring Tone Sound' },
+                { key: 'notifyVibrate', label: 'Vibration on Messages & Calls' },
+                { key: 'hideLockedPreviews', label: 'Hide Locked Chat Previews in Notifications' },
               ].map((item) => {
                 const k = item.key as keyof Pick<
                   UserPrivateInfo,
-                  'notifyMessages' | 'notifyCalls' | 'notifyGroups' | 'notifyStatus'
+                  | 'notifyMessages'
+                  | 'notifyCalls'
+                  | 'notifyGroups'
+                  | 'notifyStatus'
+                  | 'notifySound'
+                  | 'notifyVibrate'
+                  | 'hideLockedPreviews'
                 >;
-                const checked = privateInfo ? Boolean(privateInfo[k]) : true;
+                const checked = privateInfo && privateInfo[k] !== undefined ? Boolean(privateInfo[k]) : true;
                 return (
                   <label key={item.key} className="flex items-center justify-between cursor-pointer pt-2">
                     <span>{item.label}</span>
@@ -719,8 +785,15 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                       type="checkbox"
                       checked={checked}
                       onChange={async (e) => {
+                        const val = e.target.checked;
                         try {
-                          await updatePrivatePreferences(myProfile.uid, { [k]: e.target.checked });
+                          await updatePrivatePreferences(myProfile.uid, { [k]: val });
+                          syncPushPrefsToServiceWorker({
+                            notifySound: k === 'notifySound' ? val : currentPushPrefs.notifySound,
+                            notifyVibrate: k === 'notifyVibrate' ? val : currentPushPrefs.notifyVibrate,
+                            hideLockedPreviews:
+                              k === 'hideLockedPreviews' ? val : currentPushPrefs.hideLockedPreviews,
+                          });
                           await onProfileUpdated();
                           notify('Notification preferences saved.');
                         } catch (err) {
@@ -731,6 +804,15 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   </label>
                 );
               })}
+
+              <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 text-[11px] text-slate-500 space-y-1">
+                <p className="font-semibold text-slate-700 dark:text-slate-300">
+                  Android PWA Background Tips
+                </p>
+                <p>
+                  For reliable incoming call & message banners while using other apps on Android, install WAQAS CHAT as a PWA, allow Chrome notifications for this site, and set App Battery Usage to Unrestricted in Android settings.
+                </p>
+              </div>
             </div>
           )}
 
@@ -810,6 +892,23 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   </button>
                 </div>
               </div>
+
+              <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+                <div>
+                  <p className="font-semibold text-sm">{t(language, 'wallpaper')}</p>
+                  <p className="text-[11px] text-slate-500">
+                    Customize the doodle background pattern for your chats
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowWallpaperModal(true)}
+                  className="px-3.5 py-2 rounded-xl border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 font-medium flex items-center gap-1.5 hover:bg-emerald-50 dark:hover:bg-slate-800"
+                >
+                  <Palette className="w-4 h-4" />
+                  <span>{t(language, 'changeWallpaper')}</span>
+                </button>
+              </div>
             </div>
           )}
 
@@ -843,6 +942,14 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           )}
         </div>
       </div>
+
+      {showWallpaperModal && (
+        <WallpaperPickerModal
+          uid={myProfile.uid}
+          theme={theme}
+          onClose={() => setShowWallpaperModal(false)}
+        />
+      )}
     </div>
   );
 };

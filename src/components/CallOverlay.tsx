@@ -12,6 +12,7 @@ import {
 import { t } from '../i18n/translations';
 import { auth } from '../lib/firebase';
 import { updateCallRecordStatus } from '../lib/chatService';
+import { dispatchServerPush } from '../lib/pushService';
 import { wsClient } from '../lib/wsClient';
 import { Language } from '../types/chat';
 
@@ -23,6 +24,7 @@ export interface ActiveCallSession {
   peerName: string;
   peerPhoto: string;
   remoteOffer?: RTCSessionDescriptionInit;
+  autoAnswer?: boolean;
 }
 
 interface CallOverlayProps {
@@ -52,6 +54,7 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({ session, language, onC
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
   const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
   const timerRef = useRef<number | null>(null);
+  const autoAnsweredRef = useRef(false);
 
   const cleanupMediaAndPc = () => {
     if (timerRef.current) {
@@ -144,7 +147,33 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({ session, language, onC
     return stream;
   };
 
-  // Start outgoing call immediately
+  const handleAcceptIncoming = async () => {
+    if (!session.remoteOffer) return;
+    setStatus('connecting');
+    setStatusDetail('Connecting...');
+    try {
+      const stream = await acquireMedia(session.callType === 'video', facingMode);
+      const pc = await createPeerConnection();
+      stream.getTracks().forEach((tr) => pc.addTrack(tr, stream));
+      await pc.setRemoteDescription(new RTCSessionDescription(session.remoteOffer));
+      for (const ice of pendingIceRef.current) {
+        await pc.addIceCandidate(new RTCIceCandidate(ice));
+      }
+      pendingIceRef.current = [];
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      wsClient.send({
+        type: 'call:answer',
+        callId: session.callId,
+        targetUid: session.peerUid,
+        answer,
+      });
+    } catch {
+      setStatusDetail('Microphone/camera permission required to answer');
+    }
+  };
+
+  // Start outgoing call or notify ringing on incoming
   useEffect(() => {
     let mounted = true;
     const initOutgoing = async () => {
@@ -164,14 +193,28 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({ session, language, onC
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
 
+        const callerName = auth.currentUser?.displayName || 'WAQAS CHAT User';
+        const callerPhoto = auth.currentUser?.photoURL || '';
+
         wsClient.send({
           type: 'call:invite',
           callId: session.callId,
           targetUid: session.peerUid,
           callType: session.callType,
-          callerName: auth.currentUser?.displayName || 'WAQAS CHAT User',
-          callerPhoto: auth.currentUser?.photoURL || '',
+          callerName,
+          callerPhoto,
           offer,
+        });
+
+        dispatchServerPush({
+          targetUids: [session.peerUid],
+          kind: 'call',
+          callId: session.callId,
+          callType: session.callType,
+          callerName,
+          callerPhoto,
+          title: `Incoming ${session.callType} call`,
+          body: `${callerName} is calling you on WAQAS CHAT`,
         });
       } catch {
         setStatusDetail('Camera or microphone permission denied');
@@ -185,6 +228,14 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({ session, language, onC
 
       if (evt.type === 'call:ringing') {
         setStatusDetail('Ringing...');
+      } else if (evt.type === 'call:blocked') {
+        setStatus('ended');
+        setStatusDetail('Cannot call — user is blocked');
+        await updateCallRecordStatus(session.callId, 'rejected', 0);
+        window.setTimeout(() => {
+          cleanupMediaAndPc();
+          onClose();
+        }, 2000);
       } else if (evt.type === 'call:target_offline') {
         setStatusDetail('User is offline (missed call logged)');
         await updateCallRecordStatus(session.callId, 'missed', 0);
@@ -228,31 +279,17 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({ session, language, onC
     };
   }, [session.callId]);
 
-  const handleAcceptIncoming = async () => {
-    if (!session.remoteOffer) return;
-    setStatus('connecting');
-    setStatusDetail('Connecting...');
-    try {
-      const stream = await acquireMedia(session.callType === 'video', facingMode);
-      const pc = await createPeerConnection();
-      stream.getTracks().forEach((tr) => pc.addTrack(tr, stream));
-      await pc.setRemoteDescription(new RTCSessionDescription(session.remoteOffer));
-      for (const ice of pendingIceRef.current) {
-        await pc.addIceCandidate(new RTCIceCandidate(ice));
-      }
-      pendingIceRef.current = [];
-      const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
-      wsClient.send({
-        type: 'call:answer',
-        callId: session.callId,
-        targetUid: session.peerUid,
-        answer,
-      });
-    } catch {
-      setStatusDetail('Microphone/camera permission required to answer');
+  useEffect(() => {
+    if (
+      session.direction === 'incoming' &&
+      session.autoAnswer &&
+      session.remoteOffer &&
+      !autoAnsweredRef.current
+    ) {
+      autoAnsweredRef.current = true;
+      handleAcceptIncoming();
     }
-  };
+  }, [session.autoAnswer, session.direction, session.remoteOffer]);
 
   const handleDecline = async () => {
     wsClient.send({

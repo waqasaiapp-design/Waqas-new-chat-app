@@ -1,7 +1,12 @@
 import { initializeApp } from 'firebase/app';
 import { getAuth, User } from 'firebase/auth';
 import { Database, getDatabase } from 'firebase/database';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import {
+  doc,
+  getDocFromServer,
+  getFirestore,
+  initializeFirestore,
+} from 'firebase/firestore';
 import { FirebaseStorage, getStorage } from 'firebase/storage';
 import firebaseConfig from '../../firebase-applet-config.json';
 
@@ -10,10 +15,33 @@ const resolvedDatabaseUrl =
   (import.meta.env.VITE_FIREBASE_DATABASE_URL as string | undefined) ||
   '';
 
-const app = initializeApp(
+export const hasValidFirebaseConfig = Boolean(
+  firebaseConfig?.projectId &&
+    firebaseConfig.projectId !== 'remixed-project-id' &&
+    firebaseConfig?.apiKey &&
+    firebaseConfig?.authDomain &&
+    firebaseConfig?.appId &&
+    firebaseConfig?.firestoreDatabaseId
+);
+
+if (!hasValidFirebaseConfig && typeof console !== 'undefined') {
+  console.error('Firebase client configuration in firebase-applet-config.json is incomplete.');
+}
+
+export const app = initializeApp(
   resolvedDatabaseUrl ? { ...firebaseConfig, databaseURL: resolvedDatabaseUrl } : firebaseConfig
 );
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const db = (() => {
+  try {
+    return initializeFirestore(
+      app,
+      { experimentalForceLongPolling: true },
+      firebaseConfig.firestoreDatabaseId
+    );
+  } catch {
+    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+  }
+})();
 export const auth = getAuth(app);
 export const storage: FirebaseStorage | null = firebaseConfig.storageBucket
   ? getStorage(app, `gs://${firebaseConfig.storageBucket}`)
@@ -167,12 +195,15 @@ export function formatAppError(
 }
 
 export async function testConnection(): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return false;
+  }
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
     return true;
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Firestore connection failed: client is offline.');
+      console.error('Please check your Firebase configuration.');
     }
     return false;
   }

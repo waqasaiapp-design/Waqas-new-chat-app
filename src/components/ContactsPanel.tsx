@@ -1,13 +1,16 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Ban,
   MessageSquare,
   Phone,
   Search,
   ShieldAlert,
+  ShieldCheck,
   UserCheck,
   UserPlus,
   Users,
   Video,
+  X,
 } from 'lucide-react';
 import { t } from '../i18n/translations';
 import {
@@ -42,6 +45,8 @@ export const ContactsPanel: React.FC<ContactsPanelProps> = ({
   const [savedProfiles, setSavedProfiles] = useState<Record<string, UserProfile>>({});
   const [allowedViewersMap, setAllowedViewersMap] = useState<Record<string, boolean>>({});
   const [syncMessage, setSyncMessage] = useState('');
+  const [profileModalUser, setProfileModalUser] = useState<UserProfile | null>(null);
+  const [busyUid, setBusyUid] = useState<string | null>(null);
   const [, setPresenceTick] = useState(0);
 
   useEffect(() => {
@@ -141,6 +146,47 @@ export const ContactsPanel: React.FC<ContactsPanelProps> = ({
 
   const contactByUid = new Map(contacts.map((c) => [c.contactUid, c]));
 
+  const handleToggleBlockUser = async (peer: UserProfile) => {
+    const existing = contactByUid.get(peer.uid);
+    const nextBlocked = !existing?.blocked;
+    setBusyUid(peer.uid);
+    try {
+      await addOrUpdateContact(
+        myProfile.uid,
+        peer.uid,
+        existing?.displayName || peer.fullName,
+        nextBlocked
+      );
+      setSyncMessage(
+        nextBlocked
+          ? `${peer.fullName} has been blocked. They can no longer send you messages or call you.`
+          : `${peer.fullName} has been unblocked.`
+      );
+    } finally {
+      setBusyUid(null);
+    }
+  };
+
+  const modalContact = profileModalUser ? contactByUid.get(profileModalUser.uid) : undefined;
+  const modalIsBlocked = Boolean(modalContact?.blocked);
+  const modalAllowsContact = profileModalUser
+    ? Boolean(allowedViewersMap[profileModalUser.uid])
+    : false;
+  const modalShowPhoto = profileModalUser
+    ? canSeeUserProfilePhoto(myProfile.uid, profileModalUser, modalAllowsContact)
+    : false;
+  const modalPresence = profileModalUser
+    ? resolveVisiblePresence({
+        viewerUid: myProfile.uid,
+        targetProfile: profileModalUser,
+        realtimePresence: presenceService.getUserPresence(profileModalUser.uid),
+        targetAllowsViewerAsContact: modalAllowsContact,
+        viewerConnectionState: presenceService.getConnectionState(),
+        language,
+        nowMs: presenceService.getServerNowMs(),
+      })
+    : null;
+
   return (
     <div className="flex-1 overflow-y-auto p-6 max-w-3xl mx-auto w-full space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -207,7 +253,11 @@ export const ContactsPanel: React.FC<ContactsPanelProps> = ({
               });
               return (
                 <div key={user.uid} className="p-4 flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-3 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => setProfileModalUser(user)}
+                    className="flex items-center gap-3 min-w-0 text-left flex-1"
+                  >
                     <div className="relative w-10 h-10 rounded-full bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 font-semibold flex items-center justify-center overflow-hidden shrink-0">
                       {showPhoto ? (
                         <img src={user.photoUrl} alt={user.fullName} referrerPolicy="no-referrer" className="w-full h-full object-cover" />
@@ -222,7 +272,10 @@ export const ContactsPanel: React.FC<ContactsPanelProps> = ({
                       )}
                     </div>
                     <div className="min-w-0">
-                      <p className="text-sm font-semibold truncate">{user.fullName}</p>
+                      <p className="text-sm font-semibold truncate">
+                        {user.fullName}{' '}
+                        {saved?.blocked && <span className="text-rose-500 text-xs">(Blocked)</span>}
+                      </p>
                       <p className="text-xs text-slate-500 truncate">
                         @{user.username} ·{' '}
                         <span className={resolved.showOnlineIndicator ? 'text-emerald-600 dark:text-emerald-400 font-medium' : ''}>
@@ -230,11 +283,11 @@ export const ContactsPanel: React.FC<ContactsPanelProps> = ({
                         </span>
                       </p>
                     </div>
-                  </div>
+                  </button>
                   <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       type="button"
-                      onClick={() => addOrUpdateContact(myProfile.uid, user.uid, user.fullName, false)}
+                      onClick={() => addOrUpdateContact(myProfile.uid, user.uid, user.fullName, Boolean(saved?.blocked))}
                       className="p-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-emerald-50 dark:hover:bg-slate-800"
                       title={saved ? 'Saved contact' : 'Add to contacts'}
                     >
@@ -284,7 +337,12 @@ export const ContactsPanel: React.FC<ContactsPanelProps> = ({
                 : null;
               return (
                 <div key={c.contactUid} className="p-4 flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-3 min-w-0">
+                  <button
+                    type="button"
+                    disabled={!peer}
+                    onClick={() => peer && setProfileModalUser(peer)}
+                    className="flex items-center gap-3 min-w-0 text-left flex-1 disabled:cursor-default"
+                  >
                     <div className="relative w-10 h-10 rounded-full bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 font-semibold flex items-center justify-center overflow-hidden shrink-0">
                       {showPhoto && peer ? (
                         <img src={peer.photoUrl} alt={c.displayName} referrerPolicy="no-referrer" className="w-full h-full object-cover" />
@@ -315,7 +373,7 @@ export const ContactsPanel: React.FC<ContactsPanelProps> = ({
                         )}
                       </p>
                     </div>
-                  </div>
+                  </button>
 
                   {peer && (
                     <div className="flex items-center gap-1 shrink-0">
@@ -347,8 +405,13 @@ export const ContactsPanel: React.FC<ContactsPanelProps> = ({
                       </button>
                       <button
                         type="button"
-                        onClick={() => addOrUpdateContact(myProfile.uid, c.contactUid, c.displayName, !c.blocked)}
-                        className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs"
+                        disabled={busyUid === peer.uid}
+                        onClick={() => handleToggleBlockUser(peer)}
+                        className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium ${
+                          c.blocked
+                            ? 'border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-400'
+                            : 'border-rose-200 dark:border-rose-800 text-rose-600 dark:text-rose-400'
+                        }`}
                       >
                         {c.blocked ? 'Unblock' : 'Block'}
                       </button>
@@ -377,6 +440,150 @@ export const ContactsPanel: React.FC<ContactsPanelProps> = ({
           </div>
         )}
       </section>
+
+      {/* Contact / User Profile Modal */}
+      {profileModalUser && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+          onClick={() => setProfileModalUser(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="max-w-sm w-full rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111B21] p-6 space-y-5"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-display font-bold text-base">Contact Profile</h3>
+              <button
+                type="button"
+                onClick={() => setProfileModalUser(null)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex flex-col items-center text-center space-y-2">
+              <div className="w-20 h-20 rounded-full bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 font-bold text-2xl flex items-center justify-center overflow-hidden">
+                {modalShowPhoto ? (
+                  <img
+                    src={profileModalUser.photoUrl}
+                    alt={profileModalUser.fullName}
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  profileModalUser.fullName.slice(0, 1).toUpperCase()
+                )}
+              </div>
+              <div>
+                <h4 className="text-lg font-bold">{profileModalUser.fullName}</h4>
+                <p className="text-xs text-slate-500">
+                  @{profileModalUser.username} · {modalPresence?.statusLabel || 'Offline'}
+                </p>
+                {profileModalUser.waqasId && (
+                  <p className="text-[11px] font-mono text-emerald-600 dark:text-emerald-400 mt-0.5">
+                    ID: {profileModalUser.waqasId}
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {profileModalUser.about && (
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#0B141A] text-xs text-slate-600 dark:text-slate-300">
+                <span className="block text-[10px] uppercase tracking-wide text-slate-400 mb-0.5">
+                  About
+                </span>
+                {profileModalUser.about}
+              </div>
+            )}
+
+            <div className="grid grid-cols-3 gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const target = profileModalUser;
+                  setProfileModalUser(null);
+                  onStartChat(target);
+                }}
+                className="py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex flex-col items-center gap-1"
+              >
+                <MessageSquare className="w-4 h-4" />
+                <span>Message</span>
+              </button>
+              <button
+                type="button"
+                disabled={modalIsBlocked}
+                onClick={() => {
+                  const target = profileModalUser;
+                  setProfileModalUser(null);
+                  onStartCall(target, 'voice');
+                }}
+                className="py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 text-xs font-medium flex flex-col items-center gap-1"
+              >
+                <Phone className="w-4 h-4 text-emerald-600" />
+                <span>Voice</span>
+              </button>
+              <button
+                type="button"
+                disabled={modalIsBlocked}
+                onClick={() => {
+                  const target = profileModalUser;
+                  setProfileModalUser(null);
+                  onStartCall(target, 'video');
+                }}
+                className="py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 text-xs font-medium flex flex-col items-center gap-1"
+              >
+                <Video className="w-4 h-4 text-emerald-600" />
+                <span>Video</span>
+              </button>
+            </div>
+
+            <div className="space-y-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+              <button
+                type="button"
+                disabled={busyUid === profileModalUser.uid}
+                onClick={() => handleToggleBlockUser(profileModalUser)}
+                className={`w-full py-2.5 px-3 rounded-xl border text-xs font-semibold flex items-center justify-center gap-2 ${
+                  modalIsBlocked
+                    ? 'border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/30'
+                    : 'border-rose-200 dark:border-rose-900 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30'
+                }`}
+              >
+                {modalIsBlocked ? (
+                  <>
+                    <ShieldCheck className="w-4 h-4" />
+                    <span>Unblock {profileModalUser.fullName}</span>
+                  </>
+                ) : (
+                  <>
+                    <Ban className="w-4 h-4" />
+                    <span>Block {profileModalUser.fullName}</span>
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={async () => {
+                  await submitAbuseReport({
+                    reporterId: myProfile.uid,
+                    targetType: 'user',
+                    targetId: profileModalUser.uid,
+                    reason: 'Abuse / spam',
+                    details: `Reported user ${profileModalUser.fullName}`,
+                  });
+                  setSyncMessage(`${profileModalUser.fullName} reported.`);
+                  setProfileModalUser(null);
+                }}
+                className="w-full py-2 px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-rose-600 dark:text-rose-400 text-xs font-medium flex items-center justify-center gap-2 hover:bg-rose-50 dark:hover:bg-rose-950/20"
+              >
+                <ShieldAlert className="w-4 h-4" />
+                <span>Report User</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -66,6 +66,11 @@
         "notifyCalls": { "type": "boolean" },
         "notifyGroups": { "type": "boolean" },
         "notifyStatus": { "type": "boolean" },
+        "notifySound": { "type": "boolean" },
+        "notifyVibrate": { "type": "boolean" },
+        "hideLockedPreviews": { "type": "boolean" },
+        "fcmToken": { "type": "string", "maxLength": 512 },
+        "fcmUpdatedAtMs": { "type": "number" },
         "language": { "type": "string", "enum": ["en", "ur"] },
         "theme": { "type": "string", "enum": ["light", "dark"] },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -118,6 +123,17 @@
       },
       "required": ["viewerUid", "allowed", "updatedAt"]
     },
+    "BlockedPeer": {
+      "title": "BlockedPeer",
+      "description": "Non-PII mutual enforcement flag indicating the owner blocked targetUid.",
+      "type": "object",
+      "properties": {
+        "blockedUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "blocked": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["blockedUid", "blocked", "updatedAt"]
+    },
     "InboxEntry": {
       "title": "InboxEntry",
       "description": "Per-user conversation index item for secure list queries.",
@@ -134,6 +150,7 @@
         "unreadCount": { "type": "number" },
         "pinned": { "type": "boolean" },
         "archived": { "type": "boolean" },
+        "locked": { "type": "boolean" },
         "mutedUntil": { "type": "number" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -193,6 +210,10 @@
         "mediaSize": { "type": "number" },
         "mediaMime": { "type": "string", "maxLength": 120 },
         "audioDuration": { "type": "number" },
+        "viewOnce": { "type": "boolean" },
+        "viewOnceConsumed": { "type": "boolean" },
+        "viewOnceOpenedAt": { "type": "string", "format": "date-time" },
+        "viewOnceOpenedByUid": { "type": "string", "maxLength": 128 },
         "replyToId": { "type": "string", "maxLength": 128 },
         "replyPreview": { "type": "string", "maxLength": 200 },
         "forwarded": { "type": "boolean" },
@@ -340,6 +361,10 @@
     "/users/{userId}/allowedViewers/{viewerUid}": {
       "schema": { "$ref": "#/entities/AllowedViewer" },
       "description": "Per-viewer non-PII contact visibility gate."
+    },
+    "/users/{userId}/blockedUsers/{targetUid}": {
+      "schema": { "$ref": "#/entities/BlockedPeer" },
+      "description": "Mutual block enforcement gate readable only by owner and blocked targetUid."
     },
     "/users/{userId}/inbox/{convId}": {
       "schema": { "$ref": "#/entities/InboxEntry" },

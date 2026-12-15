@@ -41,6 +41,7 @@ import {
   handleFirestoreError,
   OperationType,
 } from './firebase';
+import { deleteUploadedMediaFile } from './mediaUpload';
 
 export function generateWaqasId(uid: string): string {
   const clean = uid.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
@@ -397,6 +398,11 @@ export async function updatePrivatePreferences(
       | 'notifyCalls'
       | 'notifyGroups'
       | 'notifyStatus'
+      | 'notifySound'
+      | 'notifyVibrate'
+      | 'hideLockedPreviews'
+      | 'fcmToken'
+      | 'fcmUpdatedAtMs'
       | 'language'
       | 'theme'
       | 'email'
@@ -512,6 +518,7 @@ export async function addOrUpdateContact(
   try {
     const ref = doc(db, 'users', myUid, 'contacts', contactUid);
     const viewerRef = doc(db, 'users', myUid, 'allowedViewers', contactUid);
+    const blockedRef = doc(db, 'users', myUid, 'blockedUsers', contactUid);
     const snap = await getDoc(ref);
     const batch = writeBatch(db);
     if (snap.exists()) {
@@ -529,9 +536,96 @@ export async function addOrUpdateContact(
       allowed: !blocked,
       updatedAt: serverTimestamp(),
     });
+    if (blocked) {
+      batch.set(blockedRef, {
+        blockedUid: contactUid,
+        blocked: true,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      batch.delete(blockedRef);
+    }
     await batch.commit();
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function syncBlockedUsersFromContacts(
+  myUid: string,
+  contacts: ContactRecord[]
+): Promise<void> {
+  if (!myUid) return;
+  try {
+    const existingSnap = await getDocs(
+      query(collection(db, 'users', myUid, 'blockedUsers'), limit(200))
+    );
+    const existingBlocked = new Set<string>(existingSnap.docs.map((d) => d.id));
+    const desiredBlocked = new Set<string>(
+      contacts.filter((c) => c.blocked).map((c) => c.contactUid)
+    );
+
+    const batch = writeBatch(db);
+    let pending = 0;
+
+    for (const uid of desiredBlocked) {
+      if (!existingBlocked.has(uid)) {
+        batch.set(doc(db, 'users', myUid, 'blockedUsers', uid), {
+          blockedUid: uid,
+          blocked: true,
+          updatedAt: serverTimestamp(),
+        });
+        pending += 1;
+      }
+    }
+    for (const uid of existingBlocked) {
+      if (!desiredBlocked.has(uid)) {
+        batch.delete(doc(db, 'users', myUid, 'blockedUsers', uid));
+        pending += 1;
+      }
+    }
+
+    if (pending > 0) {
+      await batch.commit();
+    }
+  } catch {
+    // Non-critical background sync
+  }
+}
+
+export function subscribeDidPeerBlockMe(
+  peerUid: string,
+  myUid: string,
+  cb: (blocked: boolean) => void
+): () => void {
+  if (!peerUid || !myUid || peerUid === myUid) {
+    cb(false);
+    return () => {};
+  }
+  return onSnapshot(
+    doc(db, 'users', peerUid, 'blockedUsers', myUid),
+    (snap) => {
+      cb(snap.exists() && snap.data()?.blocked === true);
+    },
+    () => {
+      cb(false);
+    }
+  );
+}
+
+export async function isBlockedBetweenUsers(myUid: string, peerUid: string): Promise<boolean> {
+  if (!myUid || !peerUid || myUid === peerUid) return false;
+  try {
+    const [mine, theirs] = await Promise.all([
+      getDoc(doc(db, 'users', myUid, 'blockedUsers', peerUid)),
+      getDoc(doc(db, 'users', peerUid, 'blockedUsers', myUid)),
+    ]);
+    return (
+      (mine.exists() && mine.data()?.blocked === true) ||
+      (theirs.exists() && theirs.data()?.blocked === true)
+    );
+  } catch {
+    return false;
   }
 }
 
@@ -973,6 +1067,7 @@ export async function sendChatMessage(params: {
   replyToId?: string;
   replyPreview?: string;
   forwarded?: boolean;
+  viewOnce?: boolean;
 }): Promise<string> {
   const {
     convId,
@@ -995,11 +1090,20 @@ export async function sendChatMessage(params: {
     replyToId,
     replyPreview,
     forwarded,
+    viewOnce,
   } = params;
 
+  const isViewOnce = Boolean(
+    viewOnce && (type === 'image' || type === 'video' || type === 'voice' || type === 'audio')
+  );
   const messageId = `msg_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
-  const previewText =
-    type === 'text'
+  const previewText = isViewOnce
+    ? type === 'image'
+      ? 'View Once Photo'
+      : type === 'video'
+        ? 'View Once Video'
+        : 'View Once Voice'
+    : type === 'text'
       ? isEncrypted
         ? 'Encrypted message'
         : text.slice(0, 120)
@@ -1029,6 +1133,10 @@ export async function sendChatMessage(params: {
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
+    if (isViewOnce) {
+      msgPayload.viewOnce = true;
+      msgPayload.viewOnceConsumed = false;
+    }
     if (ciphertext) msgPayload.ciphertext = ciphertext;
     if (iv) msgPayload.iv = iv;
     if (senderPublicKeyJwk) msgPayload.senderPublicKeyJwk = senderPublicKeyJwk;
@@ -1095,7 +1203,7 @@ export async function markInboxRead(myUid: string, convId: string): Promise<void
 export async function updateInboxFlags(
   myUid: string,
   convId: string,
-  flags: Partial<Pick<InboxEntry, 'pinned' | 'archived' | 'mutedUntil'>>
+  flags: Partial<Pick<InboxEntry, 'pinned' | 'archived' | 'locked' | 'mutedUntil'>>
 ): Promise<void> {
   const path = `users/${myUid}/inbox/${convId}`;
   try {
@@ -1129,7 +1237,8 @@ export async function editChatMessage(
 
 export async function deleteMessageForEveryone(
   convId: string,
-  messageId: string
+  messageId: string,
+  mediaUrl?: string
 ): Promise<void> {
   const path = `conversations/${convId}/messages/${messageId}`;
   try {
@@ -1137,9 +1246,37 @@ export async function deleteMessageForEveryone(
       text: '',
       ciphertext: '',
       iv: '',
+      mediaUrl: '',
       deletedForEveryone: true,
       updatedAt: serverTimestamp(),
     });
+    if (mediaUrl) {
+      await deleteUploadedMediaFile(mediaUrl);
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function consumeViewOnceMessage(
+  convId: string,
+  messageId: string,
+  myUid: string,
+  mediaUrl?: string
+): Promise<void> {
+  const path = `conversations/${convId}/messages/${messageId}`;
+  try {
+    await updateDoc(doc(db, 'conversations', convId, 'messages', messageId), {
+      viewOnce: true,
+      viewOnceConsumed: true,
+      viewOnceOpenedAt: serverTimestamp(),
+      viewOnceOpenedByUid: myUid,
+      mediaUrl: '',
+      updatedAt: serverTimestamp(),
+    });
+    if (mediaUrl) {
+      await deleteUploadedMediaFile(mediaUrl);
+    }
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
@@ -1204,6 +1341,33 @@ export async function markMessageRead(
     });
   } catch {
     // Non-critical receipt sync
+  }
+}
+
+export async function markConversationMessagesDelivered(
+  convId: string,
+  myUid: string
+): Promise<void> {
+  try {
+    const q = query(
+      collection(db, 'conversations', convId, 'messages'),
+      orderBy('createdAt', 'desc'),
+      limit(15)
+    );
+    const snap = await getDocs(q);
+    for (const d of snap.docs) {
+      const data = d.data() as ChatMessage;
+      if (data.senderId === myUid) continue;
+      const delivered = data.deliveredByIds || [];
+      if (!delivered.includes(myUid)) {
+        await updateDoc(d.ref, {
+          deliveredByIds: [...delivered, myUid].slice(0, 250),
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
+    }
+  } catch {
+    // Non-critical delivery sync
   }
 }
 

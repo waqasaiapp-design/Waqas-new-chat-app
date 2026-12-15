@@ -308,3 +308,22 @@ function triggerBlobDownload(blob: Blob, filename: string): void {
   anchor.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
+
+export async function deleteUploadedMediaFile(mediaUrl?: string): Promise<void> {
+  if (!mediaUrl || !mediaUrl.startsWith('/api/media/') || mediaUrl.startsWith('/api/media/avatars/')) {
+    return;
+  }
+  try {
+    const token = await auth.currentUser?.getIdToken();
+    if (!token) return;
+    await fetch(mediaUrl, {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+  } catch {
+    // Ignore cleanup errors if already removed
+  }
+}
+
