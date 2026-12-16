@@ -309,6 +309,72 @@ async function uploadChunkedExpress(
   return completeJson;
 }
 
+export const STORAGE_NOT_ENABLED_MESSAGE =
+  'Firebase Storage is not enabled for this project: the bucket gen-lang-client-0562055191.firebasestorage.app does not exist. ' +
+  'The project owner must open Firebase Console > Storage > Get started (requires the Blaze plan), then deploy storage.rules.';
+
+/** Convert a raw Firebase Storage failure into an explicit, actionable error (never a silent fallback). */
+export function toStorageError(err: unknown): Error {
+  const code = (err as { code?: string })?.code || '';
+  if (
+    code === 'storage/unknown' ||
+    code === 'storage/retry-limit-exceeded' ||
+    code === 'storage/bucket-not-found' ||
+    code === 'storage/project-not-found' ||
+    code === 'storage/no-default-bucket' ||
+    code === 'storage/object-not-found'
+  ) {
+    const online = typeof navigator === 'undefined' || navigator.onLine;
+    return new MediaStorageError(
+      online
+        ? STORAGE_NOT_ENABLED_MESSAGE
+        : 'You are offline. Reconnect to the internet and try again.'
+    );
+  }
+  return err instanceof Error ? err : new MediaStorageError(String(err));
+}
+
+/**
+ * Resize + re-encode a picked/captured image to a JPEG (max 640px) so it uploads fast.
+ * Works with File objects returned for Android content:// URIs (the browser/WebView resolves them).
+ */
+export async function compressProfileImage(file: File, maxSide = 640, quality = 0.85): Promise<File> {
+  const mime = (file.type || '').split(';')[0].trim().toLowerCase();
+  if (mime && !AVATAR_ALLOWED_MIME_TYPES.has(mime) && !mime.startsWith('image/')) {
+    throw new MediaStorageError('Unsupported file. Please choose a JPEG, PNG, WebP or GIF image.');
+  }
+  let bitmap: ImageBitmap | HTMLImageElement;
+  try {
+    bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' } as ImageBitmapOptions);
+  } catch {
+    throw new MediaStorageError(
+      'This image format cannot be read (HEIC/HEIF is not supported). Choose a JPEG, PNG or WebP image.'
+    );
+  }
+  const w = (bitmap as ImageBitmap).width;
+  const h = (bitmap as ImageBitmap).height;
+  const scale = Math.min(1, maxSide / Math.max(w, h));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(w * scale));
+  canvas.height = Math.max(1, Math.round(h * scale));
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new MediaStorageError('Could not process the image on this device.');
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(bitmap as ImageBitmap, 0, 0, canvas.width, canvas.height);
+  (bitmap as ImageBitmap).close?.();
+  const blob: Blob | null = await new Promise((r) => canvas.toBlob(r, 'image/jpeg', quality));
+  if (!blob || blob.size === 0) throw new MediaStorageError('Could not compress the image.');
+  return new File([blob], `avatar_${Date.now()}.jpg`, { type: 'image/jpeg' });
+}
+
+/** Only permanent https cloud URLs may be stored on a profile; never blob:/file:/content: paths. */
+export function assertPermanentCloudUrl(url: string): void {
+  if (!/^https:\/\/(firebasestorage\.googleapis\.com|[a-z0-9.-]+\.firebasestorage\.app|storage\.googleapis\.com)\//i.test(url)) {
+    throw new MediaStorageError('Upload did not return a permanent cloud URL; profile was not changed.');
+  }
+}
+
 export function validateProfilePhotoFile(file: File): void {
   const baseMime = (file.type || '').split(';')[0].trim().toLowerCase();
   if (!AVATAR_ALLOWED_MIME_TYPES.has(baseMime)) {
@@ -379,6 +445,7 @@ export function uploadProfilePhoto(
             async () => {
               try {
                 const url = await getDownloadURL(uploadTask.snapshot.ref);
+                assertPermanentCloudUrl(url);
                 resolve({
                   mediaUrl: url,
                   mediaName: file.name.slice(0, 255),
@@ -394,21 +461,13 @@ export function uploadProfilePhoto(
       } catch (err: unknown) {
         if (canceled) throw new MediaStorageError('Upload canceled.');
         const code = (err as { code?: string })?.code || '';
-        if (
-          code === 'storage/unauthorized' ||
-          code === 'storage/canceled' ||
-          code === 'storage/quota-exceeded'
-        ) {
+        if (code === 'storage/unauthorized' || code === 'storage/canceled' || code === 'storage/quota-exceeded') {
           throw err;
         }
-        console.warn('Firebase Storage profile photo upload fell back to Express avatar storage:', err);
+        throw toStorageError(err);
       }
     }
-
-    const token = await user.getIdToken();
-    const xhrTask = uploadSingleXhr(file, file.name, 'avatar', token, onProgress);
-    activeCancel = xhrTask.abort;
-    return xhrTask.promise;
+    throw new MediaStorageError(STORAGE_NOT_ENABLED_MESSAGE);
   })();
 
   return {
@@ -479,6 +538,7 @@ export function uploadStatusMedia(
             async () => {
               try {
                 const url = await getDownloadURL(uploadTask.snapshot.ref);
+                assertPermanentCloudUrl(url);
                 resolve({
                   mediaUrl: url,
                   mediaName: file.name.slice(0, 255),
@@ -502,13 +562,10 @@ export function uploadStatusMedia(
         ) {
           throw err;
         }
-        console.warn('Firebase Storage status upload fell back to signed Express storage:', err);
+        throw toStorageError(err);
       }
     }
-
-    const fallbackHandle = uploadMediaFile(file, file.name, onProgress, 'chat');
-    activeCancel = fallbackHandle.cancel;
-    return fallbackHandle.promise;
+    throw new MediaStorageError(STORAGE_NOT_ENABLED_MESSAGE);
   })();
 
   return {
