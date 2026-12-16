@@ -612,6 +612,27 @@ async function startServer(): Promise<void> {
 
   app.use('/api', apiLimiter);
 
+  // Firebase Storage bucket probe (public metadata endpoint, no credentials)
+  app.get('/api/storage/health', async (_req, res) => {
+    const bucket = parsedFirebaseConfig?.storageBucket;
+    if (!bucket) {
+      res.status(503).json({ ok: false, bucket: null, error: 'storageBucket missing in firebase-applet-config.json' });
+      return;
+    }
+    try {
+      const r = await fetch(`https://storage.googleapis.com/storage/v1/b/${encodeURIComponent(bucket)}`);
+      // 404 = bucket does not exist; 200/401/403 = bucket exists
+      const exists = r.status !== 404;
+      res.status(exists ? 200 : 503).json({
+        ok: exists,
+        bucket,
+        error: exists ? undefined : 'Bucket does not exist. Enable Firebase Storage (Firebase Console > Storage > Get started).',
+      });
+    } catch {
+      res.status(502).json({ ok: false, bucket, error: 'Could not reach Google Cloud Storage.' });
+    }
+  });
+
   // Health check (non-secret runtime diagnostics)
   app.get('/api/health', (_req, res) => {
     res.json({

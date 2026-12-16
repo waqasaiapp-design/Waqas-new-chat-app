@@ -42,7 +42,7 @@ import {
 } from '../lib/chatService';
 import { hashAppPin } from '../lib/crypto';
 import { auth, formatAppError } from '../lib/firebase';
-import { uploadProfilePhoto } from '../lib/mediaUpload';
+import { compressProfileImage, uploadProfilePhoto } from '../lib/mediaUpload';
 import {
   PushRegistrationStatus,
   registerWebPushNotifications,
@@ -183,18 +183,47 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     }
   };
 
-  const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const [pendingPhoto, setPendingPhoto] = useState<File | null>(null);
+  const [pendingPreview, setPendingPreview] = useState('');
+  const [photoProgress, setPhotoProgress] = useState(0);
+
+  useEffect(() => {
+    if (!pendingPhoto) {
+      setPendingPreview('');
+      return;
+    }
+    const url = URL.createObjectURL(pendingPhoto);
+    setPendingPreview(url);
+    return () => URL.revokeObjectURL(url);
+  }, [pendingPhoto]);
+
+  // Step 1: user picks from gallery or camera -> compress -> show preview (nothing is saved yet)
+  const handlePhotoPicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    setErrorBanner('');
+    setStatusBanner('');
+    try {
+      setPendingPhoto(await compressProfileImage(file));
+    } catch (err) {
+      fail(err, 'storage');
+    }
+  };
+
+  // Step 2: upload to Firebase Storage, then save the permanent download URL on the profile
+  const handlePhotoUpload = async () => {
+    const file = pendingPhoto;
+    if (!file) return;
     setUploadingPhoto(true);
+    setPhotoProgress(0);
     setErrorBanner('');
     setStatusBanner('');
 
     const previousUrl = photoUrl;
     let uploadedUrl = '';
     try {
-      const task = uploadProfilePhoto(file, myProfile.uid);
+      const task = uploadProfilePhoto(file, myProfile.uid, setPhotoProgress);
       const res = await task.promise;
       uploadedUrl = res.mediaUrl;
     } catch (err) {
@@ -207,10 +236,27 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
       await updateUserProfile(myProfile, { photoUrl: uploadedUrl }, privateInfo);
       setPhotoUrl(uploadedUrl);
       setPhotoLoadError(false);
+      setPendingPhoto(null);
       await onProfileUpdated();
       notify('Profile photo updated permanently.');
     } catch (err) {
       setPhotoUrl(previousUrl);
+      fail(err, 'firestore');
+    } finally {
+      setUploadingPhoto(false);
+    }
+  };
+
+  const handlePhotoRemove = async () => {
+    setUploadingPhoto(true);
+    setErrorBanner('');
+    try {
+      await updateUserProfile(myProfile, { photoUrl: '' }, privateInfo);
+      setPhotoUrl('');
+      setPendingPhoto(null);
+      await onProfileUpdated();
+      notify('Profile photo removed.');
+    } catch (err) {
       fail(err, 'firestore');
     } finally {
       setUploadingPhoto(false);
@@ -450,17 +496,34 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   )}
                 </div>
                 <div>
-                  <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium cursor-pointer hover:bg-emerald-50 dark:hover:bg-slate-800">
-                    <Camera className="w-4 h-4 text-emerald-600" />
-                    <span>{uploadingPhoto ? 'Uploading...' : 'Change Photo'}</span>
-                    <input
-                      type="file"
-                      accept="image/jpeg,image/png,image/webp,image/gif"
-                      className="hidden"
-                      disabled={uploadingPhoto}
-                      onChange={handlePhotoUpload}
-                    />
-                  </label>
+                  {pendingPhoto && pendingPreview && (
+                    <div className="mb-2 flex items-center gap-3">
+                      <img src={pendingPreview} alt="Preview" className="w-16 h-16 rounded-full object-cover border-2 border-emerald-500" />
+                      <div className="flex flex-col gap-1">
+                        <button type="button" disabled={uploadingPhoto} onClick={handlePhotoUpload} className="px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-semibold disabled:opacity-60">
+                          {uploadingPhoto ? `Uploading ${photoProgress}%` : 'Save photo'}
+                        </button>
+                        <button type="button" disabled={uploadingPhoto} onClick={() => setPendingPhoto(null)} className="text-xs text-slate-500">Cancel</button>
+                      </div>
+                    </div>
+                  )}
+                  <div className="flex flex-wrap gap-2">
+                    <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium cursor-pointer hover:bg-emerald-50 dark:hover:bg-slate-800">
+                      <Camera className="w-4 h-4 text-emerald-600" />
+                      <span>Gallery</span>
+                      <input type="file" accept="image/*" className="hidden" disabled={uploadingPhoto} onChange={handlePhotoPicked} />
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium cursor-pointer hover:bg-emerald-50 dark:hover:bg-slate-800">
+                      <Camera className="w-4 h-4 text-emerald-600" />
+                      <span>Camera</span>
+                      <input type="file" accept="image/*" capture="user" className="hidden" disabled={uploadingPhoto} onChange={handlePhotoPicked} />
+                    </label>
+                    {photoUrl && (
+                      <button type="button" disabled={uploadingPhoto} onClick={handlePhotoRemove} className="px-3 py-2 rounded-xl border border-red-200 text-red-600 text-xs font-medium">
+                        Remove
+                      </button>
+                    )}
+                  </div>
                   <p className="text-[11px] text-slate-400 mt-1 font-mono">
                     ID: {myProfile.waqasId} · Joined {createdDateStr}
                   </p>
