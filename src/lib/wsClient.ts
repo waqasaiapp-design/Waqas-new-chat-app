@@ -59,6 +59,20 @@ function withTokenTimeout<T>(promise: Promise<T>, ms = 6000): Promise<T> {
   ]);
 }
 
+// Same-origin by default (browser/PWA served by this Express server). Inside a Capacitor
+// wrapper the page origin is https://localhost, which is not the server, so a build-time
+// VITE_SERVER_URL (e.g. https://<service>.up.railway.app) must point at the real backend.
+function resolveWsUrl(): string {
+  const configured = String(import.meta.env.VITE_SERVER_URL || '').trim();
+  const base = configured || window.location.origin;
+  const u = new URL(base);
+  u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
+  u.pathname = '/ws';
+  u.search = '';
+  u.hash = '';
+  return u.toString();
+}
+
 class WaqasWsClient {
   private ws: WebSocket | null = null;
   private listeners = new Set<WsEventHandler>();
@@ -489,8 +503,7 @@ class WaqasWsClient {
         this.ws = null;
       }
 
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const wsUrl = `${protocol}//${window.location.host}/ws`;
+      const wsUrl = resolveWsUrl();
       const socket = new WebSocket(wsUrl);
       this.ws = socket;
       let handshaked = false;
