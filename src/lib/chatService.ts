@@ -1593,6 +1593,7 @@ export function subscribeActiveStatuses(
       } else if (st.uid === myUid && !prunedIds.has(id)) {
         prunedIds.add(id);
         deleteDoc(doc(db, 'statuses', id)).catch(() => {});
+        void deleteUploadedMediaFile(st.mediaUrl);
       }
     }
 
@@ -1661,6 +1662,15 @@ export async function recordStatusView(
   }
 }
 
+export async function hasViewedStatus(statusId: string, viewerUid: string): Promise<boolean> {
+  try {
+    const snap = await getDoc(doc(db, 'statuses', statusId, 'viewers', viewerUid));
+    return snap.exists();
+  } catch {
+    return false;
+  }
+}
+
 export async function getStatusViewers(statusId: string): Promise<StatusViewer[]> {
   const path = `statuses/${statusId}/viewers`;
   try {
@@ -1673,11 +1683,20 @@ export async function getStatusViewers(statusId: string): Promise<StatusViewer[]
 
 export async function deleteStatusUpdate(statusId: string): Promise<void> {
   const path = `statuses/${statusId}`;
+  let mediaUrl = '';
+  try {
+    const snap = await getDoc(doc(db, 'statuses', statusId));
+    mediaUrl = snap.exists() ? String((snap.data() as { mediaUrl?: string }).mediaUrl || '') : '';
+  } catch {
+    // proceed with deletion even if the pre-read fails
+  }
   try {
     await deleteDoc(doc(db, 'statuses', statusId));
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
   }
+  // Remove the stored media from Cloudinary (server enforces ownership)
+  void deleteUploadedMediaFile(mediaUrl);
 }
 
 export async function createCallRecord(params: {

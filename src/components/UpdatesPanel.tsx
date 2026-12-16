@@ -23,6 +23,7 @@ import {
   fetchAllowedContactViewerMap,
   getMyProfile,
   getStatusViewers,
+  hasViewedStatus,
   publishStatusUpdate,
   recordStatusView,
   sendChatMessage,
@@ -31,7 +32,14 @@ import {
   updateUserProfile,
 } from '../lib/chatService';
 import { formatAppError } from '../lib/firebase';
-import { uploadStatusMedia, UploadTaskHandle } from '../lib/mediaUpload';
+import {
+  deleteUploadedMediaFile,
+  getServerMediaLimits,
+  inferMediaMime,
+  uploadStatusMedia,
+  UploadTaskHandle,
+  withInferredMime,
+} from '../lib/mediaUpload';
 import { loadCachedStatuses, saveCachedStatuses } from '../lib/offlineStore';
 import {
   ContactRecord,
@@ -92,6 +100,14 @@ function formatStatusTime(ts: unknown, expiresAtMs: number): string {
   const isToday = d.toDateString() === now.toDateString();
   const timeStr = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   return isToday ? `Today at ${timeStr}` : `Yesterday at ${timeStr}`;
+}
+
+/** JPEG poster frame for a Cloudinary-hosted video; other URLs have no generated thumbnail. */
+function statusVideoPoster(url: string): string {
+  if (!url.startsWith('https://res.cloudinary.com/') || !url.includes('/video/upload/')) return '';
+  return url
+    .replace('/video/upload/', '/video/upload/so_0,w_480,f_jpg/')
+    .replace(/\.[a-z0-9]+(\?.*)?$/i, '.jpg');
 }
 
 function getEffectivePrivacyMode(st: StatusUpdate): StatusPrivacyMode {
@@ -205,6 +221,10 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
   const [uploadPercent, setUploadPercent] = useState(0);
   const [publishing, setPublishing] = useState(false);
   const [composerError, setComposerError] = useState('');
+  const [publishPhase, setPublishPhase] = useState<'idle' | 'uploading' | 'saving'>('idle');
+  const [privacyError, setPrivacyError] = useState('');
+  const [deleteError, setDeleteError] = useState('');
+  const [mediaFailed, setMediaFailed] = useState(false);
 
   // Status Privacy Modal state
   const [showPrivacyModal, setShowPrivacyModal] = useState(false);
@@ -388,6 +408,34 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
     });
   }, [statuses, myProfile.uid, nowMs, blockedUidSet, contactMap, allowedAuthors, directPeerSet]);
 
+  // Viewed state also lives in Firestore (statuses/{id}/viewers/{me}), so it follows the user across devices.
+  const checkedViewedRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const pending = visiblePeerStatuses
+      .map((s) => s.id)
+      .filter((id) => !viewedIds.has(id) && !checkedViewedRef.current.has(id));
+    if (pending.length === 0) return;
+    pending.forEach((id) => checkedViewedRef.current.add(id));
+    let cancelled = false;
+    Promise.all(pending.map(async (id) => ((await hasViewedStatus(id, myProfile.uid)) ? id : null))).then((ids) => {
+      const seen = ids.filter((x): x is string => !!x);
+      if (cancelled || seen.length === 0) return;
+      setViewedIds((prev) => {
+        const next = new Set(prev);
+        seen.forEach((id) => next.add(id));
+        try {
+          localStorage.setItem(`waqas_viewed_statuses_${myProfile.uid}`, JSON.stringify(Array.from(next)));
+        } catch {
+          // storage unavailable
+        }
+        return next;
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [visiblePeerStatuses, myProfile.uid]);
+
   const { unseenGroups, viewedGroups } = useMemo(() => {
     const byUid = new Map<string, AuthorStatusGroup>();
     for (const st of visiblePeerStatuses) {
@@ -451,6 +499,10 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
   }, [contacts, directPeerUids, blockedUidSet, peerProfiles, myProfile.uid]);
 
   const activeStatus = viewerStack[viewerIndex] || null;
+
+  useEffect(() => {
+    setMediaFailed(false);
+  }, [activeStatus?.id]);
 
   // Record view and load viewers when activeStatus changes
   useEffect(() => {
@@ -538,8 +590,13 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
   };
 
   const handleSavePrivacy = async () => {
+    setPrivacyError('');
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      setComposerError('Connect to the internet to update status privacy settings.');
+      setPrivacyError('Connect to the internet to update status privacy settings.');
+      return;
+    }
+    if (privacyMode === 'only' && includedUids.length === 0) {
+      setPrivacyError('Select at least 1 contact to share with, or choose a different option.');
       return;
     }
     setSavingPrivacy(true);
@@ -553,7 +610,7 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
       if (onProfileUpdated) await onProfileUpdated();
       setShowPrivacyModal(false);
     } catch (err) {
-      setComposerError(formatAppError(err, 'firestore'));
+      setPrivacyError(formatAppError(err, 'firestore'));
     } finally {
       setSavingPrivacy(false);
     }
@@ -581,6 +638,8 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
 
     setPublishing(true);
     setUploadPercent(0);
+    setPublishPhase(composeType === 'media' ? 'uploading' : 'saving');
+    let uploadedUrl = '';
     try {
       if (composeType === 'text') {
         await publishStatusUpdate({
@@ -600,9 +659,13 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
         uploadHandleRef.current = handle;
         const uploaded = await handle.promise;
         uploadHandleRef.current = null;
+        uploadedUrl = uploaded.mediaUrl;
+        setUploadPercent(100);
+        setPublishPhase('saving');
+        const mime = (uploaded.mediaMime || inferMediaMime(mediaFile)).toLowerCase();
         await publishStatusUpdate({
           myProfile,
-          type: uploaded.mediaMime.startsWith('video/') ? 'video' : 'image',
+          type: mime.startsWith('video/') ? 'video' : 'image',
           text: '',
           bgColor,
           mediaUrl: uploaded.mediaUrl,
@@ -618,15 +681,55 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
       setShowComposer(false);
     } catch (err) {
       uploadHandleRef.current = null;
-      setComposerError(formatAppError(err, 'storage'));
+      // Media was uploaded but the status document was not saved: do not leave an orphan on Cloudinary.
+      if (uploadedUrl) void deleteUploadedMediaFile(uploadedUrl);
+      const failedAtSave = !!uploadedUrl || composeType === 'text';
+      setComposerError(formatAppError(err, failedAtSave ? 'firestore' : 'storage'));
     } finally {
       setPublishing(false);
+      setPublishPhase('idle');
       setUploadPercent(0);
     }
   };
 
+  const [statusLimitText, setStatusLimitText] = useState('');
+  useEffect(() => {
+    void getServerMediaLimits().then((l) => {
+      if (l) {
+        setStatusLimitText(
+          `photos up to ${Math.round(l.imageBytes / 1048576)} MB, videos up to ${Math.round(l.videoBytes / 1048576)} MB`
+        );
+      }
+    });
+  }, []);
+
+  const pickStatusFile = async (file: File | null) => {
+    if (!file) return;
+    const mime = inferMediaMime(file);
+    const okType = /^(image\/(jpeg|png|webp|gif|heic|heif)|video\/(mp4|webm|quicktime|3gpp))$/.test(mime);
+    if (!okType) {
+      setComposerError(`Unsupported file type (${mime || 'unknown'}). Choose a photo or an MP4/WebM/MOV video.`);
+      return;
+    }
+    const limits = await getServerMediaLimits();
+    const maxBytes = limits ? (mime.startsWith('video/') ? limits.videoBytes : limits.imageBytes) : 500 * 1024 * 1024;
+    if (file.size <= 0 || file.size > maxBytes) {
+      setComposerError(`This file is too large. Limit: ${Math.round(maxBytes / 1048576)} MB.`);
+      return;
+    }
+    setComposerError('');
+    setMediaFile(withInferredMime(file));
+  };
+
   const handleDeleteCurrentStatus = async (statusId: string) => {
-    await deleteStatusUpdate(statusId);
+    if (typeof window !== 'undefined' && !window.confirm('Delete this status update?')) return;
+    setDeleteError('');
+    try {
+      await deleteStatusUpdate(statusId);
+    } catch (err) {
+      setDeleteError(formatAppError(err, 'firestore'));
+      return;
+    }
     const remaining = viewerStack.filter((s) => s.id !== statusId);
     if (remaining.length === 0) {
       setViewerStack([]);
@@ -634,6 +737,7 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
     } else {
       setViewerStack(remaining);
       setViewerIndex((i) => Math.min(i, remaining.length - 1));
+      setViewerProgress(0);
     }
   };
 
@@ -703,7 +807,10 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => setShowPrivacyModal(true)}
+            onClick={() => {
+              setPrivacyError('');
+              setShowPrivacyModal(true);
+            }}
             className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-emerald-50 dark:hover:bg-slate-800 text-xs font-medium flex items-center gap-1.5"
           >
             <Lock className="w-3.5 h-3.5 text-emerald-600" />
@@ -795,6 +902,12 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
           </button>
         </div>
 
+        {deleteError && (
+          <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-300">
+            {deleteError}
+          </div>
+        )}
+
         {myStatuses.length > 0 && (
           <div className="pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2">
             {myStatuses.map((st, idx) => (
@@ -819,7 +932,16 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
                         className="w-full h-full object-cover"
                       />
                     ) : st.type === 'video' ? (
-                      'VID'
+                      statusVideoPoster(st.mediaUrl) ? (
+                        <img
+                          src={statusVideoPoster(st.mediaUrl)}
+                          alt=""
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        'VID'
+                      )
                     ) : (
                       st.text.slice(0, 2).toUpperCase()
                     )}
@@ -1037,18 +1159,13 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
               </div>
             ) : (
               <div className="space-y-3">
-                <label className="block p-4 rounded-2xl border-2 border-dashed border-emerald-300 dark:border-emerald-800 text-center cursor-pointer hover:bg-emerald-50/40 dark:hover:bg-slate-900/50">
-                  <input
-                    type="file"
-                    accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime"
-                    className="hidden"
-                    onChange={(e) => setMediaFile(e.target.files?.[0] || null)}
-                  />
+                <div className="p-4 rounded-2xl border-2 border-dashed border-emerald-300 dark:border-emerald-800 text-center space-y-3">
                   {mediaPreviewUrl && mediaFile ? (
                     mediaFile.type.startsWith('video/') ? (
                       <video
                         src={mediaPreviewUrl}
                         controls
+                        playsInline
                         className="max-h-48 mx-auto rounded-xl"
                       />
                     ) : (
@@ -1061,11 +1178,50 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
                   ) : (
                     <div className="space-y-1">
                       <Camera className="w-7 h-7 mx-auto text-emerald-600" />
-                      <p className="text-xs font-medium">Choose Photo or Video (up to 500 MB)</p>
-                      <p className="text-[11px] text-slate-400">Resumable upload to Firebase Storage / chunked media server</p>
+                      <p className="text-xs font-medium">Choose a photo or video{statusLimitText ? ` (${statusLimitText})` : ''}</p>
                     </div>
                   )}
-                </label>
+                  <div className="flex items-center justify-center gap-2">
+                    <label className="px-3 py-1.5 rounded-xl border border-emerald-300 dark:border-emerald-800 text-xs font-medium cursor-pointer hover:bg-emerald-50 dark:hover:bg-slate-900/50">
+                      Gallery
+                      <input
+                        type="file"
+                        accept="image/*,video/*"
+                        className="hidden"
+                        onChange={(e) => {
+                          pickStatusFile(e.target.files?.[0] || null);
+                          e.target.value = '';
+                        }}
+                      />
+                    </label>
+                    <label className="px-3 py-1.5 rounded-xl border border-emerald-300 dark:border-emerald-800 text-xs font-medium cursor-pointer hover:bg-emerald-50 dark:hover:bg-slate-900/50">
+                      Camera photo
+                      <input
+                        type="file"
+                        accept="image/*"
+                        capture="environment"
+                        className="hidden"
+                        onChange={(e) => {
+                          pickStatusFile(e.target.files?.[0] || null);
+                          e.target.value = '';
+                        }}
+                      />
+                    </label>
+                    <label className="px-3 py-1.5 rounded-xl border border-emerald-300 dark:border-emerald-800 text-xs font-medium cursor-pointer hover:bg-emerald-50 dark:hover:bg-slate-900/50">
+                      Record video
+                      <input
+                        type="file"
+                        accept="video/*"
+                        capture="environment"
+                        className="hidden"
+                        onChange={(e) => {
+                          pickStatusFile(e.target.files?.[0] || null);
+                          e.target.value = '';
+                        }}
+                      />
+                    </label>
+                  </div>
+                </div>
 
                 <div className="space-y-2">
                   <input
@@ -1094,11 +1250,12 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
                 {publishing && (
                   <div className="space-y-1">
                     <div className="flex items-center justify-between text-[11px] text-slate-500">
-                      <span>Uploading status media... {uploadPercent}%</span>
+                      <span>{publishPhase === 'saving' ? 'Saving status...' : `Uploading status media... ${uploadPercent}%`}</span>
                       <button
                         type="button"
                         onClick={() => uploadHandleRef.current?.cancel()}
-                        className="text-rose-600 font-semibold hover:underline"
+                        disabled={publishPhase === 'saving'}
+                        className="text-rose-600 font-semibold hover:underline disabled:opacity-40"
                       >
                         Cancel
                       </button>
@@ -1154,6 +1311,11 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
               </button>
             </div>
             <p className="text-xs text-slate-500">Who can see my 24-hour status updates</p>
+            {privacyError && (
+              <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-300">
+                {privacyError}
+              </div>
+            )}
 
             <div className="space-y-2 text-xs">
               {(
@@ -1346,18 +1508,35 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
                   {activeStatus.text}
                 </p>
               )}
-              {activeStatus.type === 'image' && activeStatus.mediaUrl && (
+              {activeStatus.type !== 'text' && (!activeStatus.mediaUrl || mediaFailed) && (
+                <p className="text-sm text-slate-300 text-center">
+                  This {activeStatus.type} could not be loaded. It may have been removed or your connection dropped.
+                  <button
+                    type="button"
+                    onClick={() => setMediaFailed(false)}
+                    className="block mx-auto mt-2 underline font-semibold"
+                  >
+                    Retry
+                  </button>
+                </p>
+              )}
+              {activeStatus.type === 'image' && activeStatus.mediaUrl && !mediaFailed && (
                 <img
                   src={activeStatus.mediaUrl}
                   alt=""
                   referrerPolicy="no-referrer"
+                  onError={() => setMediaFailed(true)}
                   className="max-h-full max-w-full object-contain rounded-xl"
                 />
               )}
-              {activeStatus.type === 'video' && activeStatus.mediaUrl && (
+              {activeStatus.type === 'video' && activeStatus.mediaUrl && !mediaFailed && (
                 <video
+                  key={activeStatus.id}
                   ref={videoViewerRef}
                   src={activeStatus.mediaUrl}
+                  poster={statusVideoPoster(activeStatus.mediaUrl) || undefined}
+                  preload="auto"
+                  onError={() => setMediaFailed(true)}
                   controls
                   autoPlay
                   playsInline
