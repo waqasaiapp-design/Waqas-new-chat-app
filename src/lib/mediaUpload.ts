@@ -712,7 +712,7 @@ function triggerBlobDownload(blob: Blob, filename: string): void {
   window.setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
-export async function deleteUploadedMediaFile(mediaUrl?: string): Promise<void> {
+export async function deleteUploadedMediaFile(mediaUrl?: string, scope?: 'status'): Promise<void> {
   if (!mediaUrl) return;
   try {
     const token = await auth.currentUser?.getIdToken();
@@ -722,7 +722,7 @@ export async function deleteUploadedMediaFile(mediaUrl?: string): Promise<void> 
       await fetch('/api/media/cloudinary/delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ mediaUrl }),
+        body: JSON.stringify({ mediaUrl, ...(scope ? { scope } : {}) }),
       });
       return;
     }

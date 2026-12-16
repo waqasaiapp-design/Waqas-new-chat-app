@@ -43,6 +43,7 @@ import {
   OperationType,
 } from './firebase';
 import { deleteUploadedMediaFile } from './mediaUpload';
+import { chunk, MAX_STATUS_AUDIENCE, STATUS_TTL_MS } from './statusAudience';
 import { setSyncStatusPatch } from './offlineStore';
 
 function handleSnapshotError(err: unknown, op: OperationType, path: string): void {
@@ -1531,8 +1532,20 @@ export async function markConversationMessagesDelivered(
   }
 }
 
+/** Uids the author has allowed to see their content (contacts + direct-chat friends, synced by the app). */
+export async function fetchMyAllowedViewerUids(myUid: string): Promise<string[]> {
+  try {
+    const snap = await getDocs(query(collection(db, 'users', myUid, 'allowedViewers'), limit(500)));
+    return snap.docs.filter((d) => d.data()?.allowed === true).map((d) => d.id);
+  } catch {
+    return [];
+  }
+}
+
 export async function publishStatusUpdate(params: {
   myProfile: UserProfile;
+  /** Stable per composing attempt so a retry after a lost response cannot create a duplicate. */
+  statusId?: string;
   type: 'text' | 'image' | 'video';
   text: string;
   bgColor: string;
@@ -1542,11 +1555,13 @@ export async function publishStatusUpdate(params: {
   privacyMode: StatusPrivacyMode;
   excludedUids?: string[];
   includedUids?: string[];
-}): Promise<void> {
-  const statusId = `st_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
+  /** Everyone who may read this status (see computeStatusAudience). Enforced by Firestore rules. */
+  audienceUids: string[];
+}): Promise<string> {
+  const statusId = params.statusId || `st_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
   const path = `statuses/${statusId}`;
-  const legacyPrivacy: 'contacts' | 'everyone' =
-    params.privacyMode === 'everyone' ? 'everyone' : 'contacts';
+  const isEveryone = params.privacyMode === 'everyone';
+  const expiresAtMs = Date.now() + STATUS_TTL_MS;
   try {
     await setDoc(doc(db, 'statuses', statusId), {
       uid: params.myProfile.uid,
@@ -1558,92 +1573,98 @@ export async function publishStatusUpdate(params: {
       fontStyle: params.fontStyle || 'sans',
       mediaUrl: params.mediaUrl || '',
       caption: params.caption.slice(0, 300),
-      privacy: legacyPrivacy,
+      privacy: isEveryone ? 'everyone' : 'contacts',
       privacyMode: params.privacyMode,
       excludedUids: (params.excludedUids || []).slice(0, 200),
       includedUids: (params.includedUids || []).slice(0, 200),
+      visibleTo: params.audienceUids.filter((u) => u !== params.myProfile.uid).slice(0, MAX_STATUS_AUDIENCE),
+      ...(isEveryone ? { everyoneExpiresAtMs: expiresAtMs } : {}),
       createdAt: serverTimestamp(),
-      expiresAtMs: Date.now() + 24 * 60 * 60 * 1000,
+      expiresAtMs,
     });
   } catch (err) {
+    // A retry after a lost response: if our own document already exists the publish did succeed.
+    try {
+      const existing = await getDoc(doc(db, 'statuses', statusId));
+      if (existing.exists() && (existing.data() as { uid?: string }).uid === params.myProfile.uid) {
+        return statusId;
+      }
+    } catch {
+      // fall through to the original error
+    }
     handleFirestoreError(err, OperationType.CREATE, path);
   }
+  return statusId;
 }
 
+type StatusMap = Map<string, StatusUpdate>;
+
+/**
+ * Live statuses the signed-in user may read. Every query is constrained so that the Firestore
+ * rule `canReadStatus` can be proven for it:
+ *  - own statuses (uid == me)
+ *  - statuses shared with me (visibleTo array-contains me), plus one query per batch of known
+ *    friends so a busy feed can never crowd a friend out of the 100-document window
+ *  - public "everyone" statuses (everyoneExpiresAtMs > now)
+ */
 export function subscribeActiveStatuses(
   myUid: string,
-  cb: (statuses: StatusUpdate[]) => void
+  cb: (statuses: StatusUpdate[]) => void,
+  friendUids: string[] = []
 ): () => void {
-  const ownMap = new Map<string, StatusUpdate>();
-  const activeMap = new Map<string, StatusUpdate>();
+  const maps = new Map<string, StatusMap>();
   const prunedIds = new Set<string>();
 
   const emitCombined = () => {
     const now = Date.now();
-    const merged = new Map<string, StatusUpdate>();
-
-    for (const [id, st] of activeMap.entries()) {
-      if (typeof st.expiresAtMs === 'number' && st.expiresAtMs > now) {
-        merged.set(id, st);
+    const merged: StatusMap = new Map();
+    for (const m of maps.values()) {
+      for (const [id, st] of m.entries()) {
+        if (typeof st.expiresAtMs === 'number' && st.expiresAtMs > now) merged.set(id, st);
+        else if (st.uid === myUid && !prunedIds.has(id)) {
+          prunedIds.add(id);
+          void purgeStatus(id, st.mediaUrl);
+        }
       }
     }
-    for (const [id, st] of ownMap.entries()) {
-      if (typeof st.expiresAtMs === 'number' && st.expiresAtMs > now) {
-        merged.set(id, st);
-      } else if (st.uid === myUid && !prunedIds.has(id)) {
-        prunedIds.add(id);
-        deleteDoc(doc(db, 'statuses', id)).catch(() => {});
-        void deleteUploadedMediaFile(st.mediaUrl);
+    cb(Array.from(merged.values()).sort((a, b) => b.expiresAtMs - a.expiresAtMs));
+  };
+
+  const listen = (key: string, q: ReturnType<typeof query>) =>
+    onSnapshot(
+      q,
+      (snap) => {
+        const m: StatusMap = new Map();
+        snap.docs.forEach((d) => m.set(d.id, { id: d.id, ...(d.data() as Omit<StatusUpdate, 'id'>) }));
+        maps.set(key, m);
+        emitCombined();
+      },
+      (err) => {
+        try {
+          handleSnapshotError(err, OperationType.LIST, 'statuses');
+        } catch {
+          // one failing query must not take the others down
+        }
       }
-    }
+    );
 
-    const fresh = Array.from(merged.values()).sort((a, b) => b.expiresAtMs - a.expiresAtMs);
-    cb(fresh);
-  };
+  const statuses = collection(db, 'statuses');
+  const unsubs = [
+    listen('own', query(statuses, where('uid', '==', myUid), limit(50))),
+    listen('shared', query(statuses, where('visibleTo', 'array-contains', myUid), limit(100))),
+    listen(
+      'everyone',
+      query(statuses, where('everyoneExpiresAtMs', '>', Date.now() - 60_000), orderBy('everyoneExpiresAtMs', 'desc'), limit(100))
+    ),
+  ];
+  const friends = Array.from(new Set(friendUids.filter((u) => u && u !== myUid))).sort();
+  chunk(friends, 30).forEach((group, i) => {
+    unsubs.push(
+      listen(`friends:${i}`, query(statuses, where('uid', 'in', group), where('visibleTo', 'array-contains', myUid), limit(100)))
+    );
+  });
 
-  // Own statuses query (never displaced by peer statuses at query limit)
-  const ownQ = query(
-    collection(db, 'statuses'),
-    where('uid', '==', myUid),
-    limit(50)
-  );
-
-  // Active global/peer statuses query (single-field expiresAtMs index — never returns expired items)
-  const activeQ = query(
-    collection(db, 'statuses'),
-    where('expiresAtMs', '>', Date.now() - 60_000),
-    orderBy('expiresAtMs', 'desc'),
-    limit(100)
-  );
-
-  const unsubOwn = onSnapshot(
-    ownQ,
-    (snap) => {
-      ownMap.clear();
-      snap.docs.forEach((d) => {
-        ownMap.set(d.id, { id: d.id, ...(d.data() as Omit<StatusUpdate, 'id'>) });
-      });
-      emitCombined();
-    },
-    (err) => handleSnapshotError(err, OperationType.LIST, 'statuses')
-  );
-
-  const unsubActive = onSnapshot(
-    activeQ,
-    (snap) => {
-      activeMap.clear();
-      snap.docs.forEach((d) => {
-        activeMap.set(d.id, { id: d.id, ...(d.data() as Omit<StatusUpdate, 'id'>) });
-      });
-      emitCombined();
-    },
-    (err) => handleSnapshotError(err, OperationType.LIST, 'statuses')
-  );
-
-  return () => {
-    unsubOwn();
-    unsubActive();
-  };
+  return () => unsubs.forEach((u) => u());
 }
 
 export async function recordStatusView(
@@ -1681,22 +1702,40 @@ export async function getStatusViewers(statusId: string): Promise<StatusViewer[]
   }
 }
 
-export async function deleteStatusUpdate(statusId: string): Promise<void> {
+/**
+ * Remove a status completely: its view records, the status document, then its Cloudinary media.
+ * The media is only touched after the document is gone, so a failed delete never strands a
+ * visible status without its media. Throws if the document itself cannot be deleted.
+ */
+async function purgeStatus(statusId: string, knownMediaUrl?: string, strict = false): Promise<void> {
   const path = `statuses/${statusId}`;
-  let mediaUrl = '';
+  let mediaUrl = knownMediaUrl || '';
+  if (!mediaUrl) {
+    try {
+      const snap = await getDoc(doc(db, 'statuses', statusId));
+      mediaUrl = snap.exists() ? String((snap.data() as { mediaUrl?: string }).mediaUrl || '') : '';
+    } catch {
+      // proceed with deletion even if the pre-read fails
+    }
+  }
   try {
-    const snap = await getDoc(doc(db, 'statuses', statusId));
-    mediaUrl = snap.exists() ? String((snap.data() as { mediaUrl?: string }).mediaUrl || '') : '';
+    const viewers = await getDocs(query(collection(db, 'statuses', statusId, 'viewers'), limit(500)));
+    await Promise.all(viewers.docs.map((v) => deleteDoc(v.ref).catch(() => {})));
   } catch {
-    // proceed with deletion even if the pre-read fails
+    // view records are best-effort; orphaned ones become unreadable once the status is gone
   }
   try {
     await deleteDoc(doc(db, 'statuses', statusId));
   } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, path);
+    if (strict) handleFirestoreError(err, OperationType.DELETE, path);
+    return;
   }
-  // Remove the stored media from Cloudinary (server enforces ownership)
-  void deleteUploadedMediaFile(mediaUrl);
+  // Server enforces that the caller owns the status media; the hourly sweeper is the backstop.
+  await deleteUploadedMediaFile(mediaUrl, 'status');
+}
+
+export async function deleteStatusUpdate(statusId: string): Promise<void> {
+  await purgeStatus(statusId, undefined, true);
 }
 
 export async function createCallRecord(params: {

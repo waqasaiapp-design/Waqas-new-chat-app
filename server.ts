@@ -24,9 +24,12 @@ import {
   sniffMediaKind,
   sweepExpiredStatusMedia,
   describeCloudinaryError,
+  deleteStatusAssetByUrl,
   type UploadPurpose,
 } from './server/cloudinaryMedia';
 import path from 'path';
+import { getFirestore } from 'firebase-admin/firestore';
+import { sweepExpiredStatusDocs, type StatusStore } from './server/statusExpiry';
 import { createServer as createViteServer } from 'vite';
 import { WebSocket, WebSocketServer } from 'ws';
 
@@ -1191,11 +1194,13 @@ async function startServer(): Promise<void> {
     const parsed = parseCloudinaryUrl(mediaUrl);
     const safeUid = (req.authUid || '').replace(/[^a-zA-Z0-9_-]/g, '');
     // Chat media may be removed by a recipient (View Once consumption); profile and status media only by their owner.
+    // scope "status" (status delete/expiry) never allows chat media: a status may only reference its author's own status folder.
+    const statusScoped = req.body?.scope === 'status';
     const allowed =
       !!parsed &&
       !!safeUid &&
-      (parsed.publicId.startsWith(`${CLOUDINARY_ROOT_FOLDER}/chat/`) ||
-        new RegExp(`^${CLOUDINARY_ROOT_FOLDER}/(avatar|status)/${safeUid}/`).test(parsed.publicId));
+      ((!statusScoped && parsed.publicId.startsWith(`${CLOUDINARY_ROOT_FOLDER}/chat/`)) ||
+        new RegExp(`^${CLOUDINARY_ROOT_FOLDER}/${statusScoped ? 'status' : '(avatar|status)'}/${safeUid}/`).test(parsed.publicId));
     if (!parsed || !allowed) {
       res.status(403).json({ error: 'You can only delete media you uploaded.' });
       return;
@@ -2259,6 +2264,31 @@ async function startServer(): Promise<void> {
   } catch {
     // ignore
   }
+  // Delete expired status documents even if their author never reopens the app. This needs Firebase Admin
+  // credentials (GOOGLE_APPLICATION_CREDENTIALS or FIREBASE_SERVICE_ACCOUNT_JSON); without them it logs once and stays off.
+  let docSweepDisabled = false;
+  const runDocSweep = async () => {
+    if (docSweepDisabled) return;
+    try {
+      const adminDb = getFirestore(adminApp, parsedFirebaseConfig?.firestoreDatabaseId || '(default)');
+      const store: StatusStore = {
+        async listExpired(cutoffMs, max) {
+          const snap = await adminDb.collection('statuses').where('expiresAtMs', '<', cutoffMs).limit(max).get();
+          return snap.docs.map((d) => ({ id: d.id, mediaUrl: String(d.data().mediaUrl || '') }));
+        },
+        async deleteStatus(id) {
+          await adminDb.recursiveDelete(adminDb.collection('statuses').doc(id));
+        },
+      };
+      const r = await sweepExpiredStatusDocs(store, deleteStatusAssetByUrl);
+      if (r.scanned > 0) console.log(`[status-expiry] scanned=${r.scanned} docs=${r.deletedDocs} media=${r.deletedMedia} failed=${r.failed}`);
+    } catch (e) {
+      docSweepDisabled = true;
+      console.warn(`[status-expiry] Firestore cleanup disabled (no Admin credentials?): ${(e as Error)?.message?.slice(0, 160)}`);
+    }
+  };
+  setTimeout(() => void runDocSweep(), 90_000).unref();
+  setInterval(() => void runDocSweep(), 60 * 60 * 1000).unref();
   if (CLOUDINARY_ENABLED) {
     setTimeout(() => void sweepExpiredStatusMedia(), 60_000).unref();
     setInterval(() => void sweepExpiredStatusMedia(), 60 * 60 * 1000).unref();

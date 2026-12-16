@@ -20,7 +20,7 @@ import {
 import { t } from '../i18n/translations';
 import {
   deleteStatusUpdate,
-  fetchAllowedContactViewerMap,
+  fetchMyAllowedViewerUids,
   getMyProfile,
   getStatusViewers,
   hasViewedStatus,
@@ -32,6 +32,7 @@ import {
   updateUserProfile,
 } from '../lib/chatService';
 import { formatAppError } from '../lib/firebase';
+import { computeStatusAudience, isStatusVisibleToViewer } from '../lib/statusAudience';
 import {
   deleteUploadedMediaFile,
   getServerMediaLimits,
@@ -108,11 +109,6 @@ function statusVideoPoster(url: string): string {
   return url
     .replace('/video/upload/', '/video/upload/so_0,w_480,f_jpg/')
     .replace(/\.[a-z0-9]+(\?.*)?$/i, '.jpg');
-}
-
-function getEffectivePrivacyMode(st: StatusUpdate): StatusPrivacyMode {
-  if (st.privacyMode) return st.privacyMode;
-  return st.privacy === 'everyone' ? 'everyone' : 'contacts';
 }
 
 interface SegmentedRingAvatarProps {
@@ -197,7 +193,6 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
 }) => {
   const [statuses, setStatuses] = useState<StatusUpdate[]>([]);
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const [allowedAuthors, setAllowedAuthors] = useState<Record<string, boolean>>({});
   const [myViewerCounts, setMyViewerCounts] = useState<Record<string, number>>({});
   const [myAvatarErr, setMyAvatarErr] = useState(false);
   const [viewedIds, setViewedIds] = useState<Set<string>>(() => {
@@ -274,6 +269,16 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
     myProfile.statusIncludedUids,
   ]);
 
+  const friendUids = useMemo(() => {
+    const set = new Set<string>(directPeerUids);
+    contacts.forEach((c) => {
+      if (!c.blocked) set.add(c.contactUid);
+    });
+    set.delete(myProfile.uid);
+    return Array.from(set).sort();
+  }, [contacts, directPeerUids, myProfile.uid]);
+  const friendUidsKey = friendUids.join(',');
+
   useEffect(() => {
     let active = true;
     loadCachedStatuses(myProfile.uid).then((cached) => {
@@ -281,16 +286,20 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
         setStatuses((prev) => (prev.length > 0 ? prev : cached));
       }
     });
-    const unsub = subscribeActiveStatuses(myProfile.uid, (fresh) => {
-      if (!active) return;
-      setStatuses(fresh);
-      saveCachedStatuses(myProfile.uid, fresh).catch(() => {});
-    });
+    const unsub = subscribeActiveStatuses(
+      myProfile.uid,
+      (fresh) => {
+        if (!active) return;
+        setStatuses(fresh);
+        saveCachedStatuses(myProfile.uid, fresh).catch(() => {});
+      },
+      friendUids
+    );
     return () => {
       active = false;
       unsub();
     };
-  }, [myProfile.uid]);
+  }, [myProfile.uid, friendUidsKey]);
 
   // Generate local object URL preview for selected composer media
   useEffect(() => {
@@ -319,34 +328,6 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
     });
     return map;
   }, [contacts]);
-
-  const directPeerSet = useMemo(() => new Set(directPeerUids), [directPeerUids]);
-
-  const peerAuthorUids = useMemo(() => {
-    const set = new Set<string>();
-    statuses.forEach((s) => {
-      if (s.uid !== myProfile.uid) set.add(s.uid);
-    });
-    return Array.from(set).sort();
-  }, [statuses, myProfile.uid]);
-
-  useEffect(() => {
-    if (peerAuthorUids.length === 0) return;
-    let active = true;
-    const refreshAllowed = () => {
-      fetchAllowedContactViewerMap(myProfile.uid, peerAuthorUids)
-        .then((map) => {
-          if (active) setAllowedAuthors(map);
-        })
-        .catch(() => {});
-    };
-    refreshAllowed();
-    const timer = window.setInterval(refreshAllowed, 20_000);
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-    };
-  }, [myProfile.uid, peerAuthorUids.join(',')]);
 
   const myStatuses = useMemo(
     () =>
@@ -385,28 +366,14 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
     };
   }, [myStatuses.map((s) => s.id).join(',')]);
 
-  const visiblePeerStatuses = useMemo(() => {
-    return statuses.filter((s) => {
-      if (s.uid === myProfile.uid) return false;
-      if (typeof s.expiresAtMs !== 'number' || s.expiresAtMs <= nowMs) return false;
-      if (blockedUidSet.has(s.uid)) return false;
-
-      const mode = getEffectivePrivacyMode(s);
-      if (mode === 'everyone') return true;
-      if (mode === 'only') {
-        return Array.isArray(s.includedUids) && s.includedUids.includes(myProfile.uid);
-      }
-
-      const isKnownFriend =
-        contactMap.has(s.uid) || allowedAuthors[s.uid] === true || directPeerSet.has(s.uid);
-      if (!isKnownFriend) return false;
-
-      if (mode === 'except') {
-        return !(Array.isArray(s.excludedUids) && s.excludedUids.includes(myProfile.uid));
-      }
-      return true;
-    });
-  }, [statuses, myProfile.uid, nowMs, blockedUidSet, contactMap, allowedAuthors, directPeerSet]);
+  // Firestore rules only return statuses the author shared with me; this re-checks expiry and my block list.
+  const visiblePeerStatuses = useMemo(
+    () =>
+      statuses.filter(
+        (s) => s.uid !== myProfile.uid && isStatusVisibleToViewer(s, myProfile.uid, nowMs, blockedUidSet)
+      ),
+    [statuses, myProfile.uid, nowMs, blockedUidSet]
+  );
 
   // Viewed state also lives in Firestore (statuses/{id}/viewers/{me}), so it follows the user across devices.
   const checkedViewedRef = useRef<Set<string>>(new Set());
@@ -616,8 +583,27 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
     }
   };
 
+  // One id per composing attempt (retries reuse it) and an upload that finished but was not saved yet.
+  const statusIdRef = useRef<string | null>(null);
+  const pendingUploadRef = useRef<{ file: File; mediaUrl: string; mime: string } | null>(null);
+  const publishingRef = useRef(false);
+
+  const discardPendingUpload = () => {
+    const pending = pendingUploadRef.current;
+    pendingUploadRef.current = null;
+    statusIdRef.current = null;
+    if (pending) void deleteUploadedMediaFile(pending.mediaUrl, 'status');
+  };
+
+  const closeComposer = () => {
+    if (publishingRef.current) return;
+    discardPendingUpload();
+    setShowComposer(false);
+  };
+
   const handlePublish = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (publishingRef.current) return; // double tap / Enter while a publish is running
     setComposerError('');
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       setComposerError('You are offline. Connect to the internet to publish a status update.');
@@ -636,56 +622,77 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
       return;
     }
 
+    publishingRef.current = true;
     setPublishing(true);
     setUploadPercent(0);
     setPublishPhase(composeType === 'media' ? 'uploading' : 'saving');
-    let uploadedUrl = '';
+    let uploadDone = false;
     try {
+      if (composeType === 'text' && pendingUploadRef.current) discardPendingUpload();
+      if (!statusIdRef.current) {
+        statusIdRef.current = `st_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
+      }
+      // Who may read this status is decided now and enforced by Firestore rules.
+      const allowedViewerUids = await fetchMyAllowedViewerUids(myProfile.uid);
+      const audienceUids = computeStatusAudience({
+        mode: privacyMode,
+        ownerUid: myProfile.uid,
+        candidateUids: [...friendUids, ...allowedViewerUids],
+        blockedUids: blockedUidSet,
+        excludedUids,
+        includedUids,
+      });
+      const base = { myProfile, statusId: statusIdRef.current, privacyMode, excludedUids, includedUids, audienceUids };
+
       if (composeType === 'text') {
-        await publishStatusUpdate({
-          myProfile,
-          type: 'text',
-          text: statusText.trim(),
-          bgColor,
-          fontStyle,
-          mediaUrl: '',
-          caption: '',
-          privacyMode,
-          excludedUids,
-          includedUids,
-        });
+        await publishStatusUpdate({ ...base, type: 'text', text: statusText.trim(), bgColor, fontStyle, mediaUrl: '', caption: '' });
       } else if (mediaFile) {
-        const handle = uploadStatusMedia(mediaFile, myProfile.uid, setUploadPercent);
-        uploadHandleRef.current = handle;
-        const uploaded = await handle.promise;
-        uploadHandleRef.current = null;
-        uploadedUrl = uploaded.mediaUrl;
+        let pending = pendingUploadRef.current;
+        if (!pending || pending.file !== mediaFile) {
+          if (pending) void deleteUploadedMediaFile(pending.mediaUrl, 'status');
+          pendingUploadRef.current = null;
+          const handle = uploadStatusMedia(mediaFile, myProfile.uid, setUploadPercent);
+          uploadHandleRef.current = handle;
+          const uploaded = await handle.promise;
+          uploadHandleRef.current = null;
+          pending = {
+            file: mediaFile,
+            mediaUrl: uploaded.mediaUrl,
+            mime: (uploaded.mediaMime || inferMediaMime(mediaFile)).toLowerCase(),
+          };
+          pendingUploadRef.current = pending;
+        }
+        uploadDone = true;
         setUploadPercent(100);
         setPublishPhase('saving');
-        const mime = (uploaded.mediaMime || inferMediaMime(mediaFile)).toLowerCase();
         await publishStatusUpdate({
-          myProfile,
-          type: mime.startsWith('video/') ? 'video' : 'image',
+          ...base,
+          type: pending.mime.startsWith('video/') ? 'video' : 'image',
           text: '',
           bgColor,
-          mediaUrl: uploaded.mediaUrl,
+          mediaUrl: pending.mediaUrl,
           caption: caption.trim(),
-          privacyMode,
-          excludedUids,
-          includedUids,
         });
       }
+      // Saved: the media now belongs to the status, so it must not be cleaned up as an orphan.
+      pendingUploadRef.current = null;
+      statusIdRef.current = null;
       setStatusText('');
       setCaption('');
       setMediaFile(null);
       setShowComposer(false);
     } catch (err) {
       uploadHandleRef.current = null;
-      // Media was uploaded but the status document was not saved: do not leave an orphan on Cloudinary.
-      if (uploadedUrl) void deleteUploadedMediaFile(uploadedUrl);
-      const failedAtSave = !!uploadedUrl || composeType === 'text';
-      setComposerError(formatAppError(err, failedAtSave ? 'firestore' : 'storage'));
+      if (uploadDone) {
+        // Keep the uploaded file: pressing Publish again re-saves it without uploading twice.
+        setComposerError(
+          `${formatAppError(err, 'firestore')} Your ${composeType === 'media' ? 'upload is kept' : 'status is kept'}; tap Publish to retry.`
+        );
+      } else {
+        setComposerError(formatAppError(err, composeType === 'text' ? 'firestore' : 'storage'));
+      }
     } finally {
+      publishingRef.current = false;
       setPublishing(false);
       setPublishPhase('idle');
       setUploadPercent(0);
@@ -718,6 +725,7 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
       return;
     }
     setComposerError('');
+    discardPendingUpload();
     setMediaFile(withInferredMime(file));
   };
 
@@ -1064,7 +1072,7 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
               <h3 className="font-display font-bold text-base">Create 24-Hour Status</h3>
               <button
                 type="button"
-                onClick={() => setShowComposer(false)}
+                onClick={closeComposer}
                 className="p-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
               >
                 <X className="w-4 h-4" />

@@ -131,3 +131,14 @@ test('Cloudinary failures map to actionable messages without leaking secrets', (
   assert.match(m.describeCloudinaryError({ http_code: 420, message: 'Rate Limit Exceeded' }), /busy/);
   assert.match(m.describeCloudinaryError(new Error('boom')), /try again/i);
 });
+
+test('deleteStatusAssetByUrl only deletes status assets, never chat or avatar media', async () => {
+  calls.length = 0;
+  const base = 'https://res.cloudinary.com/democloud';
+  assert.equal(await m.deleteStatusAssetByUrl(`${base}/image/upload/v1/waqas-chat/chat/u1/a.jpg`), false);
+  assert.equal(await m.deleteStatusAssetByUrl(`${base}/image/upload/v1/waqas-chat/avatar/u1/a.jpg`), false);
+  assert.equal(await m.deleteStatusAssetByUrl('https://evil.example/image/upload/v1/waqas-chat/status/u1/a.jpg'), false);
+  assert.equal(calls.length, 0, 'no Cloudinary call for foreign or non-status URLs');
+  assert.equal(await m.deleteStatusAssetByUrl(`${base}/video/upload/f_mp4,vc_h264/v1/waqas-chat/status/u1/a.mp4`), true);
+  assert.ok(calls.some((c) => /destroy/.test(c.url) && /waqas-chat%2Fstatus%2Fu1%2Fa|waqas-chat\/status\/u1\/a/.test(c.body + c.url)));
+});

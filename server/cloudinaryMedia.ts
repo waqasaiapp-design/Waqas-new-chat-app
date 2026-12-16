@@ -205,6 +205,17 @@ export async function sweepExpiredStatusMedia(): Promise<void> {
   }
 }
 
+// Delete one status asset by URL. Only files under waqas-chat/status/ are ever touched, so a status
+// document that points at chat or avatar media cannot cause that media to be deleted.
+// Returns true if an asset was removed, false if the URL is not a status asset of ours.
+export async function deleteStatusAssetByUrl(mediaUrl: string): Promise<boolean> {
+  if (!CLOUDINARY_ENABLED) return false;
+  const parsed = parseCloudinaryUrl(mediaUrl);
+  if (!parsed || !parsed.publicId.startsWith(`${CLOUDINARY_ROOT_FOLDER}/status/`)) return false;
+  await cloudinary.uploader.destroy(parsed.publicId, { resource_type: parsed.resourceType, invalidate: true });
+  return true;
+}
+
 export function safeUnlink(p: string | undefined): void {
   if (!p) return;
   try {
