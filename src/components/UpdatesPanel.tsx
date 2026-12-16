@@ -625,6 +625,22 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
     }
   };
 
+  const pickStatusFile = (file: File | null) => {
+    if (!file) return;
+    const mime = (file.type || '').split(';')[0].toLowerCase();
+    const okType = /^(image\/(jpeg|png|webp|gif|heic|heif)|video\/(mp4|webm|quicktime|3gpp))$/.test(mime);
+    if (!okType) {
+      setComposerError(`Unsupported file type (${mime || 'unknown'}). Choose a photo or an MP4/WebM/MOV video.`);
+      return;
+    }
+    if (file.size <= 0 || file.size > 500 * 1024 * 1024) {
+      setComposerError('Status media must be between 1 byte and 500 MB.');
+      return;
+    }
+    setComposerError('');
+    setMediaFile(file);
+  };
+
   const handleDeleteCurrentStatus = async (statusId: string) => {
     await deleteStatusUpdate(statusId);
     const remaining = viewerStack.filter((s) => s.id !== statusId);
@@ -1037,18 +1053,13 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
               </div>
             ) : (
               <div className="space-y-3">
-                <label className="block p-4 rounded-2xl border-2 border-dashed border-emerald-300 dark:border-emerald-800 text-center cursor-pointer hover:bg-emerald-50/40 dark:hover:bg-slate-900/50">
-                  <input
-                    type="file"
-                    accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime"
-                    className="hidden"
-                    onChange={(e) => setMediaFile(e.target.files?.[0] || null)}
-                  />
+                <div className="p-4 rounded-2xl border-2 border-dashed border-emerald-300 dark:border-emerald-800 text-center space-y-3">
                   {mediaPreviewUrl && mediaFile ? (
                     mediaFile.type.startsWith('video/') ? (
                       <video
                         src={mediaPreviewUrl}
                         controls
+                        playsInline
                         className="max-h-48 mx-auto rounded-xl"
                       />
                     ) : (
@@ -1061,11 +1072,50 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
                   ) : (
                     <div className="space-y-1">
                       <Camera className="w-7 h-7 mx-auto text-emerald-600" />
-                      <p className="text-xs font-medium">Choose Photo or Video (up to 500 MB)</p>
-                      <p className="text-[11px] text-slate-400">Resumable upload to Firebase Storage / chunked media server</p>
+                      <p className="text-xs font-medium">Choose a photo or video (up to 500 MB)</p>
                     </div>
                   )}
-                </label>
+                  <div className="flex items-center justify-center gap-2">
+                    <label className="px-3 py-1.5 rounded-xl border border-emerald-300 dark:border-emerald-800 text-xs font-medium cursor-pointer hover:bg-emerald-50 dark:hover:bg-slate-900/50">
+                      Gallery
+                      <input
+                        type="file"
+                        accept="image/jpeg,image/png,image/webp,image/gif,image/heic,image/heif,video/mp4,video/webm,video/quicktime,video/3gpp"
+                        className="hidden"
+                        onChange={(e) => {
+                          pickStatusFile(e.target.files?.[0] || null);
+                          e.target.value = '';
+                        }}
+                      />
+                    </label>
+                    <label className="px-3 py-1.5 rounded-xl border border-emerald-300 dark:border-emerald-800 text-xs font-medium cursor-pointer hover:bg-emerald-50 dark:hover:bg-slate-900/50">
+                      Camera photo
+                      <input
+                        type="file"
+                        accept="image/*"
+                        capture="environment"
+                        className="hidden"
+                        onChange={(e) => {
+                          pickStatusFile(e.target.files?.[0] || null);
+                          e.target.value = '';
+                        }}
+                      />
+                    </label>
+                    <label className="px-3 py-1.5 rounded-xl border border-emerald-300 dark:border-emerald-800 text-xs font-medium cursor-pointer hover:bg-emerald-50 dark:hover:bg-slate-900/50">
+                      Record video
+                      <input
+                        type="file"
+                        accept="video/*"
+                        capture="environment"
+                        className="hidden"
+                        onChange={(e) => {
+                          pickStatusFile(e.target.files?.[0] || null);
+                          e.target.value = '';
+                        }}
+                      />
+                    </label>
+                  </div>
+                </div>
 
                 <div className="space-y-2">
                   <input

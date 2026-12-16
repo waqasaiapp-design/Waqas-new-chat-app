@@ -8,6 +8,7 @@ import { getMessaging } from 'firebase-admin/messaging';
 import fs from 'fs';
 import http from 'http';
 import multer from 'multer';
+import { v2 as cloudinary } from 'cloudinary';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { WebSocket, WebSocketServer } from 'ws';
@@ -335,6 +336,8 @@ async function requireFirebaseAuth(
 
 // Allowed upload MIME types & extensions
 const AVATAR_MIME_TYPES = new Set([
+  'image/heic',
+  'image/heif',
   'image/jpeg',
   'image/png',
   'image/webp',
@@ -342,6 +345,8 @@ const AVATAR_MIME_TYPES = new Set([
 ]);
 
 const ALLOWED_MIME_TYPES = new Set([
+  'image/heic',
+  'image/heif',
   'image/jpeg',
   'image/png',
   'image/webp',
@@ -385,6 +390,142 @@ function isAllowedChatMime(rawMime: string): boolean {
   return ALLOWED_MIME_TYPES.has(baseMime);
 }
 
+
+// ---------------------------------------------------------------------------
+// Cloudinary media storage. Credentials come ONLY from the CLOUDINARY_URL
+// environment variable (cloudinary://key:secret@cloud). The secret never leaves
+// the server and is never logged or sent to clients.
+// ---------------------------------------------------------------------------
+const CLOUDINARY_ENABLED = /^cloudinary:\/\/[^:\s]+:[^@\s]+@[^\s/]+$/.test(
+  (process.env.CLOUDINARY_URL || '').trim()
+);
+if (CLOUDINARY_ENABLED) {
+  cloudinary.config({ secure: true });
+} else {
+  console.warn(
+    'CLOUDINARY_URL is not set or invalid; media uploads fall back to local disk storage (not persistent on Railway).'
+  );
+}
+const CLOUDINARY_CLOUD_NAME = CLOUDINARY_ENABLED ? cloudinary.config().cloud_name || '' : '';
+const CLOUDINARY_ROOT_FOLDER = 'waqas-chat';
+const TMP_UPLOADS_DIR = path.resolve(UPLOADS_DIR, '.tmp');
+fs.mkdirSync(TMP_UPLOADS_DIR, { recursive: true });
+
+type UploadPurpose = 'avatar' | 'chat' | 'status';
+
+function parsePurpose(raw: unknown): UploadPurpose {
+  return raw === 'avatar' ? 'avatar' : raw === 'status' ? 'status' : 'chat';
+}
+
+// Verify real file contents match the declared MIME family (images/video) using magic bytes.
+function sniffMediaKind(filePath: string): 'image' | 'video' | 'other' {
+  let head = Buffer.alloc(16);
+  try {
+    const fd = fs.openSync(filePath, 'r');
+    fs.readSync(fd, head, 0, 16, 0);
+    fs.closeSync(fd);
+  } catch {
+    return 'other';
+  }
+  const hex = head.toString('hex');
+  const ascii4 = head.subarray(4, 8).toString('latin1');
+  if (hex.startsWith('ffd8ff') || hex.startsWith('89504e47') || head.subarray(0, 4).toString('latin1') === 'GIF8') {
+    return 'image';
+  }
+  if (head.subarray(0, 4).toString('latin1') === 'RIFF' && head.subarray(8, 12).toString('latin1') === 'WEBP') {
+    return 'image';
+  }
+  if (ascii4 === 'ftyp') {
+    const brand = head.subarray(8, 12).toString('latin1');
+    return /^(heic|heix|hevc|mif1|msf1|heim|heis)/.test(brand) ? 'image' : 'video';
+  }
+  if (hex.startsWith('1a45dfa3') || head.subarray(0, 4).toString('latin1') === 'RIFF') return 'video';
+  return 'other';
+}
+
+interface StoredAsset {
+  mediaUrl: string;
+  mediaPublicId?: string;
+  mediaResourceType?: string;
+}
+
+function toDeliverableUrl(secureUrl: string, resourceType: string, mime: string): string {
+  // iPhone .mov / 3gp clips: have Cloudinary deliver H.264 MP4 so Android and desktop Chrome can play them.
+  if (resourceType === 'video' && /(quicktime|3gpp|x-msvideo|x-matroska)/.test(mime)) {
+    return secureUrl.replace('/video/upload/', '/video/upload/f_mp4,vc_h264/').replace(/\.[a-z0-9]+$/i, '.mp4');
+  }
+  return secureUrl;
+}
+
+async function pushFileToCloudinary(
+  filePath: string,
+  opts: { uid: string; purpose: UploadPurpose; mime: string; originalName: string; size: number }
+): Promise<StoredAsset> {
+  const safeUid = opts.uid.replace(/[^a-zA-Z0-9_-]/g, '');
+  const isImage = opts.mime.startsWith('image/');
+  const isVideo = opts.mime.startsWith('video/');
+  const resourceType: 'image' | 'video' | 'raw' = isImage ? 'image' : isVideo ? 'video' : 'raw';
+  const baseOptions: Record<string, unknown> = {
+    resource_type: resourceType,
+    folder: `${CLOUDINARY_ROOT_FOLDER}/${opts.purpose}/${safeUid}`,
+    use_filename: false,
+    unique_filename: true,
+    overwrite: false,
+  };
+  if (resourceType === 'image') {
+    baseOptions.format = opts.mime === 'image/png' ? 'png' : opts.mime === 'image/gif' ? 'gif' : opts.mime === 'image/webp' ? 'webp' : 'jpg';
+    if (opts.purpose === 'avatar') {
+      baseOptions.transformation = [{ width: 512, height: 512, crop: 'fill', gravity: 'face' }];
+    }
+  }
+  const result =
+    resourceType === 'video' || opts.size > 20 * 1024 * 1024
+      ? await cloudinary.uploader.upload_large(filePath, { ...baseOptions, chunk_size: 6_000_000 })
+      : await cloudinary.uploader.upload(filePath, baseOptions);
+  const r = result as { secure_url: string; public_id: string; resource_type: string };
+  return {
+    mediaUrl: toDeliverableUrl(r.secure_url, r.resource_type, opts.mime),
+    mediaPublicId: r.public_id,
+    mediaResourceType: r.resource_type,
+  };
+}
+
+// Extract {publicId, resourceType} from a Cloudinary delivery URL belonging to our cloud.
+function parseCloudinaryUrl(rawUrl: string): { publicId: string; resourceType: 'image' | 'video' | 'raw' } | null {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'https:' || u.hostname !== 'res.cloudinary.com') return null;
+    const parts = u.pathname.split('/').filter(Boolean);
+    if (parts[0] !== CLOUDINARY_CLOUD_NAME) return null;
+    const resourceType = parts[1] as 'image' | 'video' | 'raw';
+    if (!['image', 'video', 'raw'].includes(resourceType) || parts[2] !== 'upload') return null;
+    const vIdx = parts.findIndex((p, i) => i >= 3 && /^v\d+$/.test(p));
+    const idParts = parts.slice(vIdx >= 0 ? vIdx + 1 : 3).map((p) => decodeURIComponent(p));
+    if (idParts.length === 0) return null;
+    let publicId = idParts.join('/');
+    if (resourceType !== 'raw') publicId = publicId.replace(/\.[a-z0-9]+$/i, '');
+    return { publicId, resourceType };
+  } catch {
+    return null;
+  }
+}
+
+function safeUnlink(p: string | undefined): void {
+  if (!p) return;
+  try {
+    fs.rmSync(p, { force: true });
+  } catch {
+    // ignore
+  }
+}
+
+function logCloudinaryError(context: string, err: unknown): string {
+  const msg = (err as { message?: string })?.message || 'Cloudinary request failed';
+  // Message only: never log request options/config which could include credentials.
+  console.error(`[cloudinary] ${context}: ${msg.replace(/cloudinary:\/\/\S+/g, '[redacted]')}`);
+  return msg.replace(/cloudinary:\/\/\S+/g, '[redacted]');
+}
+
 interface ChunkUploadMeta {
   uploadId: string;
   uid: string;
@@ -394,6 +535,7 @@ interface ChunkUploadMeta {
   totalChunks: number;
   chunkSize: number;
   createdAtMs: number;
+  purpose?: UploadPurpose;
 }
 
 function pruneStaleChunkUploads(): void {
@@ -413,6 +555,10 @@ function pruneStaleChunkUploads(): void {
 
 const storage = multer.diskStorage({
   destination: (req: AuthenticatedRequest, _file, cb) => {
+    if (CLOUDINARY_ENABLED) {
+      cb(null, TMP_UPLOADS_DIR);
+      return;
+    }
     const purpose = req.query.purpose === 'avatar' ? 'avatar' : 'chat';
     if (purpose === 'avatar' && req.authUid) {
       const safeUid = path.basename(req.authUid).replace(/[^a-zA-Z0-9_-]/g, '');
@@ -445,6 +591,14 @@ const upload = multer({
         cb(null, true);
       } else {
         cb(new Error(`Profile photos must be JPEG, PNG, WebP, or GIF images (received ${baseMime}).`));
+      }
+      return;
+    }
+    if (req.query.purpose === 'status') {
+      if (/^(image|video)\//.test(baseMime) && isAllowedChatMime(baseMime)) {
+        cb(null, true);
+      } else {
+        cb(new Error(`Status media must be a photo or video (received ${baseMime}).`));
       }
       return;
     }
@@ -776,6 +930,42 @@ async function startServer(): Promise<void> {
           res.status(400).json({ error: 'No file provided.', source: 'storage' });
           return;
         }
+        const purpose = parsePurpose(req.query.purpose);
+        const mime = (req.file.mimetype || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+        const original = req.file.originalname.slice(0, 255);
+
+        if (CLOUDINARY_ENABLED) {
+          const tmpPath = req.file.path;
+          const kind = sniffMediaKind(tmpPath);
+          const wantsMedia = /^(image|video)\//.test(mime);
+          if (wantsMedia && kind !== mime.split('/')[0]) {
+            safeUnlink(tmpPath);
+            res.status(400).json({ error: 'File contents do not match its declared type.', source: 'storage' });
+            return;
+          }
+          pushFileToCloudinary(tmpPath, {
+            uid: req.authUid!,
+            purpose,
+            mime,
+            originalName: original,
+            size: req.file.size,
+          })
+            .then((asset) => {
+              res.status(201).json({
+                ...asset,
+                mediaName: original,
+                mediaSize: req.file!.size,
+                mediaMime: mime,
+              });
+            })
+            .catch((e: unknown) => {
+              logCloudinaryError('upload', e);
+              res.status(502).json({ error: 'Media storage upload failed. Please try again.', source: 'storage' });
+            })
+            .finally(() => safeUnlink(tmpPath));
+          return;
+        }
+
         const filename = req.file.filename;
         if (isAvatar && req.authUid) {
           const safeUid = path.basename(req.authUid).replace(/[^a-zA-Z0-9_-]/g, '');
@@ -784,9 +974,9 @@ async function startServer(): Promise<void> {
           const mediaUrl = `/api/media/avatars/${encodeURIComponent(safeUid)}/${encodeURIComponent(filename)}?sig=${sig}`;
           res.status(201).json({
             mediaUrl,
-            mediaName: req.file.originalname.slice(0, 255),
+            mediaName: original,
             mediaSize: req.file.size,
-            mediaMime: (req.file.mimetype || 'image/jpeg').split(';')[0].trim(),
+            mediaMime: mime,
           });
           return;
         }
@@ -794,9 +984,9 @@ async function startServer(): Promise<void> {
         const mediaUrl = `/api/media/${encodeURIComponent(filename)}?sig=${sig}`;
         res.status(201).json({
           mediaUrl,
-          mediaName: req.file.originalname.slice(0, 255),
+          mediaName: original,
           mediaSize: req.file.size,
-          mediaMime: (req.file.mimetype || 'application/octet-stream').split(';')[0].trim(),
+          mediaMime: mime,
         });
       });
     }
@@ -810,13 +1000,14 @@ async function startServer(): Promise<void> {
     (req: AuthenticatedRequest, res: Response) => {
       pruneStaleChunkUploads();
       const { filename, mimeType, totalSize, totalChunks } = req.body || {};
+      const initPurpose = parsePurpose(req.body?.purpose);
       const cleanName = typeof filename === 'string' && filename.trim() ? filename.trim().slice(0, 255) : 'attachment';
       const baseMime =
         typeof mimeType === 'string' && mimeType.trim()
           ? mimeType.split(';')[0].trim().toLowerCase()
           : 'application/octet-stream';
 
-      if (!isAllowedChatMime(baseMime)) {
+      if (!isAllowedChatMime(baseMime) || (initPurpose === 'status' && !/^(image|video)\//.test(baseMime))) {
         res.status(400).json({ error: `Unsupported file type: ${baseMime}`, source: 'storage' });
         return;
       }
@@ -853,6 +1044,7 @@ async function startServer(): Promise<void> {
         totalChunks,
         chunkSize: CHUNK_SIZE_BYTES,
         createdAtMs: Date.now(),
+        purpose: initPurpose,
       };
       fs.writeFileSync(path.join(sessionDir, 'meta.json'), JSON.stringify(meta), 'utf-8');
       res.status(201).json({
@@ -970,7 +1162,7 @@ async function startServer(): Promise<void> {
 
       const ext = path.extname(meta.filename).toLowerCase().replace(/[^a-z0-9.]/g, '');
       const finalFilename = `${Date.now()}-${crypto.randomUUID()}${ext}`;
-      const finalPath = path.resolve(UPLOADS_DIR, finalFilename);
+      const finalPath = path.resolve(CLOUDINARY_ENABLED ? TMP_UPLOADS_DIR : UPLOADS_DIR, finalFilename);
 
       try {
         await new Promise<void>((resolve, reject) => {
@@ -1007,6 +1199,35 @@ async function startServer(): Promise<void> {
         }
         fs.rmSync(sessionDir, { recursive: true, force: true });
 
+        if (CLOUDINARY_ENABLED) {
+          try {
+            const wantsMedia = /^(image|video)\//.test(meta.mimeType);
+            if (wantsMedia && sniffMediaKind(finalPath) !== meta.mimeType.split('/')[0]) {
+              res.status(400).json({ error: 'File contents do not match its declared type.', source: 'storage' });
+              return;
+            }
+            const asset = await pushFileToCloudinary(finalPath, {
+              uid: meta.uid,
+              purpose: meta.purpose || 'chat',
+              mime: meta.mimeType,
+              originalName: meta.filename,
+              size: finalStat.size,
+            });
+            res.status(201).json({
+              ...asset,
+              mediaName: meta.filename.slice(0, 255),
+              mediaSize: finalStat.size,
+              mediaMime: meta.mimeType,
+            });
+          } catch (e) {
+            logCloudinaryError('chunked upload', e);
+            res.status(502).json({ error: 'Media storage upload failed. Please try again.', source: 'storage' });
+          } finally {
+            safeUnlink(finalPath);
+          }
+          return;
+        }
+
         const sig = signMediaFilename(finalFilename);
         const mediaUrl = `/api/media/${encodeURIComponent(finalFilename)}?sig=${sig}`;
         res.status(201).json({
@@ -1024,6 +1245,28 @@ async function startServer(): Promise<void> {
       }
     }
   );
+
+  // Delete a Cloudinary asset the caller uploaded (ownership enforced by per-user folder)
+  app.post('/api/media/cloudinary/delete', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+    if (!CLOUDINARY_ENABLED) {
+      res.status(503).json({ error: 'Cloudinary is not configured.' });
+      return;
+    }
+    const mediaUrl = typeof req.body?.mediaUrl === 'string' ? req.body.mediaUrl : '';
+    const parsed = parseCloudinaryUrl(mediaUrl);
+    const safeUid = (req.authUid || '').replace(/[^a-zA-Z0-9_-]/g, '');
+    if (!parsed || !safeUid || !new RegExp(`^${CLOUDINARY_ROOT_FOLDER}/(avatar|chat|status)/${safeUid}/`).test(parsed.publicId)) {
+      res.status(403).json({ error: 'You can only delete media you uploaded.' });
+      return;
+    }
+    try {
+      await cloudinary.uploader.destroy(parsed.publicId, { resource_type: parsed.resourceType, invalidate: true });
+      res.json({ ok: true });
+    } catch (e) {
+      logCloudinaryError('delete', e);
+      res.status(502).json({ error: 'Failed to delete media.' });
+    }
+  });
 
   // Secure profile photo serving with HMAC signature or authenticated Bearer verification
   app.get('/api/media/avatars/:uid/:filename', async (req: Request, res: Response) => {
