@@ -897,7 +897,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
       setUploadState((prev) =>
         prev ? { ...prev, progress, bytesTransferred } : null
       );
-    });
+    }, 'chat');
     setUploadState({ file, progress: 0, bytesTransferred: 0, error: '', handle });
 
     handle.promise
@@ -971,7 +971,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
 
   const uploadAndSendVoiceBlob = async (blob: Blob, duration: number, viewOnce = false) => {
     const filename = `voice-${Date.now()}.webm`;
-    const handle = uploadMediaFile(blob, filename);
+    const handle = uploadMediaFile(blob, filename, undefined, 'chat');
     const uploaded = await handle.promise;
     await sendChatMessage({
       convId,

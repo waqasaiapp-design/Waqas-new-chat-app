@@ -8,11 +8,50 @@ export const AVATAR_ALLOWED_MIME_TYPES = new Set([
   'image/webp',
   'image/gif',
 ]);
-export const AVATAR_MAX_BYTES = 5 * 1024 * 1024; // 5 MB
+export const AVATAR_MAX_BYTES = 5 * 1024 * 1024; // 5 MB (after resize)
+const AVATAR_MAX_SOURCE_BYTES = 30 * 1024 * 1024; // phone photos are shrunk in the browser before upload
 
 // Raised from 25 MB to 500 MB across chat media, documents, and statuses
 export const MAX_MEDIA_UPLOAD_BYTES = 500 * 1024 * 1024; // 500 MB
 const CHUNK_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB chunks matching server.ts
+
+export interface ServerMediaLimits {
+  storage: 'cloudinary' | 'local';
+  imageBytes: number;
+  videoBytes: number;
+  fileBytes: number;
+  avatarBytes: number;
+}
+let limitsPromise: Promise<ServerMediaLimits | null> | null = null;
+export function getServerMediaLimits(): Promise<ServerMediaLimits | null> {
+  if (!limitsPromise) {
+    limitsPromise = fetch('/api/media/limits')
+      .then((r) => (r.ok ? (r.json() as Promise<ServerMediaLimits>) : null))
+      .catch(() => null);
+    // Don't cache a failed lookup forever
+    limitsPromise.then((v) => {
+      if (!v) limitsPromise = null;
+    });
+  }
+  return limitsPromise;
+}
+
+async function assertWithinServerLimit(file: Blob, mime: string, purpose: string): Promise<void> {
+  const limits = await getServerMediaLimits();
+  if (!limits) return; // server re-validates anyway
+  const max =
+    purpose === 'avatar'
+      ? limits.avatarBytes
+      : mime.startsWith('image/')
+        ? limits.imageBytes
+        : mime.startsWith('video/') || mime.startsWith('audio/')
+          ? limits.videoBytes
+          : limits.fileBytes;
+  if (file.size > max) {
+    const mb = Math.round(max / (1024 * 1024));
+    throw new MediaStorageError(`Media Storage error: File is too large. The limit for this type is ${mb} MB.`);
+  }
+}
 
 export class MediaStorageError extends Error {
   constructor(message: string) {
@@ -333,18 +372,34 @@ async function uploadChunkedExpress(
 
   if (canceled) throw new MediaStorageError('Upload canceled.');
 
-  token = await getToken();
-  const completeRes = await fetch(`/api/media/upload/complete/${encodeURIComponent(uploadId)}`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  const completeJson = (await completeRes.json().catch(() => ({}))) as
-    | (UploadedMediaResult & { error?: undefined })
-    | { error?: string };
-  if (!completeRes.ok || !('mediaUrl' in completeJson)) {
-    throw new MediaStorageError(
-      `Media Storage error: ${(completeJson as { error?: string }).error || `Assembly failed (${completeRes.status})`}`
-    );
+  type CompleteBody = (UploadedMediaResult & { error?: undefined }) | { error?: string };
+  let completeJson: CompleteBody = {};
+  let completeOk = false;
+  for (let attempt = 1; attempt <= 3 && !completeOk; attempt += 1) {
+    if (canceled) throw new MediaStorageError('Upload canceled.');
+    try {
+      token = await getToken();
+      const completeRes = await fetch(`/api/media/upload/complete/${encodeURIComponent(uploadId)}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      completeJson = (await completeRes.json().catch(() => ({}))) as CompleteBody;
+      completeOk = completeRes.ok && 'mediaUrl' in completeJson;
+      if (!completeOk) {
+        const err = new MediaStorageError(
+          `Media Storage error: ${(completeJson as { error?: string }).error || `Assembly failed (${completeRes.status})`}`
+        );
+        // Only server-side (5xx) failures are worth retrying; the server keeps the uploaded chunks.
+        if (completeRes.status < 500 || attempt === 3) throw err;
+      }
+    } catch (err) {
+      if (err instanceof MediaStorageError || attempt === 3) throw err;
+      // network failure: fall through to retry
+    }
+    if (!completeOk) await new Promise((r) => setTimeout(r, 1500 * attempt));
+  }
+  if (!completeOk || !('mediaUrl' in completeJson)) {
+    throw new MediaStorageError('Media Storage error: Upload could not be completed.');
   }
 
   try {
@@ -353,7 +408,7 @@ async function uploadChunkedExpress(
     // ignore
   }
   onProgress?.(100, totalSize, totalSize);
-  return completeJson;
+  return completeJson as UploadedMediaResult;
 }
 
 export function validateProfilePhotoFile(file: File): void {
@@ -366,10 +421,34 @@ export function validateProfilePhotoFile(file: File): void {
   if (file.size <= 0) {
     throw new MediaStorageError('Media Storage error: Selected image file is empty.');
   }
-  if (file.size > AVATAR_MAX_BYTES) {
+  if (file.size > AVATAR_MAX_SOURCE_BYTES) {
     throw new MediaStorageError(
-      'Media Storage error: Profile photo exceeds the 5 MB maximum size limit.'
+      'Media Storage error: Profile photo is too large. Please choose a smaller image.'
     );
+  }
+}
+
+// Resize large phone photos to 1024px JPEG in the browser; falls back to the original if the browser can't decode it.
+async function prepareAvatarFile(file: File): Promise<File> {
+  const baseMime = (file.type || '').split(';')[0].toLowerCase();
+  if (baseMime === 'image/gif' || (file.size <= 1024 * 1024 && baseMime !== 'image/heic' && baseMime !== 'image/heif')) {
+    return file;
+  }
+  try {
+    const bitmap = await createImageBitmap(file);
+    const scale = Math.min(1, 1024 / Math.max(bitmap.width, bitmap.height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return file;
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    bitmap.close?.();
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.88));
+    if (!blob || blob.size === 0) return file;
+    return new File([blob], file.name.replace(/\.[^.]+$/, '') + '.jpg', { type: 'image/jpeg' });
+  } catch {
+    return file;
   }
 }
 
@@ -387,7 +466,6 @@ export function uploadProfilePhoto(
     };
   }
 
-  let canceled = false;
   let activeCancel: () => void = () => {};
 
   const promise = (async (): Promise<UploadedMediaResult> => {
@@ -398,8 +476,13 @@ export function uploadProfilePhoto(
       );
     }
     await ensureFreshVerifiedToken(user);
-        const token = await user.getIdToken();
-    const xhrTask = uploadWithRetry(file, file.name, 'avatar', user, onProgress, (fn) => {
+    const prepared = await prepareAvatarFile(file);
+    if (prepared.size > AVATAR_MAX_BYTES) {
+      throw new MediaStorageError(
+        'Media Storage error: Profile photo exceeds the 5 MB maximum size limit.'
+      );
+    }
+    const xhrTask = uploadWithRetry(prepared, prepared.name, 'avatar', user, onProgress, (fn) => {
       activeCancel = fn;
     });
     return xhrTask;
@@ -438,7 +521,6 @@ export function uploadStatusMedia(
     };
   }
 
-  let canceled = false;
   let activeCancel: () => void = () => {};
 
   const promise = (async (): Promise<UploadedMediaResult> => {
@@ -494,6 +576,7 @@ export function uploadMediaFile(
     await ensureFreshVerifiedToken(user);
     const baseMime =
       (file.type || '').split(';')[0].trim().toLowerCase() || 'application/octet-stream';
+    await assertWithinServerLimit(file, baseMime, purpose);
 
     // Chunked server upload (resumable, retried) for large files; single request for small ones.
     // The backend validates the file and uploads it to Cloudinary with its own credentials.

@@ -31,7 +31,7 @@ import {
   updateUserProfile,
 } from '../lib/chatService';
 import { formatAppError } from '../lib/firebase';
-import { uploadStatusMedia, UploadTaskHandle } from '../lib/mediaUpload';
+import { getServerMediaLimits, uploadStatusMedia, UploadTaskHandle } from '../lib/mediaUpload';
 import { loadCachedStatuses, saveCachedStatuses } from '../lib/offlineStore';
 import {
   ContactRecord,
@@ -625,7 +625,18 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
     }
   };
 
-  const pickStatusFile = (file: File | null) => {
+  const [statusLimitText, setStatusLimitText] = useState('');
+  useEffect(() => {
+    void getServerMediaLimits().then((l) => {
+      if (l) {
+        setStatusLimitText(
+          `photos up to ${Math.round(l.imageBytes / 1048576)} MB, videos up to ${Math.round(l.videoBytes / 1048576)} MB`
+        );
+      }
+    });
+  }, []);
+
+  const pickStatusFile = async (file: File | null) => {
     if (!file) return;
     const mime = (file.type || '').split(';')[0].toLowerCase();
     const okType = /^(image\/(jpeg|png|webp|gif|heic|heif)|video\/(mp4|webm|quicktime|3gpp))$/.test(mime);
@@ -633,8 +644,10 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
       setComposerError(`Unsupported file type (${mime || 'unknown'}). Choose a photo or an MP4/WebM/MOV video.`);
       return;
     }
-    if (file.size <= 0 || file.size > 500 * 1024 * 1024) {
-      setComposerError('Status media must be between 1 byte and 500 MB.');
+    const limits = await getServerMediaLimits();
+    const maxBytes = limits ? (mime.startsWith('video/') ? limits.videoBytes : limits.imageBytes) : 500 * 1024 * 1024;
+    if (file.size <= 0 || file.size > maxBytes) {
+      setComposerError(`This file is too large. Limit: ${Math.round(maxBytes / 1048576)} MB.`);
       return;
     }
     setComposerError('');
@@ -1072,7 +1085,7 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
                   ) : (
                     <div className="space-y-1">
                       <Camera className="w-7 h-7 mx-auto text-emerald-600" />
-                      <p className="text-xs font-medium">Choose a photo or video (up to 500 MB)</p>
+                      <p className="text-xs font-medium">Choose a photo or video{statusLimitText ? ` (${statusLimitText})` : ''}</p>
                     </div>
                   )}
                   <div className="flex items-center justify-center gap-2">

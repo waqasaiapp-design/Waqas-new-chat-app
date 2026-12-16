@@ -396,7 +396,7 @@ function isAllowedChatMime(rawMime: string): boolean {
 // environment variable (cloudinary://key:secret@cloud). The secret never leaves
 // the server and is never logged or sent to clients.
 // ---------------------------------------------------------------------------
-const CLOUDINARY_ENABLED = /^cloudinary:\/\/[^:\s]+:[^@\s]+@[^\s/]+$/.test(
+const CLOUDINARY_ENABLED = /^cloudinary:\/\/[^:\s]+:[^@\s]+@[^\s/?]+(\?\S*)?$/.test(
   (process.env.CLOUDINARY_URL || '').trim()
 );
 if (CLOUDINARY_ENABLED) {
@@ -412,6 +412,37 @@ const TMP_UPLOADS_DIR = path.resolve(UPLOADS_DIR, '.tmp');
 fs.mkdirSync(TMP_UPLOADS_DIR, { recursive: true });
 
 type UploadPurpose = 'avatar' | 'chat' | 'status';
+
+// Cloudinary per-file limits depend on the account plan (free: 10 MB image/raw, 100 MB video).
+// Defaults match the free plan; raise via env on a paid plan.
+function envMb(name: string, fallback: number): number {
+  const v = Number(process.env[name]);
+  return Number.isFinite(v) && v > 0 ? v : fallback;
+}
+const CLOUDINARY_LIMITS_BYTES = {
+  image: envMb('CLOUDINARY_MAX_IMAGE_MB', 10) * 1024 * 1024,
+  video: envMb('CLOUDINARY_MAX_VIDEO_MB', 100) * 1024 * 1024,
+  raw: envMb('CLOUDINARY_MAX_RAW_MB', 10) * 1024 * 1024,
+};
+
+function cloudinaryKindForMime(mime: string): 'image' | 'video' | 'raw' {
+  if (mime.startsWith('image/')) return 'image';
+  // Cloudinary stores audio under the "video" resource type
+  if (mime.startsWith('video/') || mime.startsWith('audio/')) return 'video';
+  return 'raw';
+}
+
+function maxBytesForMime(mime: string, purpose: UploadPurpose): number {
+  if (!CLOUDINARY_ENABLED) return purpose === 'avatar' ? 5 * 1024 * 1024 : MAX_MEDIA_UPLOAD_BYTES;
+  const kind = cloudinaryKindForMime(mime);
+  const cap = Math.min(CLOUDINARY_LIMITS_BYTES[kind], MAX_MEDIA_UPLOAD_BYTES);
+  return purpose === 'avatar' ? Math.min(cap, 5 * 1024 * 1024) : cap;
+}
+
+function sizeLimitMessage(mime: string, purpose: UploadPurpose): string {
+  const mb = Math.round(maxBytesForMime(mime, purpose) / (1024 * 1024));
+  return `File exceeds the ${mb} MB limit for this media type.`;
+}
 
 function parsePurpose(raw: unknown): UploadPurpose {
   return raw === 'avatar' ? 'avatar' : raw === 'status' ? 'status' : 'chat';
@@ -462,16 +493,18 @@ async function pushFileToCloudinary(
   opts: { uid: string; purpose: UploadPurpose; mime: string; originalName: string; size: number }
 ): Promise<StoredAsset> {
   const safeUid = opts.uid.replace(/[^a-zA-Z0-9_-]/g, '');
-  const isImage = opts.mime.startsWith('image/');
-  const isVideo = opts.mime.startsWith('video/');
-  const resourceType: 'image' | 'video' | 'raw' = isImage ? 'image' : isVideo ? 'video' : 'raw';
+  const resourceType = cloudinaryKindForMime(opts.mime);
   const baseOptions: Record<string, unknown> = {
     resource_type: resourceType,
     folder: `${CLOUDINARY_ROOT_FOLDER}/${opts.purpose}/${safeUid}`,
-    use_filename: false,
+    // Raw documents keep their (sanitised) filename so the extension and content type survive delivery
+    use_filename: resourceType === 'raw',
     unique_filename: true,
     overwrite: false,
   };
+  if (resourceType === 'raw') {
+    baseOptions.filename_override = opts.originalName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 100) || 'file';
+  }
   if (resourceType === 'image') {
     baseOptions.format = opts.mime === 'image/png' ? 'png' : opts.mime === 'image/gif' ? 'gif' : opts.mime === 'image/webp' ? 'webp' : 'jpg';
     if (opts.purpose === 'avatar') {
@@ -480,7 +513,14 @@ async function pushFileToCloudinary(
   }
   const result =
     resourceType === 'video' || opts.size > 20 * 1024 * 1024
-      ? await cloudinary.uploader.upload_large(filePath, { ...baseOptions, chunk_size: 6_000_000 })
+      ? await new Promise<unknown>((resolve, reject) => {
+          // upload_large is callback-based; without a callback it returns a stream, not a promise
+          cloudinary.uploader.upload_large(
+            filePath,
+            { ...baseOptions, chunk_size: 6_000_000 },
+            (err: unknown, res: unknown) => (err ? reject(err) : resolve(res))
+          );
+        })
       : await cloudinary.uploader.upload(filePath, baseOptions);
   const r = result as { secure_url: string; public_id: string; resource_type: string };
   return {
@@ -507,6 +547,39 @@ function parseCloudinaryUrl(rawUrl: string): { publicId: string; resourceType: '
     return { publicId, resourceType };
   } catch {
     return null;
+  }
+}
+
+
+// Statuses expire after 24h. Remove their Cloudinary files shortly after, even when the author never reopens the app.
+const STATUS_MEDIA_TTL_MS = 25 * 60 * 60 * 1000;
+async function sweepExpiredStatusMedia(): Promise<void> {
+  if (!CLOUDINARY_ENABLED) return;
+  for (const resourceType of ['image', 'video'] as const) {
+    try {
+      let cursor: string | undefined;
+      do {
+        const page = (await cloudinary.api.resources({
+          type: 'upload',
+          resource_type: resourceType,
+          prefix: `${CLOUDINARY_ROOT_FOLDER}/status/`,
+          max_results: 500,
+          next_cursor: cursor,
+        })) as { resources: { public_id: string; created_at: string }[]; next_cursor?: string };
+        const stale = page.resources
+          .filter((r) => Date.now() - Date.parse(r.created_at) > STATUS_MEDIA_TTL_MS)
+          .map((r) => r.public_id);
+        for (let i = 0; i < stale.length; i += 100) {
+          await cloudinary.api.delete_resources(stale.slice(i, i + 100), {
+            resource_type: resourceType,
+            invalidate: true,
+          });
+        }
+        cursor = page.next_cursor;
+      } while (cursor);
+    } catch (e) {
+      logCloudinaryError(`status sweep (${resourceType})`, e);
+    }
   }
 }
 
@@ -936,6 +1009,11 @@ async function startServer(): Promise<void> {
 
         if (CLOUDINARY_ENABLED) {
           const tmpPath = req.file.path;
+          if (req.file.size > maxBytesForMime(mime, purpose)) {
+            safeUnlink(tmpPath);
+            res.status(400).json({ error: sizeLimitMessage(mime, purpose), source: 'storage' });
+            return;
+          }
           const kind = sniffMediaKind(tmpPath);
           const wantsMedia = /^(image|video)\//.test(mime);
           if (wantsMedia && kind !== mime.split('/')[0]) {
@@ -1013,6 +1091,10 @@ async function startServer(): Promise<void> {
       }
       if (typeof totalSize !== 'number' || !Number.isFinite(totalSize) || totalSize <= 0) {
         res.status(400).json({ error: 'Invalid file size.', source: 'storage' });
+        return;
+      }
+      if (CLOUDINARY_ENABLED && totalSize > maxBytesForMime(baseMime, initPurpose)) {
+        res.status(400).json({ error: sizeLimitMessage(baseMime, initPurpose), source: 'storage' });
         return;
       }
       if (totalSize > MAX_MEDIA_UPLOAD_BYTES) {
@@ -1197,7 +1279,7 @@ async function startServer(): Promise<void> {
           });
           return;
         }
-        fs.rmSync(sessionDir, { recursive: true, force: true });
+        if (!CLOUDINARY_ENABLED) fs.rmSync(sessionDir, { recursive: true, force: true });
 
         if (CLOUDINARY_ENABLED) {
           try {
@@ -1213,6 +1295,7 @@ async function startServer(): Promise<void> {
               originalName: meta.filename,
               size: finalStat.size,
             });
+            fs.rmSync(sessionDir, { recursive: true, force: true });
             res.status(201).json({
               ...asset,
               mediaName: meta.filename.slice(0, 255),
@@ -1220,6 +1303,7 @@ async function startServer(): Promise<void> {
               mediaMime: meta.mimeType,
             });
           } catch (e) {
+            // Chunks are kept so the client can retry "complete" without re-uploading
             logCloudinaryError('chunked upload', e);
             res.status(502).json({ error: 'Media storage upload failed. Please try again.', source: 'storage' });
           } finally {
@@ -1246,6 +1330,17 @@ async function startServer(): Promise<void> {
     }
   );
 
+  // Public, non-secret upload limits so clients can validate before uploading
+  app.get('/api/media/limits', (_req, res) => {
+    res.json({
+      storage: CLOUDINARY_ENABLED ? 'cloudinary' : 'local',
+      imageBytes: maxBytesForMime('image/jpeg', 'chat'),
+      videoBytes: maxBytesForMime('video/mp4', 'chat'),
+      fileBytes: maxBytesForMime('application/pdf', 'chat'),
+      avatarBytes: maxBytesForMime('image/jpeg', 'avatar'),
+    });
+  });
+
   // Delete a Cloudinary asset the caller uploaded (ownership enforced by per-user folder)
   app.post('/api/media/cloudinary/delete', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
     if (!CLOUDINARY_ENABLED) {
@@ -1255,7 +1350,13 @@ async function startServer(): Promise<void> {
     const mediaUrl = typeof req.body?.mediaUrl === 'string' ? req.body.mediaUrl : '';
     const parsed = parseCloudinaryUrl(mediaUrl);
     const safeUid = (req.authUid || '').replace(/[^a-zA-Z0-9_-]/g, '');
-    if (!parsed || !safeUid || !new RegExp(`^${CLOUDINARY_ROOT_FOLDER}/(avatar|chat|status)/${safeUid}/`).test(parsed.publicId)) {
+    // Chat media may be removed by a recipient (View Once consumption); profile and status media only by their owner.
+    const allowed =
+      !!parsed &&
+      !!safeUid &&
+      (parsed.publicId.startsWith(`${CLOUDINARY_ROOT_FOLDER}/chat/`) ||
+        new RegExp(`^${CLOUDINARY_ROOT_FOLDER}/(avatar|status)/${safeUid}/`).test(parsed.publicId));
+    if (!parsed || !allowed) {
       res.status(403).json({ error: 'You can only delete media you uploaded.' });
       return;
     }
@@ -2310,6 +2411,17 @@ async function startServer(): Promise<void> {
       res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distDir, 'index.html'));
     });
+  }
+
+  // Clean orphaned temp uploads and schedule status media expiry sweeps
+  try {
+    for (const f of fs.readdirSync(TMP_UPLOADS_DIR)) safeUnlink(path.resolve(TMP_UPLOADS_DIR, f));
+  } catch {
+    // ignore
+  }
+  if (CLOUDINARY_ENABLED) {
+    setTimeout(() => void sweepExpiredStatusMedia(), 60_000).unref();
+    setInterval(() => void sweepExpiredStatusMedia(), 60 * 60 * 1000).unref();
   }
 
   server.listen(PORT, '0.0.0.0', () => {
