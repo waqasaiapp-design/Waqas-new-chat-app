@@ -1662,6 +1662,15 @@ export async function recordStatusView(
   }
 }
 
+export async function hasViewedStatus(statusId: string, viewerUid: string): Promise<boolean> {
+  try {
+    const snap = await getDoc(doc(db, 'statuses', statusId, 'viewers', viewerUid));
+    return snap.exists();
+  } catch {
+    return false;
+  }
+}
+
 export async function getStatusViewers(statusId: string): Promise<StatusViewer[]> {
   const path = `statuses/${statusId}/viewers`;
   try {

@@ -850,7 +850,8 @@ service cloud.firestore {
 
       match /viewers/{viewerUid} {
         allow get: if isVerifiedUser() && isValidId(statusId) && isValidId(viewerUid) &&
-          get(/databases/$(database)/documents/statuses/$(statusId)).data.uid == request.auth.uid;
+          (viewerUid == request.auth.uid ||
+            get(/databases/$(database)/documents/statuses/$(statusId)).data.uid == request.auth.uid);
         allow list: if isVerifiedUser() &&
           get(/databases/$(database)/documents/statuses/$(statusId)).data.uid == request.auth.uid;
         allow create: if isVerifiedUser() &&

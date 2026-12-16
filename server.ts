@@ -23,6 +23,7 @@ import {
   sizeLimitMessage,
   sniffMediaKind,
   sweepExpiredStatusMedia,
+  describeCloudinaryError,
   type UploadPurpose,
 } from './server/cloudinaryMedia';
 import path from 'path';
@@ -846,7 +847,7 @@ async function startServer(): Promise<void> {
             })
             .catch((e: unknown) => {
               logCloudinaryError('upload', e);
-              res.status(502).json({ error: 'Media storage upload failed. Please try again.', source: 'storage' });
+              res.status(502).json({ error: describeCloudinaryError(e), source: 'storage' });
             })
             .finally(() => safeUnlink(tmpPath));
           return;
@@ -1113,7 +1114,7 @@ async function startServer(): Promise<void> {
           } catch (e) {
             // Chunks are kept so the client can retry "complete" without re-uploading
             logCloudinaryError('chunked upload', e);
-            res.status(502).json({ error: 'Media storage upload failed. Please try again.', source: 'storage' });
+            res.status(502).json({ error: describeCloudinaryError(e), source: 'storage' });
           } finally {
             safeUnlink(finalPath);
           }

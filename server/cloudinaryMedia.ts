@@ -90,6 +90,8 @@ export function sniffMediaKind(filePath: string): 'image' | 'video' | 'other' {
     const brand = head.subarray(8, 12).toString('latin1');
     return /^(heic|heix|hevc|mif1|msf1|heim|heis)/.test(brand) ? 'image' : 'video';
   }
+  // QuickTime/MOV files recorded on iPhone may begin with a non-ftyp atom
+  if (/^(moov|mdat|wide|free|skip|pnot)$/.test(ascii4)) return 'video';
   if (hex.startsWith('1a45dfa3') || head.subarray(0, 4).toString('latin1') === 'RIFF') return 'video';
   return 'other';
 }
@@ -210,6 +212,28 @@ export function safeUnlink(p: string | undefined): void {
   } catch {
     // ignore
   }
+}
+
+// Turn a Cloudinary SDK failure into a message a user can act on (never includes credentials).
+export function describeCloudinaryError(err: unknown): string {
+  const e = err as { http_code?: number; message?: string } | undefined;
+  const msg = (e?.message || '').toLowerCase();
+  if (e?.http_code === 401 || e?.http_code === 403 || /invalid api|invalid signature|unauthorized|must supply api/.test(msg)) {
+    return 'Media storage rejected the server credentials. Please contact support.';
+  }
+  if (/file size too large|too large|maximum is/.test(msg)) {
+    return 'This file is too large for media storage. Choose a smaller photo or video.';
+  }
+  if (/invalid image file|invalid video file|unsupported|corrupt|not a valid/.test(msg)) {
+    return 'This photo or video format could not be processed. Try a different file.';
+  }
+  if (e?.http_code === 420 || e?.http_code === 429 || /rate limit/.test(msg)) {
+    return 'Media storage is busy right now. Please try again in a minute.';
+  }
+  if (/timeout|econnreset|enotfound|etimedout|network/.test(msg)) {
+    return 'Network problem while saving the media. Please try again.';
+  }
+  return 'Media storage upload failed. Please try again.';
 }
 
 export function logCloudinaryError(context: string, err: unknown): string {

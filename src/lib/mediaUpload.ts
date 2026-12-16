@@ -94,6 +94,30 @@ const STATUS_ALLOWED_MIME_TYPES = new Set([
   'video/quicktime',
 ]);
 
+const EXT_TO_MIME: Record<string, string> = {
+  jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', gif: 'image/gif',
+  heic: 'image/heic', heif: 'image/heif',
+  mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', '3gp': 'video/3gpp', '3gpp': 'video/3gpp',
+};
+
+/** Android/iOS pickers often return files with an empty or generic type; fall back to the extension. */
+export function inferMediaMime(file: { type?: string; name?: string }): string {
+  const declared = (file.type || '').split(';')[0].trim().toLowerCase();
+  if (declared && declared !== 'application/octet-stream') return declared;
+  const ext = (file.name || '').split('.').pop()?.toLowerCase() || '';
+  return EXT_TO_MIME[ext] || declared;
+}
+
+/** Return the file with a reliable MIME type so the server accepts it. */
+export function withInferredMime(file: File): File {
+  const mime = inferMediaMime(file);
+  if (!mime || mime === file.type) return file;
+  return new File([file], file.name || `status.${mime.split('/')[1] || 'bin'}`, {
+    type: mime,
+    lastModified: file.lastModified,
+  });
+}
+
 function uploadSingleXhr(
   file: Blob,
   filename: string,
@@ -497,10 +521,11 @@ export function uploadProfilePhoto(
 }
 
 export function uploadStatusMedia(
-  file: File,
+  rawFile: File,
   expectedUid: string,
   onProgress?: ProgressCallback
 ): UploadTaskHandle {
+  const file = withInferredMime(rawFile);
   const baseMime = (file.type || '').split(';')[0].trim().toLowerCase();
   if (!STATUS_ALLOWED_MIME_TYPES.has(baseMime)) {
     return {

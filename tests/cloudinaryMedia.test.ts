@@ -112,3 +112,22 @@ test('status sweeper deletes only assets older than 25 hours', async () => {
   assert.ok(del.every((c) => c.body.includes('waqas-chat%2Fstatus%2Fu%2Fold') || c.url.includes('old')));
   assert.ok(del.every((c) => !c.body.includes('/new') && !c.url.includes('%2Fnew')));
 });
+
+test('iPhone .mov files that start with a non-ftyp atom are recognised as video', () => {
+  for (const atom of ['moov', 'mdat', 'wide', 'free']) {
+    const f = path.join(tmp, `clip-${atom}.mov`);
+    const head = Buffer.alloc(16);
+    head.writeUInt32BE(0x100, 0);
+    head.write(atom, 4, 'latin1');
+    fs.writeFileSync(f, head);
+    assert.equal(m.sniffMediaKind(f), 'video', atom);
+  }
+});
+
+test('Cloudinary failures map to actionable messages without leaking secrets', () => {
+  assert.match(m.describeCloudinaryError({ http_code: 401, message: 'Invalid api_key abc' }), /credentials/);
+  assert.match(m.describeCloudinaryError({ message: 'File size too large. Got 20000000. Maximum is 10485760' }), /too large/);
+  assert.match(m.describeCloudinaryError({ message: 'Invalid image file' }), /format/);
+  assert.match(m.describeCloudinaryError({ http_code: 420, message: 'Rate Limit Exceeded' }), /busy/);
+  assert.match(m.describeCloudinaryError(new Error('boom')), /try again/i);
+});
