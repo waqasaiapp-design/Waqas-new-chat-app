@@ -74,7 +74,7 @@ import {
   testConnection,
   withTimeout,
 } from '../lib/firebase';
-import { downloadMediaWithProgress, uploadMediaFile, UploadTaskHandle } from '../lib/mediaUpload';
+import { copyMediaForForward, downloadMediaWithProgress, uploadMediaFile, UploadTaskHandle } from '../lib/mediaUpload';
 import {
   enqueueOfflineOperation,
   listPendingOutboxOperations,
@@ -1162,6 +1162,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const handleForwardTo = async (targetEntry: InboxEntry) => {
     if (!forwardingMsg) return;
     const text = getDisplayText(forwardingMsg);
+    const forwardUrl = forwardingMsg.mediaUrl ? await copyMediaForForward(forwardingMsg.mediaUrl) : forwardingMsg.mediaUrl;
     await sendChatMessage({
       convId: targetEntry.convId,
       convType: targetEntry.type,
@@ -1172,7 +1173,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
       type: forwardingMsg.type,
       text: forwardingMsg.type === 'text' ? text : '',
       isEncrypted: false,
-      mediaUrl: forwardingMsg.mediaUrl,
+      mediaUrl: forwardUrl,
       mediaName: forwardingMsg.mediaName,
       mediaSize: forwardingMsg.mediaSize,
       mediaMime: forwardingMsg.mediaMime,
@@ -1987,6 +1988,8 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                         <video
                           src={msg.mediaUrl}
                           controls
+                          playsInline
+                          preload="metadata"
                           className="max-h-72 rounded-lg w-full bg-black"
                         />
                         {onOpenInVideoPlayer && (

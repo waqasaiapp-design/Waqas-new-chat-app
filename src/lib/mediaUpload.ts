@@ -710,3 +710,22 @@ export async function deleteUploadedMediaFile(mediaUrl?: string): Promise<void> 
     // Ignore cleanup errors if already removed
   }
 }
+
+/** Duplicate a Cloudinary chat asset so a forwarded message is independent of the original. Falls back to the same URL. */
+export async function copyMediaForForward(mediaUrl: string): Promise<string> {
+  if (!mediaUrl.startsWith('https://res.cloudinary.com/')) return mediaUrl;
+  try {
+    const token = await auth.currentUser?.getIdToken();
+    if (!token) return mediaUrl;
+    const res = await fetch('/api/media/cloudinary/copy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ mediaUrl }),
+    });
+    if (!res.ok) return mediaUrl;
+    const json = (await res.json()) as { mediaUrl?: string };
+    return json.mediaUrl || mediaUrl;
+  } catch {
+    return mediaUrl;
+  }
+}
