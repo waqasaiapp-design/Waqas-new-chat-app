@@ -1,6 +1,18 @@
-import React, { useState } from 'react';
-import { Download, Smartphone, WifiOff, X } from 'lucide-react';
-import { useOnlineStatus, usePWAInstall } from '../hooks/usePWAInstall';
+import React, { useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  Download,
+  RefreshCw,
+  Smartphone,
+  WifiOff,
+  X,
+} from 'lucide-react';
+import { usePWAInstall } from '../hooks/usePWAInstall';
+import {
+  getSyncStatusSnapshot,
+  subscribeSyncStatus,
+  SyncStatusSnapshot,
+} from '../lib/offlineStore';
 
 interface PWAInstallButtonProps {
   compact?: boolean;
@@ -93,15 +105,80 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
   return null;
 };
 
-export const OfflineIndicator: React.FC = () => {
-  const isOnline = useOnlineStatus();
+export function useSyncStatus(): SyncStatusSnapshot {
+  const [status, setStatus] = useState<SyncStatusSnapshot>(() => getSyncStatusSnapshot());
 
-  if (isOnline) return null;
+  useEffect(() => {
+    setStatus(getSyncStatusSnapshot());
+    return subscribeSyncStatus(() => {
+      setStatus(getSyncStatusSnapshot());
+    });
+  }, []);
 
-  return (
-    <div className="fixed bottom-20 md:bottom-4 left-4 z-50 flex items-center gap-2 rounded-xl bg-amber-600 px-3 py-1.5 text-xs font-medium text-white shadow-lg">
-      <WifiOff className="w-3.5 h-3.5 shrink-0" />
-      <span>Offline Mode — Cached shell & Nearby Chat active</span>
-    </div>
-  );
+  return status;
+}
+
+interface OfflineIndicatorProps {
+  onRetrySync?: () => void;
+}
+
+export const OfflineIndicator: React.FC<OfflineIndicatorProps> = ({ onRetrySync }) => {
+  const sync = useSyncStatus();
+  const [dismissedError, setDismissedError] = useState(false);
+
+  useEffect(() => {
+    setDismissedError(false);
+  }, [sync.mode, sync.lastError]);
+
+  if (!sync.isOnline || sync.mode === 'offline') {
+    return (
+      <div className="fixed bottom-20 md:bottom-4 left-4 z-40 max-w-xs flex items-center gap-2 rounded-xl bg-amber-600 px-3 py-1.5 text-xs font-medium text-white shadow-lg">
+        <WifiOff className="w-3.5 h-3.5 shrink-0" />
+        <span>
+          Offline Mode
+          {sync.pendingCount > 0 ? ` · ${sync.pendingCount} queued` : ' · Saved chats available'}
+        </span>
+      </div>
+    );
+  }
+
+  if (sync.mode === 'syncing' && sync.pendingCount > 0) {
+    return (
+      <div className="fixed bottom-20 md:bottom-4 left-4 z-40 flex items-center gap-2 rounded-xl bg-emerald-700 px-3 py-1.5 text-xs font-medium text-white shadow-lg">
+        <RefreshCw className="w-3.5 h-3.5 shrink-0 animate-spin" />
+        <span>Syncing {sync.pendingCount} queued item(s)...</span>
+      </div>
+    );
+  }
+
+  if (sync.mode === 'sync-error' && !dismissedError) {
+    return (
+      <div className="fixed bottom-20 md:bottom-4 left-4 z-40 max-w-sm flex items-center gap-2 rounded-xl bg-rose-700 px-3 py-1.5 text-xs font-medium text-white shadow-lg">
+        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+        <span className="truncate flex-1">
+          {sync.lastError || 'Online sync temporarily unavailable.'}
+          {sync.pendingCount > 0 ? ` (${sync.pendingCount} queued)` : ''}
+        </span>
+        {onRetrySync && (
+          <button
+            type="button"
+            onClick={onRetrySync}
+            className="px-2 py-0.5 rounded-lg bg-white/20 hover:bg-white/30 text-[11px] font-semibold shrink-0"
+          >
+            Retry
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => setDismissedError(true)}
+          className="p-0.5 hover:bg-white/20 rounded"
+          aria-label="Dismiss sync notice"
+        >
+          <X className="w-3.5 h-3.5" />
+        </button>
+      </div>
+    );
+  }
+
+  return null;
 };

@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Phone, PhoneIncoming, PhoneMissed, PhoneOutgoing, Video } from 'lucide-react';
 import { t } from '../i18n/translations';
 import { getMyProfile, subscribeCallHistory } from '../lib/chatService';
+import { loadCachedCalls, loadCachedPeerProfiles, saveCachedCalls } from '../lib/offlineStore';
 import { CallRecord, Language, UserProfile } from '../types/chat';
 
 interface CallsPanelProps {
@@ -13,9 +14,24 @@ interface CallsPanelProps {
 export const CallsPanel: React.FC<CallsPanelProps> = ({ myProfile, language, onRedial }) => {
   const [calls, setCalls] = useState<CallRecord[]>([]);
   const [filter, setFilter] = useState<'all' | 'missed' | 'voice' | 'video'>('all');
+  const [notice, setNotice] = useState('');
 
   useEffect(() => {
-    return subscribeCallHistory(myProfile.uid, setCalls);
+    let active = true;
+    loadCachedCalls(myProfile.uid).then((cached) => {
+      if (active && cached.length > 0) {
+        setCalls((prev) => (prev.length > 0 ? prev : cached));
+      }
+    });
+    const unsub = subscribeCallHistory(myProfile.uid, (fresh) => {
+      if (!active) return;
+      setCalls(fresh);
+      saveCachedCalls(myProfile.uid, fresh).catch(() => {});
+    });
+    return () => {
+      active = false;
+      unsub();
+    };
   }, [myProfile.uid]);
 
   const filtered = calls.filter((c) => {
@@ -26,23 +42,53 @@ export const CallsPanel: React.FC<CallsPanelProps> = ({ myProfile, language, onR
   });
 
   const handleRedial = async (call: CallRecord) => {
+    setNotice('');
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setNotice('Internet connection required to start an online voice or video call. You can use Nearby Chat offline.');
+      return;
+    }
     const peerUid = call.callerId === myProfile.uid ? call.calleeId : call.callerId;
-    const peer = await getMyProfile(peerUid);
+    let peer: UserProfile | null = null;
+    try {
+      peer = await getMyProfile(peerUid);
+    } catch {
+      peer = null;
+    }
+    if (!peer) {
+      const cachedPeers = await loadCachedPeerProfiles();
+      peer = cachedPeers[peerUid] || null;
+    }
     if (peer) {
       onRedial(peer, call.type);
+    } else {
+      setNotice('Could not reach recipient profile right now.');
     }
   };
 
   const formatTime = (ts: unknown) => {
-    const d =
-      typeof (ts as { toDate?: () => Date })?.toDate === 'function'
-        ? (ts as { toDate: () => Date }).toDate()
-        : new Date();
+    let d: Date;
+    if (typeof ts === 'number') {
+      d = new Date(ts);
+    } else if (typeof (ts as { toMillis?: () => number })?.toMillis === 'function') {
+      d = new Date((ts as { toMillis: () => number }).toMillis());
+    } else if (typeof (ts as { toDate?: () => Date })?.toDate === 'function') {
+      d = (ts as { toDate: () => Date }).toDate();
+    } else if (typeof ts === 'string' && ts) {
+      const parsed = new Date(ts);
+      d = Number.isNaN(parsed.getTime()) ? new Date() : parsed;
+    } else {
+      d = new Date();
+    }
     return d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
   };
 
   return (
     <div className="flex-1 overflow-y-auto p-6 max-w-3xl mx-auto w-full space-y-5">
+      {notice && (
+        <div className="p-3 rounded-xl border border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/30 text-xs text-amber-800 dark:text-amber-300">
+          {notice}
+        </div>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h2 className="font-display text-xl font-bold">{t(language, 'recentCalls')}</h2>
         <div className="flex items-center gap-1 p-1 rounded-xl bg-emerald-50/70 dark:bg-[#111B21]">

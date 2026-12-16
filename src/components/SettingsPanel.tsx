@@ -31,6 +31,11 @@ import { PWAInstallButton } from './PWAControls';
 import { WallpaperPickerModal } from './WallpaperPickerModal';
 import { t } from '../i18n/translations';
 import {
+  clearLocalBiometricCredential,
+  isWebAuthnSupported,
+  registerLocalBiometricCredential,
+} from '../lib/biometrics';
+import {
   deleteAccountPermanently,
   updatePrivatePreferences,
   updateUserProfile,
@@ -63,6 +68,7 @@ interface SettingsPanelProps {
   onLanguageChange: (lang: Language) => void;
   onThemeChange: (theme: ThemeMode) => void;
   onProfileUpdated: () => Promise<void>;
+  onLockNow?: () => void;
   onSignOut?: () => Promise<void>;
 }
 
@@ -87,6 +93,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   onLanguageChange,
   onThemeChange,
   onProfileUpdated,
+  onLockNow,
   onSignOut,
 }) => {
   const [section, setSection] = useState<SettingsSection>(initialSection || 'profile');
@@ -124,6 +131,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const [username, setUsername] = useState(myProfile.username);
   const [about, setAbout] = useState(myProfile.about);
   const [photoUrl, setPhotoUrl] = useState(myProfile.photoUrl);
+  const [photoLoadError, setPhotoLoadError] = useState(false);
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
 
@@ -132,8 +140,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const [newPassword, setNewPassword] = useState('');
   const [confirmNewPassword, setConfirmNewPassword] = useState('');
 
-  // App PIN state
+  // App PIN & biometric state
   const [newPin, setNewPin] = useState('');
+  const [togglingBio, setTogglingBio] = useState(false);
 
   // Delete confirmation
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
@@ -143,6 +152,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     setUsername(myProfile.username);
     setAbout(myProfile.about);
     setPhotoUrl(myProfile.photoUrl);
+    setPhotoLoadError(false);
   }, [myProfile.fullName, myProfile.username, myProfile.about, myProfile.photoUrl]);
 
   const notify = (msg: string) => {
@@ -181,12 +191,12 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     setErrorBanner('');
     setStatusBanner('');
 
+    const previousUrl = photoUrl;
     let uploadedUrl = '';
     try {
       const task = uploadProfilePhoto(file, myProfile.uid);
       const res = await task.promise;
       uploadedUrl = res.mediaUrl;
-      setPhotoUrl(uploadedUrl);
     } catch (err) {
       setUploadingPhoto(false);
       fail(err, 'storage');
@@ -195,9 +205,12 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
 
     try {
       await updateUserProfile(myProfile, { photoUrl: uploadedUrl }, privateInfo);
+      setPhotoUrl(uploadedUrl);
+      setPhotoLoadError(false);
       await onProfileUpdated();
-      notify('Profile photo updated.');
+      notify('Profile photo updated permanently.');
     } catch (err) {
+      setPhotoUrl(previousUrl);
       fail(err, 'firestore');
     } finally {
       setUploadingPhoto(false);
@@ -247,7 +260,14 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     }
     try {
       const pinHash = await hashAppPin(myProfile.uid, newPin);
-      await updatePrivatePreferences(myProfile.uid, { pinHash });
+      const defaultTimeout =
+        typeof privateInfo?.autoLockTimeoutMs === 'number'
+          ? privateInfo.autoLockTimeoutMs
+          : 300000;
+      await updatePrivatePreferences(myProfile.uid, {
+        pinHash,
+        autoLockTimeoutMs: defaultTimeout,
+      });
       setNewPin('');
       await onProfileUpdated();
       notify('App PIN lock enabled.');
@@ -258,7 +278,12 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
 
   const handleRemovePin = async () => {
     try {
-      await updatePrivatePreferences(myProfile.uid, { pinHash: '', biometricEnabled: false });
+      clearLocalBiometricCredential(myProfile.uid);
+      await updatePrivatePreferences(myProfile.uid, {
+        pinHash: '',
+        biometricEnabled: false,
+        biometricCredentialId: '',
+      });
       await onProfileUpdated();
       notify('App PIN lock removed.');
     } catch (err) {
@@ -267,22 +292,40 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   };
 
   const handleEnableBiometric = async () => {
-    if (!window.PublicKeyCredential) {
+    if (!isWebAuthnSupported()) {
       fail('Device biometric WebAuthn API is not available in this browser.');
       return;
     }
+    if (!privateInfo?.pinHash && !privateInfo?.biometricEnabled) {
+      fail('Save a 4–6 digit App PIN above first so you always have a backup unlock method.');
+      return;
+    }
+    setTogglingBio(true);
     try {
-      await updatePrivatePreferences(myProfile.uid, {
-        biometricEnabled: !privateInfo?.biometricEnabled,
-      });
-      await onProfileUpdated();
-      notify(
-        !privateInfo?.biometricEnabled
-          ? 'Device biometric unlock enabled.'
-          : 'Device biometric unlock disabled.'
-      );
+      if (privateInfo?.biometricEnabled) {
+        clearLocalBiometricCredential(myProfile.uid);
+        await updatePrivatePreferences(myProfile.uid, {
+          biometricEnabled: false,
+          biometricCredentialId: '',
+        });
+        await onProfileUpdated();
+        notify('Device biometric unlock disabled.');
+      } else {
+        const credentialId = await registerLocalBiometricCredential(
+          myProfile.uid,
+          myProfile.fullName
+        );
+        await updatePrivatePreferences(myProfile.uid, {
+          biometricEnabled: true,
+          biometricCredentialId: credentialId,
+        });
+        await onProfileUpdated();
+        notify('Device biometric unlock registered for this device (no Google passkey chooser popup).');
+      }
     } catch (err) {
-      fail(err);
+      fail(err instanceof Error ? err.message : err);
+    } finally {
+      setTogglingBio(false);
     }
   };
 
@@ -393,9 +436,15 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           {section === 'profile' && (
             <form onSubmit={handleSaveProfile} className="space-y-4">
               <div className="flex items-center gap-4">
-                <div className="w-16 h-16 rounded-full bg-emerald-100 dark:bg-emerald-950 overflow-hidden flex items-center justify-center font-bold text-xl text-emerald-700">
-                  {photoUrl ? (
-                    <img src={photoUrl} alt="Profile" referrerPolicy="no-referrer" className="w-full h-full object-cover" />
+                <div className="w-16 h-16 rounded-full bg-emerald-100 dark:bg-emerald-950 overflow-hidden flex items-center justify-center font-bold text-xl text-emerald-700 shrink-0">
+                  {photoUrl && !photoLoadError ? (
+                    <img
+                      src={photoUrl}
+                      alt="Profile"
+                      referrerPolicy="no-referrer"
+                      onError={() => setPhotoLoadError(true)}
+                      className="w-full h-full object-cover"
+                    />
                   ) : (
                     myProfile.fullName.slice(0, 1).toUpperCase()
                   )}
@@ -673,14 +722,29 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           {section === 'security' && (
             <div className="space-y-5">
               <form onSubmit={handleSavePin} className="space-y-3">
-                <p className="font-semibold text-sm">App PIN Lock</p>
+                <div className="flex items-center justify-between gap-2">
+                  <p className="font-semibold text-sm">App PIN Lock</p>
+                  {privateInfo?.pinHash && onLockNow && (
+                    <button
+                      type="button"
+                      onClick={onLockNow}
+                      className="px-3 py-1.5 rounded-xl border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 text-xs font-medium flex items-center gap-1 hover:bg-emerald-50 dark:hover:bg-emerald-950/30"
+                    >
+                      <Lock className="w-3.5 h-3.5" />
+                      <span>Lock App Now</span>
+                    </button>
+                  )}
+                </div>
                 <p className="text-xs text-slate-500">
-                  {privateInfo?.pinHash ? 'PIN lock is currently active.' : 'Set a 4–6 digit PIN to lock WAQAS CHAT on startup.'}
+                  {privateInfo?.pinHash
+                    ? 'PIN lock is currently active. It stays unlocked while you browse and only re-locks after your chosen timeout.'
+                    : 'Set a 4–6 digit PIN to protect WAQAS CHAT when locked or reopened.'}
                 </p>
                 <div className="flex gap-2">
                   <input
                     type="password"
                     inputMode="numeric"
+                    autoComplete="one-time-code"
                     maxLength={6}
                     value={newPin}
                     onChange={(e) => setNewPin(e.target.value.replace(/[^0-9]/g, ''))}
@@ -702,22 +766,63 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 </div>
               </form>
 
-              <div className="pt-4 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between">
+              {privateInfo?.pinHash && (
+                <div className="pt-4 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <p className="text-sm font-semibold">Auto-Lock Timeout</p>
+                    <p className="text-xs text-slate-500">
+                      Only asks for PIN/biometrics after leaving the app or staying idle for this duration.
+                    </p>
+                  </div>
+                  <select
+                    value={String(privateInfo?.autoLockTimeoutMs ?? 300000)}
+                    onChange={async (e) => {
+                      const val = Number(e.target.value);
+                      try {
+                        await updatePrivatePreferences(myProfile.uid, { autoLockTimeoutMs: val });
+                        await onProfileUpdated();
+                        notify('Auto-lock timeout saved.');
+                      } catch (err) {
+                        fail(err, 'firestore');
+                      }
+                    }}
+                    className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B141A] text-xs font-medium"
+                  >
+                    <option value="0">When reopened / left</option>
+                    <option value="60000">After 1 minute</option>
+                    <option value="300000">After 5 minutes</option>
+                    <option value="900000">After 15 minutes</option>
+                    <option value="3600000">After 1 hour</option>
+                    <option value="86400000">Once per day (24h)</option>
+                  </select>
+                </div>
+              )}
+
+              <div className="pt-4 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
                 <div>
-                  <p className="text-sm font-semibold">Device Biometric Unlock (WebAuthn)</p>
-                  <p className="text-xs text-slate-500">Use fingerprint or face recognition where supported by your device.</p>
+                  <p className="text-sm font-semibold">Device Biometric Unlock</p>
+                  <p className="text-xs text-slate-500">
+                    Registers a local platform fingerprint/face credential on this device (no saved passkey account popup).
+                  </p>
                 </div>
                 <button
                   type="button"
+                  disabled={togglingBio}
                   onClick={handleEnableBiometric}
-                  className={`px-3.5 py-2 rounded-xl text-xs font-medium flex items-center gap-1.5 border ${
+                  className={`px-3.5 py-2 rounded-xl text-xs font-medium flex items-center gap-1.5 border shrink-0 disabled:opacity-60 ${
                     privateInfo?.biometricEnabled
                       ? 'bg-emerald-600 text-white border-emerald-600'
                       : 'border-slate-200 dark:border-slate-700'
                   }`}
                 >
                   <Fingerprint className="w-4 h-4" />
-                  <span>{privateInfo?.biometricEnabled ? 'Enabled' : 'Enable'}</span>
+                  <span>
+                    {togglingBio
+                      ? 'Setting up...'
+                      : privateInfo?.biometricEnabled
+                        ? 'Enabled'
+                        : 'Enable'}
+                  </span>
                 </button>
               </div>
 
@@ -818,9 +923,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
 
           {section === 'storage' && (
             <div className="space-y-4 text-xs">
-              <p className="font-semibold text-sm">Local Cache & Media Storage</p>
+              <p className="font-semibold text-sm">Local Cache & Large Media Storage</p>
               <p className="text-slate-500">
-                Media attachments, voice notes, and documents are stored securely on the WAQAS CHAT backend with HMAC-signed URLs and a 25MB per-file cap.
+                Media attachments, videos, voice notes, and documents up to 500 MB are stored persistently in Firebase Storage with resumable 4 MB chunked Express fallback and automatic chunk retry on interruption.
               </p>
               <button
                 type="button"

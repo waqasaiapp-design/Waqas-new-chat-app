@@ -1,5 +1,11 @@
 import React, { useState } from 'react';
 import { Fingerprint, KeyRound, Lock, LogOut, X } from 'lucide-react';
+import {
+  hasRegisteredBiometricCredential,
+  isWebAuthnSupported,
+  registerLocalBiometricCredential,
+  verifyLocalBiometricCredential,
+} from '../lib/biometrics';
 import { updatePrivatePreferences } from '../lib/chatService';
 import { hashAppPin } from '../lib/crypto';
 
@@ -7,6 +13,7 @@ interface PinLockOverlayProps {
   uid: string;
   pinHash: string;
   biometricEnabled?: boolean;
+  biometricCredentialId?: string;
   onUnlock: () => void;
   onSignOut: () => void;
 }
@@ -15,11 +22,18 @@ export const PinLockOverlay: React.FC<PinLockOverlayProps> = ({
   uid,
   pinHash,
   biometricEnabled,
+  biometricCredentialId,
   onUnlock,
   onSignOut,
 }) => {
   const [pin, setPin] = useState('');
   const [error, setError] = useState('');
+  const [checkingBio, setCheckingBio] = useState(false);
+
+  const canUseBiometric =
+    Boolean(biometricEnabled) &&
+    isWebAuthnSupported() &&
+    hasRegisteredBiometricCredential(uid, biometricCredentialId);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -35,22 +49,18 @@ export const PinLockOverlay: React.FC<PinLockOverlayProps> = ({
 
   const handleBiometricUnlock = async () => {
     setError('');
-    if (!window.PublicKeyCredential) {
-      setError('Device biometric unlock is not supported in this browser.');
-      return;
-    }
+    setCheckingBio(true);
     try {
-      const challenge = crypto.getRandomValues(new Uint8Array(32));
-      await navigator.credentials.get({
-        publicKey: {
-          challenge,
-          timeout: 30000,
-          userVerification: 'preferred',
-        },
-      });
+      await verifyLocalBiometricCredential(uid, biometricCredentialId);
       onUnlock();
-    } catch {
-      setError('Biometric verification canceled or unavailable. Enter your PIN.');
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Biometric verification canceled or unavailable. Enter your PIN.'
+      );
+    } finally {
+      setCheckingBio(false);
     }
   };
 
@@ -75,6 +85,7 @@ export const PinLockOverlay: React.FC<PinLockOverlayProps> = ({
           <input
             type="password"
             inputMode="numeric"
+            autoComplete="one-time-code"
             maxLength={6}
             value={pin}
             onChange={(e) => setPin(e.target.value.replace(/[^0-9]/g, ''))}
@@ -89,14 +100,15 @@ export const PinLockOverlay: React.FC<PinLockOverlayProps> = ({
           </button>
         </form>
 
-        {biometricEnabled && (
+        {canUseBiometric && (
           <button
             type="button"
+            disabled={checkingBio}
             onClick={handleBiometricUnlock}
-            className="w-full py-2.5 rounded-xl border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-400 text-xs font-medium flex items-center justify-center gap-2"
+            className="w-full py-2.5 rounded-xl border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-400 text-xs font-medium flex items-center justify-center gap-2 disabled:opacity-60"
           >
             <Fingerprint className="w-4 h-4" />
-            <span>Unlock with Device Biometrics</span>
+            <span>{checkingBio ? 'Verifying Biometrics...' : 'Unlock with Device Biometrics'}</span>
           </button>
         )}
 
@@ -117,6 +129,7 @@ interface VerifyPinModalProps {
   uid: string;
   pinHash?: string;
   biometricEnabled?: boolean;
+  biometricCredentialId?: string;
   title?: string;
   description?: string;
   onSuccess: () => void;
@@ -127,6 +140,7 @@ export const VerifyPinModal: React.FC<VerifyPinModalProps> = ({
   uid,
   pinHash,
   biometricEnabled,
+  biometricCredentialId,
   title = 'Unlock Locked Chats',
   description = 'Verify with your App PIN or device biometrics to continue.',
   onSuccess,
@@ -135,6 +149,11 @@ export const VerifyPinModal: React.FC<VerifyPinModalProps> = ({
   const [pin, setPin] = useState('');
   const [error, setError] = useState('');
   const [checking, setChecking] = useState(false);
+
+  const canUseBiometric =
+    Boolean(biometricEnabled) &&
+    isWebAuthnSupported() &&
+    hasRegisteredBiometricCredential(uid, biometricCredentialId);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -156,22 +175,18 @@ export const VerifyPinModal: React.FC<VerifyPinModalProps> = ({
 
   const handleBiometric = async () => {
     setError('');
-    if (!window.PublicKeyCredential) {
-      setError('Device biometrics are not supported in this browser.');
-      return;
-    }
+    setChecking(true);
     try {
-      const challenge = crypto.getRandomValues(new Uint8Array(32));
-      await navigator.credentials.get({
-        publicKey: {
-          challenge,
-          timeout: 30000,
-          userVerification: 'preferred',
-        },
-      });
+      await verifyLocalBiometricCredential(uid, biometricCredentialId);
       onSuccess();
-    } catch {
-      setError('Biometric verification canceled or unavailable. Enter your App PIN.');
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Biometric verification canceled or unavailable. Enter your App PIN.'
+      );
+    } finally {
+      setChecking(false);
     }
   };
 
@@ -200,6 +215,7 @@ export const VerifyPinModal: React.FC<VerifyPinModalProps> = ({
             <input
               type="password"
               inputMode="numeric"
+              autoComplete="one-time-code"
               maxLength={6}
               autoFocus
               value={pin}
@@ -217,11 +233,12 @@ export const VerifyPinModal: React.FC<VerifyPinModalProps> = ({
           </form>
         )}
 
-        {(biometricEnabled || !pinHash) && (
+        {canUseBiometric && (
           <button
             type="button"
+            disabled={checking}
             onClick={handleBiometric}
-            className="w-full py-2.5 rounded-xl border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-400 text-xs font-medium flex items-center justify-center gap-2 hover:bg-emerald-50 dark:hover:bg-emerald-950/30"
+            className="w-full py-2.5 rounded-xl border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-400 text-xs font-medium flex items-center justify-center gap-2 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 disabled:opacity-60"
           >
             <Fingerprint className="w-4 h-4" />
             <span>Unlock with Fingerprint / Biometrics</span>
@@ -243,15 +260,13 @@ interface CreatePinModalProps {
 export const CreatePinModal: React.FC<CreatePinModalProps> = ({
   uid,
   title = 'Create Chat Lock PIN',
-  description = 'Set a 4–6 digit App PIN to protect your locked chats. You can also enable device biometrics in Security settings.',
+  description = 'Set a 4–6 digit App PIN to protect your locked chats. You can also register device biometrics in Security settings.',
   onCreated,
   onCancel,
 }) => {
   const [pin, setPin] = useState('');
   const [confirmPin, setConfirmPin] = useState('');
-  const [enableBiometric, setEnableBiometric] = useState(
-    typeof window !== 'undefined' && Boolean(window.PublicKeyCredential)
-  );
+  const [enableBiometric, setEnableBiometric] = useState(isWebAuthnSupported());
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
@@ -269,11 +284,21 @@ export const CreatePinModal: React.FC<CreatePinModalProps> = ({
     setSaving(true);
     try {
       const pinHash = await hashAppPin(uid, pin);
+      let biometricCredentialId = '';
+      let biometricEnabled = false;
+      if (enableBiometric && isWebAuthnSupported()) {
+        try {
+          biometricCredentialId = await registerLocalBiometricCredential(uid, 'WAQAS CHAT User');
+          biometricEnabled = true;
+        } catch {
+          // Proceed with PIN even if user cancels biometric registration
+          biometricEnabled = false;
+        }
+      }
       await updatePrivatePreferences(uid, {
         pinHash,
-        ...(enableBiometric && typeof window !== 'undefined' && window.PublicKeyCredential
-          ? { biometricEnabled: true }
-          : {}),
+        autoLockTimeoutMs: 300000,
+        ...(biometricEnabled ? { biometricEnabled: true, biometricCredentialId } : {}),
       });
       await onCreated();
     } catch (err) {
@@ -310,6 +335,7 @@ export const CreatePinModal: React.FC<CreatePinModalProps> = ({
           <input
             type="password"
             inputMode="numeric"
+            autoComplete="one-time-code"
             maxLength={6}
             autoFocus
             value={pin}
@@ -320,6 +346,7 @@ export const CreatePinModal: React.FC<CreatePinModalProps> = ({
           <input
             type="password"
             inputMode="numeric"
+            autoComplete="one-time-code"
             maxLength={6}
             value={confirmPin}
             onChange={(e) => setConfirmPin(e.target.value.replace(/[^0-9]/g, ''))}
@@ -328,11 +355,11 @@ export const CreatePinModal: React.FC<CreatePinModalProps> = ({
           />
         </div>
 
-        {typeof window !== 'undefined' && Boolean(window.PublicKeyCredential) && (
+        {isWebAuthnSupported() && (
           <label className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
             <span className="flex items-center gap-1.5">
               <Fingerprint className="w-4 h-4 text-emerald-600" />
-              Also allow device biometrics
+              Also register device fingerprint / biometrics
             </span>
             <input
               type="checkbox"

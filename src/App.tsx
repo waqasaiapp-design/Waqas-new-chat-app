@@ -4,6 +4,8 @@ import {
   Activity,
   Archive,
   ArrowLeft,
+  Film,
+  Image as ImageIcon,
   Link2,
   Lock,
   MessageSquare,
@@ -38,9 +40,11 @@ import {
   VerifyPinModal,
 } from './components/PinLockOverlay';
 import { ProfileSetupView } from './components/ProfileSetupView';
-import { OfflineIndicator, PWAInstallButton } from './components/PWAControls';
+import { OfflineIndicator, PWAInstallButton, useSyncStatus } from './components/PWAControls';
+import { PhotoGalleryPage } from './components/PhotoGalleryPage';
 import { SettingsPanel, SettingsSection } from './components/SettingsPanel';
 import { UpdatesPanel } from './components/UpdatesPanel';
+import { VideoPlayerPage } from './components/VideoPlayerPage';
 import { t } from './i18n/translations';
 import {
   addOrUpdateContact,
@@ -70,8 +74,30 @@ import {
   auth,
   ensureFreshVerifiedToken,
   formatAppError,
+  isConnectivityOrOfflineError,
   isUserIdentityVerified,
+  withTimeout,
 } from './lib/firebase';
+import {
+  clearCachedSessionOnSignOut,
+  getLastSignedInUidHint,
+  loadCachedAccount,
+  loadCachedContacts,
+  loadCachedInbox,
+  loadCachedPeerProfiles,
+  saveCachedAccount,
+  saveCachedContacts,
+  saveCachedInbox,
+  saveCachedPeerProfiles,
+  setLastSignedInUidHint,
+  setSyncStatusPatch,
+} from './lib/offlineStore';
+import {
+  flushOfflineOutbox,
+  startOfflineSyncEngine,
+  stopOfflineSyncEngine,
+  updateSyncEngineProfile,
+} from './lib/offlineSync';
 import { presenceService } from './lib/presenceService';
 import { canSeeUserProfilePhoto, resolveVisiblePresence } from './lib/presenceUtils';
 import {
@@ -107,11 +133,23 @@ function formatInboxTime(ts: unknown): string {
 
 export default function App() {
   const [authReady, setAuthReady] = useState(false);
+  const [localBootReady, setLocalBootReady] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
-  const [myProfile, setMyProfile] = useState<UserProfile | null>(null);
+  const [cachedVerifiedUid, setCachedVerifiedUid] = useState<string | null>(null);
+  const [myProfile, setMyProfile] = useState<UserProfile | null>(() => {
+    const uid = getLastSignedInUidHint();
+    if (!uid) return null;
+    try {
+      const raw = localStorage.getItem(`waqas_cached_profile_${uid}`);
+      return raw ? (JSON.parse(raw) as UserProfile) : null;
+    } catch {
+      return null;
+    }
+  });
   const [privateInfo, setPrivateInfo] = useState<UserPrivateInfo | null>(null);
   const [loadingProfile, setLoadingProfile] = useState(false);
   const [profileLoadError, setProfileLoadError] = useState('');
+  const syncStatus = useSyncStatus();
 
   const [language, setLanguage] = useState<Language>(() => {
     const saved = localStorage.getItem('waqas_lang');
@@ -159,11 +197,19 @@ export default function App() {
   const [securityAlert, setSecurityAlert] = useState('');
   const [actionAlert, setActionAlert] = useState('');
   const [pendingOpenConvId, setPendingOpenConvId] = useState<string | null>(null);
+  const [initialVideoRequest, setInitialVideoRequest] = useState<{
+    url: string;
+    fileName: string;
+  } | null>(null);
+
+  const [myAvatarErr, setMyAvatarErr] = useState(false);
 
   const handleSafeSignOutRef = useRef<() => Promise<void>>(async () => {});
   const inboxRef = useRef<InboxEntry[]>([]);
   const activeCallRef = useRef<ActiveCallSession | null>(null);
   const pendingCallActionRef = useRef<{ callId: string; action: 'answer' | 'decline' } | null>(null);
+  const lastActivityRef = useRef<number>(Date.now());
+  const backgroundedAtRef = useRef<number | null>(null);
 
   useEffect(() => {
     inboxRef.current = inbox;
@@ -172,6 +218,10 @@ export default function App() {
   useEffect(() => {
     activeCallRef.current = activeCall;
   }, [activeCall]);
+
+  useEffect(() => {
+    setMyAvatarErr(false);
+  }, [myProfile?.photoUrl]);
 
   // Sync HTML dir/lang and dark class
   useEffect(() => {
@@ -185,66 +235,202 @@ export default function App() {
     localStorage.setItem('waqas_theme', theme);
   }, [theme]);
 
-  const loadAccountDocs = useCallback(async (user: User) => {
-    setLoadingProfile(true);
-    setProfileLoadError('');
+  const markAppUnlocked = useCallback((uid: string) => {
+    const now = Date.now();
+    lastActivityRef.current = now;
     try {
-      await ensureFreshVerifiedToken(user);
-      const [prof, priv] = await Promise.all([
-        getMyProfile(user.uid),
-        getMyPrivateInfo(user.uid),
-      ]);
-      setMyProfile(prof);
-      setPrivateInfo(priv);
-      if (prof) {
-        localStorage.setItem(`waqas_cached_profile_${user.uid}`, JSON.stringify(prof));
-      }
-      if (priv?.language) setLanguage(priv.language);
-      if (priv?.theme) setTheme(priv.theme);
-      if (prof && !priv?.pinHash) setPinUnlocked(true);
-      if (prof) {
-        try {
-          const pubJwk = await ensureIdentityKeyPair(user.uid);
-          if (pubJwk && pubJwk !== prof.publicKeyJwk) {
-            await updateUserProfile(prof, { publicKeyJwk: pubJwk }, priv);
-          }
-        } catch (syncErr) {
-          console.warn('Non-critical key sync skipped:', syncErr);
-        }
-      }
-    } catch (err) {
-      const cachedRaw = localStorage.getItem(`waqas_cached_profile_${user.uid}`);
-      const errText = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
-      const isConnectivityError =
-        !navigator.onLine ||
-        errText.includes('unavailable') ||
-        errText.includes('offline') ||
-        errText.includes('could not reach cloud firestore');
-      if (isConnectivityError && cachedRaw) {
-        try {
-          const cachedProf = JSON.parse(cachedRaw) as UserProfile;
-          setMyProfile(cachedProf);
-          setPinUnlocked(true);
-          setActiveTab('nearby');
-          return;
-        } catch {
-          // fall through to error state
-        }
-      }
-      setProfileLoadError(formatAppError(err, 'firestore'));
-    } finally {
-      setLoadingProfile(false);
+      localStorage.setItem(`waqas_unlocked_at_${uid}`, String(now));
+      sessionStorage.setItem(`waqas_tab_unlocked_${uid}`, '1');
+    } catch {
+      // ignore storage failure
     }
+    setPinUnlocked(true);
   }, []);
 
+  const handleLockNow = useCallback(() => {
+    const uid = myProfile?.uid || auth.currentUser?.uid;
+    if (uid) {
+      try {
+        localStorage.removeItem(`waqas_unlocked_at_${uid}`);
+        sessionStorage.removeItem(`waqas_tab_unlocked_${uid}`);
+      } catch {
+        // ignore
+      }
+    }
+    setPinUnlocked(false);
+  }, [myProfile?.uid]);
+
+  const evaluateInitialLockState = useCallback(
+    (uid: string, priv: UserPrivateInfo | null, opts?: { preserveIfUnlocked?: boolean }) => {
+      if (!priv?.pinHash) {
+        setPinUnlocked(true);
+        return;
+      }
+      if (opts?.preserveIfUnlocked) {
+        return;
+      }
+      const timeoutMs =
+        typeof priv.autoLockTimeoutMs === 'number' ? priv.autoLockTimeoutMs : 300_000;
+      const tabUnlocked = sessionStorage.getItem(`waqas_tab_unlocked_${uid}`) === '1';
+      const lastUnlockMs = Number(localStorage.getItem(`waqas_unlocked_at_${uid}`) || 0);
+      const stillValid =
+        timeoutMs === 0 ? tabUnlocked : tabUnlocked || Date.now() - lastUnlockMs < timeoutMs;
+      if (stillValid) {
+        markAppUnlocked(uid);
+      } else {
+        setPinUnlocked(false);
+      }
+    },
+    [markAppUnlocked]
+  );
+
+  const hydrateLocalAccount = useCallback(
+    async (uid: string): Promise<UserProfile | null> => {
+      const [acct, cachedInbox, cachedContacts, cachedPeers] = await Promise.all([
+        loadCachedAccount(uid),
+        loadCachedInbox(uid),
+        loadCachedContacts(uid),
+        loadCachedPeerProfiles(),
+      ]);
+
+      if (cachedInbox.length > 0) {
+        setInbox((prev) => (prev.length > 0 ? prev : cachedInbox));
+      }
+      if (cachedContacts.length > 0) {
+        setContacts((prev) => (prev.length > 0 ? prev : cachedContacts));
+      }
+      if (Object.keys(cachedPeers).length > 0) {
+        setPeerProfiles((prev) => ({ ...cachedPeers, ...prev }));
+      }
+
+      if (acct?.profile && acct.isVerified) {
+        setCachedVerifiedUid(uid);
+        setMyProfile((prev) => prev || acct.profile);
+        setPrivateInfo((prev) => prev || acct.privateInfo);
+        if (acct.privateInfo?.language) setLanguage(acct.privateInfo.language);
+        if (acct.privateInfo?.theme) setTheme(acct.privateInfo.theme);
+        evaluateInitialLockState(uid, acct.privateInfo, { preserveIfUnlocked: true });
+        return acct.profile;
+      }
+
+      try {
+        const raw = localStorage.getItem(`waqas_cached_profile_${uid}`);
+        if (raw) {
+          const parsed = JSON.parse(raw) as UserProfile;
+          setCachedVerifiedUid(uid);
+          setMyProfile((prev) => prev || parsed);
+          setPinUnlocked(true);
+          return parsed;
+        }
+      } catch {
+        // ignore invalid cache
+      }
+      return null;
+    },
+    [evaluateInitialLockState]
+  );
+
+  const loadAccountDocs = useCallback(
+    async (user: User, opts?: { silent?: boolean }) => {
+      if (!opts?.silent) {
+        setLoadingProfile(true);
+      }
+      setProfileLoadError('');
+
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setSyncStatusPatch({ mode: 'offline', isOnline: false });
+        if (!opts?.silent) {
+          setLoadingProfile(false);
+        }
+        return;
+      }
+
+      setSyncStatusPatch({ mode: 'syncing', isOnline: true, lastError: '' });
+      try {
+        await ensureFreshVerifiedToken(user, 3500);
+        const [prof, priv] = await withTimeout(
+          Promise.all([getMyProfile(user.uid), getMyPrivateInfo(user.uid)]),
+          6500,
+          'Cloud profile sync timed out.'
+        );
+        setMyProfile(prof);
+        setPrivateInfo(priv);
+        setLastSignedInUidHint(user.uid, true);
+        if (prof) {
+          localStorage.setItem(`waqas_cached_profile_${user.uid}`, JSON.stringify(prof));
+        }
+        saveCachedAccount({
+          uid: user.uid,
+          profile: prof,
+          privateInfo: priv,
+          isVerified: true,
+          updatedAtMs: Date.now(),
+        }).catch(() => {});
+
+        if (priv?.language) setLanguage(priv.language);
+        if (priv?.theme) setTheme(priv.theme);
+        if (prof) {
+          evaluateInitialLockState(user.uid, priv, { preserveIfUnlocked: opts?.silent });
+        }
+        setSyncStatusPatch({
+          mode: 'online-synced',
+          isOnline: true,
+          lastSyncedAtMs: Date.now(),
+          lastError: '',
+        });
+
+        if (prof) {
+          try {
+            const pubJwk = await ensureIdentityKeyPair(user.uid);
+            if (pubJwk && pubJwk !== prof.publicKeyJwk) {
+              await withTimeout(
+                updateUserProfile(prof, { publicKeyJwk: pubJwk }, priv),
+                5000,
+                'Key sync timed out.'
+              );
+            }
+          } catch (syncErr) {
+            console.warn('Non-critical key sync skipped:', syncErr);
+          }
+        }
+      } catch (err) {
+        const isConnErr = isConnectivityOrOfflineError(err);
+        if (isConnErr) {
+          const isOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
+          setSyncStatusPatch({
+            mode: isOnline ? 'sync-error' : 'offline',
+            isOnline,
+            lastError: isOnline ? 'Could not reach Firebase right now. Using saved local data.' : '',
+          });
+        }
+        if (opts?.silent) return;
+        const localProf = await hydrateLocalAccount(user.uid);
+        if (isConnErr && localProf) {
+          return;
+        }
+        setProfileLoadError(formatAppError(err, 'firestore'));
+      } finally {
+        if (!opts?.silent) {
+          setLoadingProfile(false);
+        }
+      }
+    },
+    [evaluateInitialLockState, hydrateLocalAccount]
+  );
+
   const handleSafeSignOut = useCallback(async () => {
-    const currentUid = myProfile?.uid || auth.currentUser?.uid || null;
-    if (currentUid) {
+    const currentUid = myProfile?.uid || auth.currentUser?.uid || cachedVerifiedUid || null;
+    stopOfflineSyncEngine();
+    if (currentUid && navigator.onLine) {
       await updateUserPresenceTimestamp(currentUid, false).catch(() => {});
     }
     await presenceService.stop(true).catch(() => {});
+    clearCachedSessionOnSignOut(currentUid);
+    setCachedVerifiedUid(null);
     setMyProfile(null);
     setPrivateInfo(null);
+    setInbox([]);
+    setContacts([]);
     setPinUnlocked(false);
     setLockedDrawerUnlocked(false);
     setViewingLockedDrawer(false);
@@ -252,20 +438,58 @@ export default function App() {
     setSelectedConvId(null);
     setPeerProfiles({});
     setPeerAllowedMap({});
-    await signOut(auth);
-  }, [myProfile?.uid]);
+    await signOut(auth).catch(() => {});
+  }, [myProfile?.uid, cachedVerifiedUid]);
 
   useEffect(() => {
     handleSafeSignOutRef.current = handleSafeSignOut;
   }, [handleSafeSignOut]);
 
+  // Phase 1: Instant local IndexedDB boot — never blocked by Firebase or network
   useEffect(() => {
+    let active = true;
+    const hintUid = getLastSignedInUidHint();
+    const safetyTimer = window.setTimeout(() => {
+      if (active) setLocalBootReady(true);
+    }, 800);
+
+    (async () => {
+      if (hintUid) {
+        await hydrateLocalAccount(hintUid);
+      }
+      if (active) {
+        window.clearTimeout(safetyTimer);
+        setLocalBootReady(true);
+      }
+    })();
+
+    return () => {
+      active = false;
+      window.clearTimeout(safetyTimer);
+    };
+  }, [hydrateLocalAccount]);
+
+  // Phase 2: Firebase Auth + online sync listener (runs independently of local render)
+  useEffect(() => {
+    const authFallbackTimer = window.setTimeout(() => {
+      setAuthReady(true);
+    }, 1200);
+
     const unsub = onAuthStateChanged(auth, async (user) => {
+      window.clearTimeout(authFallbackTimer);
       setFirebaseUser(user);
       setAuthReady(true);
       if (user && isUserIdentityVerified(user)) {
-        await loadAccountDocs(user);
+        setLastSignedInUidHint(user.uid, true);
+        setCachedVerifiedUid(user.uid);
+        presenceService.start(user.uid);
+        presenceService.notifyAuthReady();
+        const localProf = await hydrateLocalAccount(user.uid);
+        await loadAccountDocs(user, { silent: Boolean(localProf) });
       } else {
+        stopOfflineSyncEngine();
+        clearCachedSessionOnSignOut(getLastSignedInUidHint());
+        setCachedVerifiedUid(null);
         setMyProfile(null);
         setPrivateInfo(null);
         setPinUnlocked(false);
@@ -275,8 +499,101 @@ export default function App() {
         await presenceService.stop(false).catch(() => {});
       }
     });
-    return unsub;
-  }, [loadAccountDocs]);
+    return () => {
+      window.clearTimeout(authFallbackTimer);
+      unsub();
+    };
+  }, [hydrateLocalAccount, loadAccountDocs]);
+
+  // Live subscription to own profile document so name, photo, and ID stay synchronized everywhere
+  useEffect(() => {
+    const uid = myProfile?.uid;
+    if (!uid) return;
+    return subscribeUserProfile(uid, (fresh) => {
+      if (fresh) {
+        setMyProfile(fresh);
+        updateSyncEngineProfile(fresh);
+        try {
+          localStorage.setItem(`waqas_cached_profile_${uid}`, JSON.stringify(fresh));
+        } catch {
+          // ignore
+        }
+        saveCachedAccount({
+          uid,
+          profile: fresh,
+          privateInfo,
+          isVerified: true,
+          updatedAtMs: Date.now(),
+        }).catch(() => {});
+      }
+    });
+  }, [myProfile?.uid, privateInfo]);
+
+  // Start background offline-to-online outbox sync engine once profile is active
+  useEffect(() => {
+    if (!myProfile) return;
+    startOfflineSyncEngine(myProfile.uid, myProfile);
+    return () => {
+      stopOfflineSyncEngine();
+    };
+  }, [myProfile?.uid]);
+
+  // Configurable auto-lock timeout monitor (never locks on tab/chat navigation)
+  useEffect(() => {
+    if (!myProfile?.uid || !privateInfo?.pinHash || !pinUnlocked) return;
+    const uid = myProfile.uid;
+    const timeoutMs =
+      typeof privateInfo.autoLockTimeoutMs === 'number'
+        ? privateInfo.autoLockTimeoutMs
+        : 300_000;
+
+    const recordActivity = () => {
+      lastActivityRef.current = Date.now();
+      try {
+        localStorage.setItem(`waqas_unlocked_at_${uid}`, String(lastActivityRef.current));
+      } catch {
+        // ignore
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        backgroundedAtRef.current = Date.now();
+        return;
+      }
+      const hiddenAt = backgroundedAtRef.current;
+      backgroundedAtRef.current = null;
+      if (!hiddenAt) return;
+      const elapsed = Date.now() - hiddenAt;
+      // Avoid locking during brief OS file-picker / biometric / camera sheets (< 15s)
+      const threshold = timeoutMs === 0 ? 15_000 : timeoutMs;
+      if (elapsed > threshold) {
+        handleLockNow();
+      } else {
+        recordActivity();
+      }
+    };
+
+    window.addEventListener('pointerdown', recordActivity, { passive: true });
+    window.addEventListener('keydown', recordActivity, { passive: true });
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    const idleTimer =
+      timeoutMs > 0
+        ? window.setInterval(() => {
+            if (Date.now() - lastActivityRef.current > timeoutMs) {
+              handleLockNow();
+            }
+          }, 15_000)
+        : null;
+
+    return () => {
+      window.removeEventListener('pointerdown', recordActivity);
+      window.removeEventListener('keydown', recordActivity);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      if (idleTimer) window.clearInterval(idleTimer);
+    };
+  }, [myProfile?.uid, privateInfo?.pinHash, privateInfo?.autoLockTimeoutMs, pinUnlocked, handleLockNow]);
 
   // Sync push preferences & silent FCM registration when profile & private prefs load
   useEffect(() => {
@@ -441,6 +758,23 @@ export default function App() {
     });
 
     let lastSyncedConnected = false;
+    const touchOnlinePresence = () => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      updateUserPresenceTimestamp(myProfile.uid, true).catch(() => {});
+    };
+
+    if (typeof navigator === 'undefined' || navigator.onLine) {
+      updateUserPresenceTimestamp(myProfile.uid, true).catch(() => {});
+    }
+    const firestorePresenceTimer = window.setInterval(touchOnlinePresence, 90_000);
+    const onVisibilityTouch = () => {
+      if (document.visibilityState === 'visible') {
+        touchOnlinePresence();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityTouch);
+
     const unsubPresence = presenceService.subscribe(() => {
       setPresenceTick((n) => n + 1);
       const isConnected = presenceService.getConnectionState() === 'connected';
@@ -455,12 +789,15 @@ export default function App() {
     const deliveredTracker = new Set<string>();
     const unsubInbox = subscribeInbox(myProfile.uid, (entries) => {
       setInbox(entries);
+      saveCachedInbox(myProfile.uid, entries).catch(() => {});
       entries.forEach((entry) => {
         if (entry.unreadCount > 0 && entry.lastMessageSenderId !== myProfile.uid) {
           const sig = `${entry.convId}:${entry.unreadCount}`;
           if (!deliveredTracker.has(sig)) {
             deliveredTracker.add(sig);
-            markConversationMessagesDelivered(entry.convId, myProfile.uid).catch(() => {});
+            if (navigator.onLine) {
+              markConversationMessagesDelivered(entry.convId, myProfile.uid).catch(() => {});
+            }
           }
         }
       });
@@ -468,9 +805,11 @@ export default function App() {
 
     const unsubContacts = subscribeContacts(myProfile.uid, (list) => {
       setContacts(list);
-      syncAllowedViewersFromContacts(myProfile.uid, list).catch(() => {});
-      syncBlockedUsersFromContacts(myProfile.uid, list).catch(() => {});
-      syncBlockedPeersToServer(list.filter((c) => c.blocked).map((c) => c.contactUid)).catch(() => {});
+      saveCachedContacts(myProfile.uid, list).catch(() => {});
+      if (navigator.onLine) {
+        syncBlockedUsersFromContacts(myProfile.uid, list).catch(() => {});
+        syncBlockedPeersToServer(list.filter((c) => c.blocked).map((c) => c.contactUid)).catch(() => {});
+      }
     });
 
     const unsubWs = wsClient.subscribe((evt) => {
@@ -560,6 +899,8 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      window.clearInterval(firestorePresenceTimer);
+      document.removeEventListener('visibilitychange', onVisibilityTouch);
       unsubDevices();
       unsubPresence();
       unsubInbox();
@@ -587,20 +928,30 @@ export default function App() {
 
   const directPeerKey = directPeerUids.join(',');
 
-  // Live onSnapshot subscriptions for active direct chat peers
+  // Sync allowedViewers for both saved contacts AND active non-blocked direct-chat friends
+  useEffect(() => {
+    if (!myProfile?.uid) return;
+    if (contacts.length === 0 && directPeerUids.length === 0) return;
+    syncAllowedViewersFromContacts(myProfile.uid, contacts, directPeerUids).catch(() => {});
+  }, [myProfile?.uid, contacts, directPeerKey]);
+
+  // Live onSnapshot subscriptions for active direct chat peers (up to 100)
   useEffect(() => {
     if (!myProfile || directPeerUids.length === 0) return;
-    const boundedUids = directPeerUids.slice(0, 25);
+    const boundedUids = directPeerUids.slice(0, 100);
     const unsubs = boundedUids.map((uid) =>
       subscribeUserProfile(uid, (prof) => {
         if (prof) {
           setPeerProfiles((prev) => ({ ...prev, [uid]: prof }));
+          saveCachedPeerProfiles([prof]).catch(() => {});
         }
       })
     );
-    fetchAllowedContactViewerMap(myProfile.uid, boundedUids).then((map) => {
-      setPeerAllowedMap((prev) => ({ ...prev, ...map }));
-    });
+    if (navigator.onLine) {
+      fetchAllowedContactViewerMap(myProfile.uid, boundedUids).then((map) => {
+        setPeerAllowedMap((prev) => ({ ...prev, ...map }));
+      });
+    }
     return () => {
       unsubs.forEach((u) => u());
     };
@@ -761,22 +1112,36 @@ export default function App() {
     selectedPeer && contacts.find((c) => c.contactUid === selectedPeer.uid)?.blocked
   );
 
-  if (!authReady || loadingProfile) {
+  const hasLocalSession = Boolean(myProfile && (cachedVerifiedUid || firebaseUser));
+
+  if (!localBootReady || (!authReady && !hasLocalSession) || (loadingProfile && !myProfile)) {
     return (
-      <div className="min-h-screen bg-white dark:bg-[#0B141A] flex items-center justify-center">
+      <div className="min-h-screen bg-white dark:bg-[#0B141A] flex items-center justify-center p-6">
         <div className="text-center space-y-3">
-          <div className="w-12 h-12 rounded-2xl bg-emerald-600 text-white font-display font-bold text-2xl flex items-center justify-center mx-auto">
-            W
+          <div className="w-14 h-14 rounded-2xl bg-emerald-600 text-white font-display font-bold text-2xl flex items-center justify-center mx-auto shadow-lg overflow-hidden">
+            <img
+              src="/pwa-192x192.png"
+              alt="WAQAS CHAT"
+              className="w-full h-full object-cover"
+              onError={(e) => {
+                e.currentTarget.style.display = 'none';
+              }}
+            />
           </div>
-          <p className="text-xs text-slate-500">Loading WAQAS CHAT...</p>
+          <p className="font-display font-bold text-sm text-slate-900 dark:text-white">
+            WAQAS CHAT
+          </p>
+          <p className="text-xs text-slate-500">
+            {navigator.onLine ? 'Opening local workspace...' : 'Starting Offline Mode...'}
+          </p>
         </div>
       </div>
     );
   }
 
-  const isVerified = isUserIdentityVerified(firebaseUser);
+  const isVerified = isUserIdentityVerified(firebaseUser) || Boolean(cachedVerifiedUid && myProfile);
 
-  if (!firebaseUser || !isVerified) {
+  if ((!firebaseUser && !cachedVerifiedUid) || !isVerified) {
     return (
       <ErrorBoundary>
         <AuthView
@@ -791,8 +1156,7 @@ export default function App() {
     );
   }
 
-  if (profileLoadError) {
-    const cachedRaw = localStorage.getItem(`waqas_cached_profile_${firebaseUser.uid}`);
+  if (profileLoadError && !myProfile) {
     return (
       <div className="min-h-screen bg-white dark:bg-[#0B141A] text-slate-900 dark:text-slate-100 flex items-center justify-center p-6">
         <div className="max-w-md w-full rounded-2xl border border-rose-200 dark:border-rose-900 bg-rose-50/70 dark:bg-[#111B21] p-6 space-y-4">
@@ -802,42 +1166,23 @@ export default function App() {
           <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
             {profileLoadError}
           </p>
-          <div className="flex flex-col gap-2">
-            {cachedRaw && (
-              <button
-                type="button"
-                onClick={() => {
-                  try {
-                    const cachedProf = JSON.parse(cachedRaw) as UserProfile;
-                    setMyProfile(cachedProf);
-                    setProfileLoadError('');
-                    setPinUnlocked(true);
-                    setActiveTab('nearby');
-                  } catch {
-                    // ignore invalid cache
-                  }
-                }}
-                className="w-full py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
-              >
-                Open WAQAS NEARBY CHAT (Offline Mode)
-              </button>
-            )}
-            <div className="flex gap-3">
+          <div className="flex gap-3">
+            {firebaseUser && (
               <button
                 type="button"
                 onClick={() => loadAccountDocs(firebaseUser)}
-                className="flex-1 py-2.5 px-4 rounded-xl border border-emerald-600 text-emerald-700 dark:text-emerald-400 text-xs font-semibold"
+                className="flex-1 py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
               >
                 Retry
               </button>
-              <button
-                type="button"
-                onClick={handleSafeSignOut}
-                className="py-2.5 px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium"
-              >
-                Sign Out
-              </button>
-            </div>
+            )}
+            <button
+              type="button"
+              onClick={handleSafeSignOut}
+              className="py-2.5 px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium"
+            >
+              Sign Out
+            </button>
           </div>
         </div>
       </div>
@@ -845,6 +1190,20 @@ export default function App() {
   }
 
   if (!myProfile) {
+    if (!firebaseUser) {
+      return (
+        <ErrorBoundary>
+          <AuthView
+            language={language}
+            theme={theme}
+            onToggleLanguage={() => handleLanguageChange(language === 'en' ? 'ur' : 'en')}
+            onToggleTheme={() => handleThemeChange(theme === 'light' ? 'dark' : 'light')}
+            pendingVerificationUser={false}
+            onRefreshVerification={handleRefreshVerification}
+          />
+        </ErrorBoundary>
+      );
+    }
     return (
       <ErrorBoundary>
         <ProfileSetupView
@@ -873,6 +1232,8 @@ export default function App() {
     { id: 'updates', label: t(language, 'updates'), icon: <Radio className="w-5 h-5" /> },
     { id: 'calls', label: t(language, 'calls'), icon: <Phone className="w-5 h-5" /> },
     { id: 'contacts', label: t(language, 'contacts'), icon: <Users className="w-5 h-5" /> },
+    { id: 'videos', label: t(language, 'videoPlayerNav'), icon: <Film className="w-5 h-5" /> },
+    { id: 'photos', label: t(language, 'photoGalleryNav'), icon: <ImageIcon className="w-5 h-5" /> },
     { id: 'settings', label: t(language, 'settings'), icon: <Settings className="w-5 h-5" /> },
   ];
 
@@ -897,18 +1258,19 @@ export default function App() {
             uid={myProfile.uid}
             pinHash={privateInfo.pinHash}
             biometricEnabled={privateInfo.biometricEnabled}
-            onUnlock={() => setPinUnlocked(true)}
+            biometricCredentialId={privateInfo.biometricCredentialId}
+            onUnlock={() => markAppUnlocked(myProfile.uid)}
             onSignOut={handleSafeSignOut}
           />
         )}
 
         {/* Desktop Left Navigation Rail */}
-        <aside className="hidden md:flex flex-col items-center justify-between w-[72px] py-4 border-e border-slate-200 dark:border-slate-800 bg-emerald-50/40 dark:bg-[#111B21] shrink-0">
-          <div className="space-y-6 flex flex-col items-center w-full">
-            <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white font-display font-bold text-lg flex items-center justify-center">
+        <aside className="hidden md:flex flex-col items-center justify-between w-[80px] py-4 border-e border-slate-200 dark:border-slate-800 bg-emerald-50/40 dark:bg-[#111B21] shrink-0">
+          <div className="space-y-4 flex flex-col items-center w-full min-h-0 flex-1 overflow-y-auto no-scrollbar">
+            <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white font-display font-bold text-lg flex items-center justify-center shrink-0">
               W
             </div>
-            <nav className="space-y-2 flex flex-col items-center w-full px-2">
+            <nav className="space-y-1.5 flex flex-col items-center w-full px-1.5">
               {navItems.map((item) => (
                 <button
                   key={item.id}
@@ -936,18 +1298,37 @@ export default function App() {
             </nav>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setActiveTab('settings')}
-            className="w-10 h-10 rounded-full bg-emerald-100 dark:bg-emerald-950 border border-emerald-200 dark:border-emerald-800 overflow-hidden flex items-center justify-center font-semibold text-emerald-700"
-            title={myProfile.fullName}
-          >
-            {myProfile.photoUrl ? (
-              <img src={myProfile.photoUrl} alt={myProfile.fullName} referrerPolicy="no-referrer" className="w-full h-full object-cover" />
-            ) : (
-              myProfile.fullName.slice(0, 1).toUpperCase()
+          <div className="flex flex-col items-center gap-2">
+            {privateInfo?.pinHash && (
+              <button
+                type="button"
+                onClick={handleLockNow}
+                className="w-9 h-9 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-emerald-100/60 dark:hover:bg-slate-800 flex items-center justify-center"
+                title="Lock WAQAS CHAT"
+                aria-label="Lock app"
+              >
+                <Lock className="w-4 h-4" />
+              </button>
             )}
-          </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('settings')}
+              className="w-10 h-10 rounded-full bg-emerald-100 dark:bg-emerald-950 border border-emerald-200 dark:border-emerald-800 overflow-hidden flex items-center justify-center font-semibold text-emerald-700"
+              title={`${myProfile.fullName} (${myProfile.waqasId})`}
+            >
+              {myProfile.photoUrl && !myAvatarErr ? (
+                <img
+                  src={myProfile.photoUrl}
+                  alt={myProfile.fullName}
+                  referrerPolicy="no-referrer"
+                  onError={() => setMyAvatarErr(true)}
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                myProfile.fullName.slice(0, 1).toUpperCase()
+              )}
+            </button>
+          </div>
         </aside>
 
         {/* Main Content Region */}
@@ -1002,8 +1383,34 @@ export default function App() {
                         <h1 className="font-display font-bold text-lg text-slate-900 dark:text-white">
                           {t(language, 'appName')}
                         </h1>
-                        <p className="text-[11px] text-emerald-600 dark:text-emerald-400">
-                          {t(language, 'tagline')}
+                        <p className="text-[11px] text-emerald-600 dark:text-emerald-400 flex items-center gap-1.5">
+                          {!syncStatus.isOnline || syncStatus.mode === 'offline' ? (
+                            <>
+                              <span className="w-1.5 h-1.5 rounded-full bg-amber-500 inline-block" />
+                              <span className="text-amber-600 dark:text-amber-400 font-medium">
+                                {t(language, 'offlineMode')}
+                                {syncStatus.pendingCount > 0 ? ` (${syncStatus.pendingCount})` : ''}
+                              </span>
+                            </>
+                          ) : syncStatus.mode === 'syncing' ? (
+                            <>
+                              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse inline-block" />
+                              <span>{t(language, 'syncingStatus')}</span>
+                            </>
+                          ) : syncStatus.mode === 'sync-error' ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (firebaseUser) loadAccountDocs(firebaseUser, { silent: true });
+                                flushOfflineOutbox(true).catch(() => {});
+                              }}
+                              className="text-rose-600 dark:text-rose-400 font-medium hover:underline"
+                            >
+                              {t(language, 'retrySync')}
+                            </button>
+                          ) : (
+                            <span>{t(language, 'tagline')}</span>
+                          )}
                         </p>
                       </div>
                       <div className="flex items-center gap-1">
@@ -1179,10 +1586,10 @@ export default function App() {
                           }`}
                         >
                           <div className="relative w-11 h-11 rounded-full bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 font-semibold flex items-center justify-center overflow-hidden shrink-0">
-                            {showSidebarPhoto && (peerProf?.photoUrl || entry.photoUrl) ? (
-                              <img src={peerProf?.photoUrl || entry.photoUrl} alt={entry.title} referrerPolicy="no-referrer" className="w-full h-full object-cover" />
+                            {showSidebarPhoto && (peerProf ? peerProf.photoUrl : entry.photoUrl) ? (
+                              <img src={peerProf ? peerProf.photoUrl : entry.photoUrl} alt={peerProf?.fullName || entry.title} referrerPolicy="no-referrer" className="w-full h-full object-cover" />
                             ) : (
-                              entry.title.slice(0, 1).toUpperCase()
+                              (peerProf?.fullName || entry.title).slice(0, 1).toUpperCase()
                             )}
                             {peerPresence?.showOnlineIndicator && (
                               <span
@@ -1193,7 +1600,7 @@ export default function App() {
                           </div>
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center justify-between gap-2">
-                              <p className="text-sm font-semibold truncate">{entry.title}</p>
+                              <p className="text-sm font-semibold truncate">{peerProf?.fullName || entry.title}</p>
                               <span className="text-[11px] text-slate-400 tabular-nums shrink-0">
                                 {formatInboxTime(entry.lastMessageAt)}
                               </span>
@@ -1236,6 +1643,10 @@ export default function App() {
                   onOpenInfo={(conv, members) => setInfoModal({ conv, members })}
                   onToggleBlockPeer={handleToggleBlockPeer}
                   onToggleLockChat={handleToggleLockChat}
+                  onOpenInVideoPlayer={(req) => {
+                    setInitialVideoRequest(req);
+                    setActiveTab('videos');
+                  }}
                 />
               ) : (
                 <div className="hidden md:flex flex-1 flex-col items-center justify-center p-8 text-center bg-[#F7FBF8] dark:bg-[#0B141A]">
@@ -1280,13 +1691,15 @@ export default function App() {
             <UpdatesPanel
               myProfile={myProfile}
               contacts={contacts}
+              peerProfiles={peerProfiles}
+              directPeerUids={directPeerUids}
               language={language}
               onOpenChatConv={(convId) => {
                 setPendingOpenConvId(convId);
                 setActiveTab('chats');
               }}
               onProfileUpdated={async () => {
-                if (firebaseUser) await loadAccountDocs(firebaseUser);
+                if (firebaseUser) await loadAccountDocs(firebaseUser, { silent: true });
               }}
             />
           )}
@@ -1309,6 +1722,27 @@ export default function App() {
             />
           )}
 
+          {activeTab === 'videos' && (
+            <VideoPlayerPage
+              myProfile={myProfile}
+              language={language}
+              theme={theme}
+              onThemeChange={handleThemeChange}
+              onLanguageChange={handleLanguageChange}
+              onOpenNearbyShare={() => setActiveTab('nearby')}
+              initialVideoUrlRequest={initialVideoRequest}
+              onConsumedInitialVideoRequest={() => setInitialVideoRequest(null)}
+            />
+          )}
+
+          {activeTab === 'photos' && (
+            <PhotoGalleryPage
+              myProfile={myProfile}
+              language={language}
+              onOpenNearbyShare={() => setActiveTab('nearby')}
+            />
+          )}
+
           {activeTab === 'settings' && (
             <SettingsPanel
               myProfile={myProfile}
@@ -1320,8 +1754,9 @@ export default function App() {
               onLanguageChange={handleLanguageChange}
               onThemeChange={handleThemeChange}
               onProfileUpdated={async () => {
-                if (firebaseUser) await loadAccountDocs(firebaseUser);
+                if (firebaseUser) await loadAccountDocs(firebaseUser, { silent: true });
               }}
+              onLockNow={handleLockNow}
               onSignOut={handleSafeSignOut}
             />
           )}
@@ -1329,7 +1764,7 @@ export default function App() {
 
         {/* Mobile Bottom Tab Navigation (hidden inside active chat) */}
         {!isMobileChatOpen && (
-          <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-white/95 dark:bg-[#111B21]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid grid-cols-7 items-center">
+          <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-white/95 dark:bg-[#111B21]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 flex items-center overflow-x-auto no-scrollbar px-1">
             {navItems.map((item) => (
               <button
                 key={item.id}
@@ -1339,7 +1774,7 @@ export default function App() {
                   setActiveTab(item.id);
                   if (item.id !== 'chats') setSelectedConvId(null);
                 }}
-                className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 ${
+                className={`min-h-[44px] min-w-[66px] flex-1 shrink-0 flex flex-col items-center justify-center gap-0.5 px-1 ${
                   activeTab === item.id
                     ? 'text-emerald-600 dark:text-emerald-400'
                     : 'text-slate-500 dark:text-slate-400'
@@ -1403,6 +1838,7 @@ export default function App() {
             uid={myProfile.uid}
             pinHash={privateInfo?.pinHash}
             biometricEnabled={privateInfo?.biometricEnabled}
+            biometricCredentialId={privateInfo?.biometricCredentialId}
             title={verifyPinModal.title}
             description={verifyPinModal.description}
             onSuccess={verifyPinModal.onVerified}
@@ -1417,7 +1853,7 @@ export default function App() {
             onCreated={async () => {
               const targetConvId = createPinForLock.convId;
               setCreatePinForLock(null);
-              if (firebaseUser) await loadAccountDocs(firebaseUser);
+              if (firebaseUser) await loadAccountDocs(firebaseUser, { silent: true });
               await updateInboxFlags(myProfile.uid, targetConvId, { locked: true });
               if (selectedConvId === targetConvId && !viewingLockedDrawer) {
                 setSelectedConvId(null);
@@ -1478,7 +1914,14 @@ export default function App() {
           </div>
         )}
 
-        <OfflineIndicator />
+        <OfflineIndicator
+          onRetrySync={() => {
+            if (firebaseUser) {
+              loadAccountDocs(firebaseUser, { silent: true });
+            }
+            flushOfflineOutbox(true).catch(() => {});
+          }}
+        />
       </div>
     </ErrorBoundary>
   );

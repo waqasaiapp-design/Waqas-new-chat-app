@@ -59,11 +59,46 @@ const adminApp = getApps().length
 const adminAuth = getAuth(adminApp);
 const adminMessaging = getMessaging(adminApp);
 
+const MEDIA_SIGNING_KEY_FILE = path.resolve(UPLOADS_DIR, '.media-signing-key');
+const CHUNKS_ROOT_DIR = path.resolve(UPLOADS_DIR, '.chunks');
+if (!fs.existsSync(CHUNKS_ROOT_DIR)) {
+  fs.mkdirSync(CHUNKS_ROOT_DIR, { recursive: true });
+}
+
 const rawMediaHmacSecret = (process.env.MEDIA_HMAC_SECRET || '').trim();
-const MEDIA_HMAC_SECRET = rawMediaHmacSecret || crypto.randomBytes(32).toString('hex');
-const MEDIA_SIGNING_MODE: 'env_secret' | 'ephemeral_random' = rawMediaHmacSecret
-  ? 'env_secret'
-  : 'ephemeral_random';
+function resolveMediaHmacSecret(): {
+  secret: string;
+  mode: 'env_secret' | 'volume_key' | 'ephemeral_random';
+} {
+  if (rawMediaHmacSecret) {
+    return { secret: rawMediaHmacSecret, mode: 'env_secret' };
+  }
+  try {
+    if (fs.existsSync(MEDIA_SIGNING_KEY_FILE)) {
+      const existing = fs.readFileSync(MEDIA_SIGNING_KEY_FILE, 'utf-8').trim();
+      if (existing.length >= 32) {
+        return { secret: existing, mode: 'volume_key' };
+      }
+    }
+    const generated = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(MEDIA_SIGNING_KEY_FILE, generated, { encoding: 'utf-8', mode: 0o600 });
+    return { secret: generated, mode: 'volume_key' };
+  } catch {
+    return { secret: crypto.randomBytes(32).toString('hex'), mode: 'ephemeral_random' };
+  }
+}
+
+const resolvedMediaKey = resolveMediaHmacSecret();
+const MEDIA_HMAC_SECRET = resolvedMediaKey.secret;
+const MEDIA_SIGNING_MODE = resolvedMediaKey.mode;
+
+const rawMaxMediaBytes = Number(process.env.MAX_MEDIA_UPLOAD_BYTES || '');
+const MAX_MEDIA_UPLOAD_BYTES =
+  Number.isFinite(rawMaxMediaBytes) && rawMaxMediaBytes >= 25 * 1024 * 1024
+    ? Math.min(rawMaxMediaBytes, 2 * 1024 * 1024 * 1024)
+    : 512 * 1024 * 1024; // 512 MB default, override via MAX_MEDIA_UPLOAD_BYTES
+const MAX_MEDIA_UPLOAD_MB = Math.round(MAX_MEDIA_UPLOAD_BYTES / (1024 * 1024));
+const CHUNK_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB chunks
 
 const DEFAULT_STUN_SERVERS: Array<{ urls: string | string[]; username?: string; credential?: string }> = [
   { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
@@ -82,7 +117,8 @@ interface RuntimeEnvironmentReport {
   fcmServerEnabled: boolean;
   vapidConfigured: boolean;
   customTokenLinkingEnabled: boolean;
-  mediaSigningMode: 'env_secret' | 'ephemeral_random';
+  mediaSigningMode: 'env_secret' | 'volume_key' | 'ephemeral_random';
+  maxMediaUploadBytes: number;
   warnings: string[];
 }
 
@@ -226,6 +262,7 @@ function validateAndResolveRuntimeConfig(): RuntimeEnvironmentReport {
     vapidConfigured,
     customTokenLinkingEnabled,
     mediaSigningMode: MEDIA_SIGNING_MODE,
+    maxMediaUploadBytes: MAX_MEDIA_UPLOAD_BYTES,
     warnings,
   };
 }
@@ -241,6 +278,7 @@ console.info('[WAQAS ENV] Runtime configuration summary:', {
   vapidConfigured: runtimeEnv.vapidConfigured,
   customTokenLinkingEnabled: runtimeEnv.customTokenLinkingEnabled,
   mediaSigningMode: runtimeEnv.mediaSigningMode,
+  maxMediaUploadMb: MAX_MEDIA_UPLOAD_MB,
 });
 if (runtimeEnv.warnings.length > 0) {
   console.warn('[WAQAS ENV] Configuration notices:', runtimeEnv.warnings);
@@ -311,20 +349,67 @@ const ALLOWED_MIME_TYPES = new Set([
   'video/mp4',
   'video/webm',
   'video/quicktime',
+  'video/x-matroska',
+  'video/3gpp',
+  'video/x-msvideo',
   'audio/webm',
   'audio/ogg',
   'audio/mpeg',
   'audio/mp3',
   'audio/mp4',
+  'audio/x-m4a',
+  'audio/m4a',
+  'audio/aac',
+  'audio/flac',
   'audio/wav',
   'application/pdf',
   'application/msword',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   'application/vnd.ms-excel',
   'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.ms-powerpoint',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
   'text/plain',
+  'text/csv',
+  'application/json',
   'application/zip',
+  'application/x-zip-compressed',
+  'application/vnd.rar',
+  'application/x-7z-compressed',
+  'application/octet-stream',
 ]);
+
+function isAllowedChatMime(rawMime: string): boolean {
+  const baseMime = (rawMime || '').split(';')[0].trim().toLowerCase();
+  if (!baseMime) return true; // Unknown binary types handled safely as application/octet-stream
+  return ALLOWED_MIME_TYPES.has(baseMime);
+}
+
+interface ChunkUploadMeta {
+  uploadId: string;
+  uid: string;
+  filename: string;
+  mimeType: string;
+  totalSize: number;
+  totalChunks: number;
+  chunkSize: number;
+  createdAtMs: number;
+}
+
+function pruneStaleChunkUploads(): void {
+  const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+  try {
+    for (const entry of fs.readdirSync(CHUNKS_ROOT_DIR)) {
+      const dirPath = path.resolve(CHUNKS_ROOT_DIR, entry);
+      const stat = fs.statSync(dirPath);
+      if (stat.isDirectory() && stat.mtimeMs < cutoff) {
+        fs.rmSync(dirPath, { recursive: true, force: true });
+      }
+    }
+  } catch {
+    // Ignore cleanup errors
+  }
+}
 
 const storage = multer.diskStorage({
   destination: (req: AuthenticatedRequest, _file, cb) => {
@@ -350,10 +435,10 @@ const storage = multer.diskStorage({
 const upload = multer({
   storage,
   limits: {
-    fileSize: 25 * 1024 * 1024, // 25MB cap (5MB enforced for avatars below)
+    fileSize: MAX_MEDIA_UPLOAD_BYTES,
   },
   fileFilter: (req, file, cb) => {
-    const baseMime = file.mimetype.split(';')[0].trim().toLowerCase();
+    const baseMime = (file.mimetype || 'application/octet-stream').split(';')[0].trim().toLowerCase();
     const isAvatar = req.query.purpose === 'avatar';
     if (isAvatar) {
       if (AVATAR_MIME_TYPES.has(baseMime)) {
@@ -363,7 +448,7 @@ const upload = multer({
       }
       return;
     }
-    if (ALLOWED_MIME_TYPES.has(baseMime)) {
+    if (isAllowedChatMime(baseMime)) {
       cb(null, true);
     } else {
       cb(new Error(`Unsupported file type: ${baseMime}`));
@@ -505,14 +590,24 @@ async function startServer(): Promise<void> {
     max: 120,
     standardHeaders: true,
     legacyHeaders: false,
+    skip: (req) =>
+      req.path.startsWith('/media/upload/chunk/') || req.path.startsWith('/media/upload/status/'),
   });
 
   const uploadLimiter = rateLimit({
     windowMs: 5 * 60 * 1000,
-    max: 40,
+    max: 60,
     standardHeaders: true,
     legacyHeaders: false,
     message: { error: 'Upload rate limit exceeded. Please wait a few minutes.' },
+  });
+
+  const chunkUploadLimiter = rateLimit({
+    windowMs: 5 * 60 * 1000,
+    max: 1500,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Chunk upload rate limit exceeded. Please wait a moment and resume.' },
   });
 
   app.use('/api', apiLimiter);
@@ -529,6 +624,8 @@ async function startServer(): Promise<void> {
       vapidConfigured: runtimeEnv.vapidConfigured,
       customTokenLinkingEnabled: runtimeEnv.customTokenLinkingEnabled,
       mediaSigningMode: runtimeEnv.mediaSigningMode,
+      maxMediaUploadBytes: runtimeEnv.maxMediaUploadBytes,
+      chunkSizeBytes: CHUNK_SIZE_BYTES,
     });
   });
 
@@ -670,7 +767,7 @@ async function startServer(): Promise<void> {
             rawMsg === 'File too large'
               ? isAvatar
                 ? 'Profile photo exceeds the 5 MB maximum size limit.'
-                : 'File exceeds the 25 MB maximum size limit.'
+                : `File exceeds the ${MAX_MEDIA_UPLOAD_MB} MB server upload limit.`
               : rawMsg;
           res.status(400).json({ error: friendly, source: 'storage' });
           return;
@@ -689,7 +786,7 @@ async function startServer(): Promise<void> {
             mediaUrl,
             mediaName: req.file.originalname.slice(0, 255),
             mediaSize: req.file.size,
-            mediaMime: req.file.mimetype.split(';')[0].trim(),
+            mediaMime: (req.file.mimetype || 'image/jpeg').split(';')[0].trim(),
           });
           return;
         }
@@ -699,9 +796,232 @@ async function startServer(): Promise<void> {
           mediaUrl,
           mediaName: req.file.originalname.slice(0, 255),
           mediaSize: req.file.size,
-          mediaMime: req.file.mimetype.split(';')[0].trim(),
+          mediaMime: (req.file.mimetype || 'application/octet-stream').split(';')[0].trim(),
         });
       });
+    }
+  );
+
+  // Chunked & resumable upload session endpoints for large files (no 25MB limit)
+  app.post(
+    '/api/media/upload/init',
+    uploadLimiter,
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      pruneStaleChunkUploads();
+      const { filename, mimeType, totalSize, totalChunks } = req.body || {};
+      const cleanName = typeof filename === 'string' && filename.trim() ? filename.trim().slice(0, 255) : 'attachment';
+      const baseMime =
+        typeof mimeType === 'string' && mimeType.trim()
+          ? mimeType.split(';')[0].trim().toLowerCase()
+          : 'application/octet-stream';
+
+      if (!isAllowedChatMime(baseMime)) {
+        res.status(400).json({ error: `Unsupported file type: ${baseMime}`, source: 'storage' });
+        return;
+      }
+      if (typeof totalSize !== 'number' || !Number.isFinite(totalSize) || totalSize <= 0) {
+        res.status(400).json({ error: 'Invalid file size.', source: 'storage' });
+        return;
+      }
+      if (totalSize > MAX_MEDIA_UPLOAD_BYTES) {
+        res.status(400).json({
+          error: `File exceeds the ${MAX_MEDIA_UPLOAD_MB} MB server upload limit.`,
+          source: 'storage',
+        });
+        return;
+      }
+      if (
+        typeof totalChunks !== 'number' ||
+        !Number.isInteger(totalChunks) ||
+        totalChunks < 1 ||
+        totalChunks > 2048
+      ) {
+        res.status(400).json({ error: 'Invalid chunk count.', source: 'storage' });
+        return;
+      }
+
+      const uploadId = crypto.randomUUID();
+      const sessionDir = path.resolve(CHUNKS_ROOT_DIR, uploadId);
+      fs.mkdirSync(sessionDir, { recursive: true });
+      const meta: ChunkUploadMeta = {
+        uploadId,
+        uid: req.authUid!,
+        filename: cleanName,
+        mimeType: baseMime,
+        totalSize,
+        totalChunks,
+        chunkSize: CHUNK_SIZE_BYTES,
+        createdAtMs: Date.now(),
+      };
+      fs.writeFileSync(path.join(sessionDir, 'meta.json'), JSON.stringify(meta), 'utf-8');
+      res.status(201).json({
+        uploadId,
+        chunkSize: CHUNK_SIZE_BYTES,
+        maxBytes: MAX_MEDIA_UPLOAD_BYTES,
+      });
+    }
+  );
+
+  app.get(
+    '/api/media/upload/status/:uploadId',
+    chunkUploadLimiter,
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uploadId = String(req.params.uploadId || '').trim();
+      if (!/^[a-f0-9-]{8,64}$/i.test(uploadId)) {
+        res.status(400).json({ error: 'Invalid uploadId.', source: 'storage' });
+        return;
+      }
+      const sessionDir = path.resolve(CHUNKS_ROOT_DIR, uploadId);
+      const metaPath = path.join(sessionDir, 'meta.json');
+      if (!fs.existsSync(metaPath)) {
+        res.status(404).json({ error: 'Upload session not found or expired.', source: 'storage' });
+        return;
+      }
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8')) as ChunkUploadMeta;
+      if (meta.uid !== req.authUid) {
+        res.status(403).json({ error: 'Forbidden upload session access.', source: 'storage' });
+        return;
+      }
+      const receivedChunks: number[] = [];
+      for (let i = 0; i < meta.totalChunks; i += 1) {
+        const partPath = path.join(sessionDir, `part_${i}`);
+        if (fs.existsSync(partPath) && fs.statSync(partPath).size > 0) {
+          receivedChunks.push(i);
+        }
+      }
+      res.json({
+        uploadId,
+        totalChunks: meta.totalChunks,
+        receivedChunks,
+        totalSize: meta.totalSize,
+        chunkSize: meta.chunkSize,
+      });
+    }
+  );
+
+  app.put(
+    '/api/media/upload/chunk/:uploadId/:chunkIndex',
+    chunkUploadLimiter,
+    requireFirebaseAuth,
+    express.raw({ type: '*/*', limit: '6mb' }),
+    (req: AuthenticatedRequest, res: Response) => {
+      const uploadId = String(req.params.uploadId || '').trim();
+      const chunkIndex = Number(req.params.chunkIndex);
+      if (!/^[a-f0-9-]{8,64}$/i.test(uploadId)) {
+        res.status(400).json({ error: 'Invalid uploadId.', source: 'storage' });
+        return;
+      }
+      const sessionDir = path.resolve(CHUNKS_ROOT_DIR, uploadId);
+      const metaPath = path.join(sessionDir, 'meta.json');
+      if (!fs.existsSync(metaPath)) {
+        res.status(404).json({ error: 'Upload session not found or expired.', source: 'storage' });
+        return;
+      }
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8')) as ChunkUploadMeta;
+      if (meta.uid !== req.authUid) {
+        res.status(403).json({ error: 'Forbidden upload session access.', source: 'storage' });
+        return;
+      }
+      if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= meta.totalChunks) {
+        res.status(400).json({ error: 'Invalid chunk index.', source: 'storage' });
+        return;
+      }
+      if (!Buffer.isBuffer(req.body) || req.body.length <= 0 || req.body.length > CHUNK_SIZE_BYTES + 1024) {
+        res.status(400).json({ error: 'Invalid chunk payload size.', source: 'storage' });
+        return;
+      }
+      const tmpPath = path.join(sessionDir, `part_${chunkIndex}.tmp`);
+      const partPath = path.join(sessionDir, `part_${chunkIndex}`);
+      fs.writeFileSync(tmpPath, req.body);
+      fs.renameSync(tmpPath, partPath);
+      res.json({ ok: true, chunkIndex, receivedBytes: req.body.length });
+    }
+  );
+
+  app.post(
+    '/api/media/upload/complete/:uploadId',
+    uploadLimiter,
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const uploadId = String(req.params.uploadId || '').trim();
+      if (!/^[a-f0-9-]{8,64}$/i.test(uploadId)) {
+        res.status(400).json({ error: 'Invalid uploadId.', source: 'storage' });
+        return;
+      }
+      const sessionDir = path.resolve(CHUNKS_ROOT_DIR, uploadId);
+      const metaPath = path.join(sessionDir, 'meta.json');
+      if (!fs.existsSync(metaPath)) {
+        res.status(404).json({ error: 'Upload session not found or expired.', source: 'storage' });
+        return;
+      }
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8')) as ChunkUploadMeta;
+      if (meta.uid !== req.authUid) {
+        res.status(403).json({ error: 'Forbidden upload session access.', source: 'storage' });
+        return;
+      }
+      for (let i = 0; i < meta.totalChunks; i += 1) {
+        if (!fs.existsSync(path.join(sessionDir, `part_${i}`))) {
+          res.status(400).json({ error: `Missing chunk ${i} of ${meta.totalChunks}.`, source: 'storage' });
+          return;
+        }
+      }
+
+      const ext = path.extname(meta.filename).toLowerCase().replace(/[^a-z0-9.]/g, '');
+      const finalFilename = `${Date.now()}-${crypto.randomUUID()}${ext}`;
+      const finalPath = path.resolve(UPLOADS_DIR, finalFilename);
+
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const outStream = fs.createWriteStream(finalPath);
+          outStream.on('error', reject);
+          outStream.on('finish', () => resolve());
+
+          const writeNext = (idx: number) => {
+            if (idx >= meta.totalChunks) {
+              outStream.end();
+              return;
+            }
+            const partPath = path.join(sessionDir, `part_${idx}`);
+            const inStream = fs.createReadStream(partPath);
+            inStream.on('error', reject);
+            inStream.on('end', () => writeNext(idx + 1));
+            inStream.pipe(outStream, { end: false });
+          };
+          writeNext(0);
+        });
+
+        const finalStat = fs.statSync(finalPath);
+        if (
+          finalStat.size <= 0 ||
+          finalStat.size > MAX_MEDIA_UPLOAD_BYTES ||
+          finalStat.size !== meta.totalSize
+        ) {
+          fs.rmSync(finalPath, { force: true });
+          res.status(400).json({
+            error: `Assembled file size mismatch (${finalStat.size} vs expected ${meta.totalSize}).`,
+            source: 'storage',
+          });
+          return;
+        }
+        fs.rmSync(sessionDir, { recursive: true, force: true });
+
+        const sig = signMediaFilename(finalFilename);
+        const mediaUrl = `/api/media/${encodeURIComponent(finalFilename)}?sig=${sig}`;
+        res.status(201).json({
+          mediaUrl,
+          mediaName: meta.filename.slice(0, 255),
+          mediaSize: finalStat.size,
+          mediaMime: meta.mimeType,
+        });
+      } catch (err) {
+        fs.rmSync(finalPath, { force: true });
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Failed to assemble uploaded file.',
+          source: 'storage',
+        });
+      }
     }
   );
 
@@ -713,6 +1033,7 @@ async function startServer(): Promise<void> {
       !uid ||
       !/^[a-zA-Z0-9_-]+$/.test(uid) ||
       !filename ||
+      filename.startsWith('.') ||
       !/^[a-zA-Z0-9._-]+$/.test(filename)
     ) {
       res.status(400).json({ error: 'Invalid avatar path.', source: 'storage' });
@@ -752,13 +1073,15 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
     res.sendFile(resolvedPath);
   });
 
-  // Secure media serving with HMAC signature or Bearer verification + path confinement
+  // Secure media serving with HMAC signature or Bearer verification + path confinement + HTTP Range support
   app.get('/api/media/:filename', async (req: Request, res: Response) => {
     const filename = path.basename(String(req.params.filename || ''));
-    if (!filename || !/^[a-zA-Z0-9._-]+$/.test(filename)) {
+    if (!filename || filename.startsWith('.') || !/^[a-zA-Z0-9._-]+$/.test(filename)) {
       res.status(400).json({ error: 'Invalid filename.' });
       return;
     }
@@ -794,6 +1117,9 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Accept-Ranges', 'bytes');
+
     if (req.query.download === '1') {
       res.download(resolvedPath, filename);
       return;
@@ -805,7 +1131,7 @@ async function startServer(): Promise<void> {
   // Delete ephemeral / View Once media file after consumption or message deletion
   app.delete('/api/media/:filename', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
     const filename = path.basename(String(req.params.filename || ''));
-    if (!filename || !/^[a-zA-Z0-9._-]+$/.test(filename)) {
+    if (!filename || filename.startsWith('.') || !/^[a-zA-Z0-9._-]+$/.test(filename)) {
       res.status(400).json({ error: 'Invalid filename.' });
       return;
     }
@@ -1372,9 +1698,24 @@ async function startServer(): Promise<void> {
     let boundSessionId = '';
     const authTimeout = setTimeout(() => {
       if (!authedUid) {
+        try {
+          ws.send(
+            JSON.stringify({
+              type: 'auth:error',
+              code: 4001,
+              message: 'WebSocket authentication timed out.',
+            })
+          );
+        } catch {
+          // ignore
+        }
         ws.close(4001, 'Authentication timeout');
       }
     }, 8000);
+
+    ws.on('error', (err) => {
+      console.warn('[WS socket error]', err instanceof Error ? err.message : String(err));
+    });
 
     ws.on('pong', () => {
       if (!authedUid || !boundSessionId) return;
@@ -1393,6 +1734,15 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      if (data.type === 'ping') {
+        try {
+          ws.send(JSON.stringify({ type: 'pong', serverNowMs: Date.now() }));
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
       if (data.type === 'auth' && typeof data.token === 'string') {
         try {
           const decoded = await adminAuth.verifyIdToken(data.token);
@@ -1400,6 +1750,17 @@ async function startServer(): Promise<void> {
             decoded.email_verified === true ||
             decoded.firebase?.sign_in_provider === 'phone';
           if (!isVerified) {
+            try {
+              ws.send(
+                JSON.stringify({
+                  type: 'auth:error',
+                  code: 4003,
+                  message: 'Account email or phone verification is required.',
+                })
+              );
+            } catch {
+              // ignore
+            }
             ws.close(4003, 'Identity not verified');
             return;
           }
@@ -1462,7 +1823,20 @@ async function startServer(): Promise<void> {
             })
           );
           broadcastPresence(authedUid);
-        } catch {
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : String(err);
+          console.warn('[WS auth rejected]', reason);
+          try {
+            ws.send(
+              JSON.stringify({
+                type: 'auth:error',
+                code: 4002,
+                message: 'Authentication token rejected or expired.',
+              })
+            );
+          } catch {
+            // ignore
+          }
           ws.close(4002, 'Invalid token');
         }
         return;

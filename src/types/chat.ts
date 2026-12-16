@@ -1,9 +1,15 @@
 export type Language = 'en' | 'ur';
 export type ThemeMode = 'light' | 'dark';
-export type MainTab = 'chats' | 'online' | 'nearby' | 'updates' | 'calls' | 'contacts' | 'settings';
+export type MainTab = 'chats' | 'online' | 'nearby' | 'updates' | 'calls' | 'contacts' | 'videos' | 'photos' | 'settings';
 export type PrivacyScope = 'everyone' | 'contacts' | 'nobody';
 export type StatusPrivacyMode = 'contacts' | 'except' | 'only' | 'everyone';
-export type PresenceConnectionState = 'disconnected' | 'connecting' | 'reconnecting' | 'connected';
+export type PresenceConnectionState =
+  | 'disconnected'
+  | 'connecting'
+  | 'reconnecting'
+  | 'connected'
+  | 'unavailable'
+  | 'auth_error';
 export type UserPresenceActivity = 'active' | 'online' | 'connecting' | 'offline';
 
 export interface UserPresenceSnapshot {
@@ -50,6 +56,8 @@ export interface UserPrivateInfo {
   authMethod: 'email' | 'phone' | 'google';
   pinHash?: string;
   biometricEnabled?: boolean;
+  biometricCredentialId?: string;
+  autoLockTimeoutMs?: number;
   notifyMessages: boolean;
   notifyCalls: boolean;
   notifyGroups: boolean;
@@ -90,6 +98,7 @@ export interface InboxEntry {
   pinned: boolean;
   archived: boolean;
   locked?: boolean;
+  clearedBeforeMs?: number;
   mutedUntil: number;
   updatedAt: unknown;
 }
@@ -152,6 +161,7 @@ export interface ChatMessage {
   reactionEntries: string[];
   createdAt: unknown;
   updatedAt: unknown;
+  pendingSync?: boolean;
 }
 
 export interface StatusUpdate {

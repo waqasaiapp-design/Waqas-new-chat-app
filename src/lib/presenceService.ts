@@ -201,6 +201,10 @@ class UnifiedPresenceService {
     return wsClient.refreshPresence();
   }
 
+  public notifyAuthReady(): void {
+    wsClient.notifyAuthReady();
+  }
+
   public subscribe(cb: PresenceSubscriber): () => void {
     this.subscribers.add(cb);
     return () => {
@@ -213,6 +217,13 @@ class UnifiedPresenceService {
       return 'connected';
     }
     return wsClient.getConnectionState();
+  }
+
+  public getConnectionError(): string {
+    if (hasRtdbConfigured && this.rtdbConnected) {
+      return '';
+    }
+    return wsClient.getConnectionError();
   }
 
   public getServerNowMs(): number {

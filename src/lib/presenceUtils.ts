@@ -147,15 +147,10 @@ export function resolveVisiblePresence(params: {
     targetAllowsViewerAsContact,
   });
 
-  // Never trust stale Firestore `isOnline` flag when real-time snapshot says offline;
-  // only real-time presence connections determine live Online / Currently Active state.
-  const isLiveOnline = Boolean(realtimePresence?.online && realtimePresence.sessionCount > 0);
-  const rawActivity: UserPresenceActivity = isLiveOnline
-    ? realtimePresence?.activity === 'active'
-      ? 'active'
-      : 'online'
-    : 'offline';
-
+  // Prefer authoritative real-time presence (WebSocket / RTDB).
+  // When no real-time snapshot has arrived yet (e.g. initial load or WS unavailable),
+  // fall back to a strictly bounded (3 min) Firestore lastSeen freshness check so contacts
+  // never stay stuck on "Connecting..." or show stale "Online" flags.
   const firestoreLastSeenMs = toTimestampMillis(targetProfile.lastSeen);
   const rtLastSeenMs = realtimePresence?.lastSeenMs ?? null;
   const latestLastSeenMs =
@@ -163,21 +158,41 @@ export function resolveVisiblePresence(params: {
       ? Math.max(rtLastSeenMs, firestoreLastSeenMs)
       : rtLastSeenMs ?? firestoreLastSeenMs;
 
-  if (!isSelf && (viewerConnectionState === 'connecting' || viewerConnectionState === 'reconnecting') && !realtimePresence) {
+  const isRealtimeOnline = Boolean(realtimePresence?.online && realtimePresence.sessionCount > 0);
+  const isBoundedFirestoreOnline = Boolean(
+    !realtimePresence &&
+      targetProfile.isOnline === true &&
+      firestoreLastSeenMs !== null &&
+      nowMs - firestoreLastSeenMs <= 3 * 60 * 1000
+  );
+  const isEffectiveOnline = isRealtimeOnline || isBoundedFirestoreOnline;
+  const rawActivity: UserPresenceActivity = isRealtimeOnline
+    ? realtimePresence?.activity === 'active'
+      ? 'active'
+      : 'online'
+    : isBoundedFirestoreOnline
+      ? 'online'
+      : 'offline';
+
+  if (
+    !isSelf &&
+    viewerConnectionState === 'connecting' &&
+    !realtimePresence &&
+    !isBoundedFirestoreOnline &&
+    !latestLastSeenMs &&
+    (typeof navigator === 'undefined' || navigator.onLine)
+  ) {
     return {
       showOnlineIndicator: false,
       activity: 'connecting',
       statusLabel: t(language, 'connectingStatus'),
-      lastSeenMs: canSeeLastSeen ? latestLastSeenMs : null,
-      lastSeenText:
-        canSeeLastSeen && latestLastSeenMs
-          ? formatLastSeenTimestamp(latestLastSeenMs, language, nowMs)
-          : null,
+      lastSeenMs: null,
+      lastSeenText: null,
       sortBucket: 2,
     };
   }
 
-  if (canSeeOnline && isLiveOnline) {
+  if (canSeeOnline && isEffectiveOnline) {
     const label =
       rawActivity === 'active'
         ? t(language, 'currentlyActive')

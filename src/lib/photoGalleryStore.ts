@@ -1,0 +1,626 @@
+import { listNearbyMessages } from './nearbyStore';
+import { loadCachedInbox, loadCachedMessages } from './offlineStore';
+import { getExtensionFromName } from './videoCodecUtils';
+import { PhotoLibraryItem } from '../types/photoGallery';
+
+export const ACCEPTED_IMAGE_EXTENSIONS = [
+  'jpg',
+  'jpeg',
+  'png',
+  'webp',
+  'gif',
+  'heic',
+  'heif',
+  'avif',
+  'bmp',
+];
+
+export const IMAGE_PICKER_ACCEPT =
+  'image/*,.jpg,.jpeg,.png,.webp,.gif,.heic,.heif,.avif,.bmp';
+
+export const MEDIA_PICKER_ACCEPT = `${IMAGE_PICKER_ACCEPT},video/*,.mp4,.mkv,.avi,.mov,.webm,.3gp,.m4v,.ts,.mts,.m2ts,.ogv,.flv,.wmv`;
+
+const DB_NAME = 'waqas-photo-gallery-db';
+const DB_VERSION = 1;
+const STORE_PHOTOS = 'photos';
+const STORE_HANDLES = 'handles';
+const STORE_BLOBS = 'blobs';
+
+let dbPromise: Promise<IDBDatabase> | null = null;
+const sessionPhotoRegistry = new Map<string, File | Blob>();
+
+export function isLikelyImageFile(fileName: string, mimeType?: string): boolean {
+  const mime = (mimeType || '').toLowerCase();
+  if (mime.startsWith('image/')) {
+    return !mime.includes('svg');
+  }
+  const ext = getExtensionFromName(fileName);
+  return ACCEPTED_IMAGE_EXTENSIONS.includes(ext);
+}
+
+function openPhotoDb(): Promise<IDBDatabase> {
+  if (typeof indexedDB === 'undefined') {
+    return Promise.reject(new Error('IndexedDB is unavailable in this browser.'));
+  }
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(STORE_PHOTOS)) {
+        const s = db.createObjectStore(STORE_PHOTOS, { keyPath: 'id' });
+        s.createIndex('takenAtMs', 'takenAtMs', { unique: false });
+        s.createIndex('addedAtMs', 'addedAtMs', { unique: false });
+      }
+      if (!db.objectStoreNames.contains(STORE_HANDLES)) {
+        db.createObjectStore(STORE_HANDLES);
+      }
+      if (!db.objectStoreNames.contains(STORE_BLOBS)) {
+        db.createObjectStore(STORE_BLOBS);
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  return dbPromise;
+}
+
+export async function listLibraryPhotos(): Promise<PhotoLibraryItem[]> {
+  try {
+    const db = await openPhotoDb();
+    return await new Promise<PhotoLibraryItem[]>((resolve) => {
+      const tx = db.transaction(STORE_PHOTOS, 'readonly');
+      const req = tx.objectStore(STORE_PHOTOS).getAll();
+      req.onsuccess = () => {
+        const list = (req.result as PhotoLibraryItem[]) || [];
+        resolve(list.sort((a, b) => (b.takenAtMs || b.addedAtMs) - (a.takenAtMs || a.addedAtMs)));
+      };
+      req.onerror = () => resolve([]);
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function saveLibraryPhoto(item: PhotoLibraryItem): Promise<void> {
+  const db = await openPhotoDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE_PHOTOS, 'readwrite');
+    const req = tx.objectStore(STORE_PHOTOS).put(item);
+    req.onsuccess = () => resolve();
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function savePhotoFileHandle(id: string, handle: FileSystemFileHandle): Promise<void> {
+  const db = await openPhotoDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE_HANDLES, 'readwrite');
+    const req = tx.objectStore(STORE_HANDLES).put(handle, id);
+    req.onsuccess = () => resolve();
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function getPhotoFileHandle(id: string): Promise<FileSystemFileHandle | null> {
+  try {
+    const db = await openPhotoDb();
+    return await new Promise((resolve) => {
+      const tx = db.transaction(STORE_HANDLES, 'readonly');
+      const req = tx.objectStore(STORE_HANDLES).get(id);
+      req.onsuccess = () => resolve((req.result as FileSystemFileHandle) || null);
+      req.onerror = () => resolve(null);
+    });
+  } catch {
+    return null;
+  }
+}
+
+async function savePhotoBlob(id: string, blob: Blob): Promise<void> {
+  const db = await openPhotoDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE_BLOBS, 'readwrite');
+    const req = tx.objectStore(STORE_BLOBS).put(blob, id);
+    req.onsuccess = () => resolve();
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function getPhotoBlob(id: string): Promise<Blob | null> {
+  try {
+    const db = await openPhotoDb();
+    return await new Promise((resolve) => {
+      const tx = db.transaction(STORE_BLOBS, 'readonly');
+      const req = tx.objectStore(STORE_BLOBS).get(id);
+      req.onsuccess = () => resolve((req.result as Blob) || null);
+      req.onerror = () => resolve(null);
+    });
+  } catch {
+    return null;
+  }
+}
+
+export function registerSessionPhotoFile(id: string, file: File | Blob): void {
+  sessionPhotoRegistry.set(id, file);
+}
+
+export async function probeImageMetadataAndThumbnail(
+  source: File | Blob | string
+): Promise<{ width: number; height: number; thumbnailDataUrl: string }> {
+  if (typeof document === 'undefined') {
+    return { width: 0, height: 0, thumbnailDataUrl: '' };
+  }
+
+  const isObjUrl = typeof source !== 'string';
+  const srcUrl = isObjUrl ? URL.createObjectURL(source) : source;
+
+  try {
+    return await new Promise((resolve) => {
+      let settled = false;
+      const img = new Image();
+      if (!isObjUrl && srcUrl.startsWith('http')) {
+        img.crossOrigin = 'anonymous';
+      }
+
+      const finish = (res: { width: number; height: number; thumbnailDataUrl: string }) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        if (isObjUrl) {
+          URL.revokeObjectURL(srcUrl);
+        }
+        resolve(res);
+      };
+
+      const timer = window.setTimeout(() => {
+        finish({ width: 0, height: 0, thumbnailDataUrl: '' });
+      }, 3500);
+
+      img.onload = () => {
+        const w = img.naturalWidth || 0;
+        const h = img.naturalHeight || 0;
+        let thumbnailDataUrl = '';
+        try {
+          if (w > 0 && h > 0) {
+            const maxDim = 360;
+            const scale = Math.min(1, maxDim / Math.max(w, h));
+            const canvas = document.createElement('canvas');
+            canvas.width = Math.max(1, Math.round(w * scale));
+            canvas.height = Math.max(1, Math.round(h * scale));
+            const ctx = canvas.getContext('2d');
+            if (ctx) {
+              ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+              thumbnailDataUrl = canvas.toDataURL('image/jpeg', 0.78);
+            }
+          }
+        } catch {
+          thumbnailDataUrl = '';
+        }
+        finish({ width: w, height: h, thumbnailDataUrl });
+      };
+
+      img.onerror = () => {
+        finish({ width: 0, height: 0, thumbnailDataUrl: '' });
+      };
+
+      img.src = srcUrl;
+    });
+  } catch {
+    if (isObjUrl) URL.revokeObjectURL(srcUrl);
+    return { width: 0, height: 0, thumbnailDataUrl: '' };
+  }
+}
+
+export async function importPhotoFiles(params: {
+  files: File[];
+  folderNames?: string[];
+  handles?: Array<FileSystemFileHandle | undefined>;
+  origin?: PhotoLibraryItem['origin'];
+  rootFolderId?: string;
+  onProgress?: (done: number, total: number) => void;
+}): Promise<{ added: PhotoLibraryItem[]; skippedCount: number; activeIds: Set<string> }> {
+  const existing = await listLibraryPhotos();
+  const added: PhotoLibraryItem[] = [];
+  const activeIds = new Set<string>();
+  let skippedCount = 0;
+
+  for (let i = 0; i < params.files.length; i += 1) {
+    const file = params.files[i];
+    if (!isLikelyImageFile(file.name, file.type)) {
+      skippedCount += 1;
+      params.onProgress?.(i + 1, params.files.length);
+      continue;
+    }
+
+    const folderName =
+      params.folderNames?.[i] ||
+      ((file as File & { webkitRelativePath?: string }).webkitRelativePath
+        ? (file as File & { webkitRelativePath?: string }).webkitRelativePath!
+            .split('/')
+            .slice(0, -1)
+            .join('/') || 'Device Photos'
+        : 'Camera / Selected');
+
+    const duplicate = existing.find(
+      (item) =>
+        item.fileName === file.name &&
+        item.sizeBytes === file.size &&
+        item.folderName === folderName
+    );
+
+    const id =
+      duplicate?.id || `pho_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+    activeIds.add(id);
+
+    registerSessionPhotoFile(id, file);
+
+    const handle = params.handles?.[i];
+    if (handle) {
+      await savePhotoFileHandle(id, handle).catch(() => {});
+    }
+
+    const canReuseMeta = Boolean(
+      duplicate && duplicate.width > 0 && duplicate.thumbnailDataUrl
+    );
+    const probe = canReuseMeta
+      ? {
+          width: duplicate!.width,
+          height: duplicate!.height,
+          thumbnailDataUrl: duplicate!.thumbnailDataUrl,
+        }
+      : await probeImageMetadataAndThumbnail(file);
+
+    const ext = getExtensionFromName(file.name);
+    const titleWithoutExt = file.name.replace(/\.[^.]+$/, '') || file.name;
+    const takenAtMs =
+      file.lastModified && file.lastModified > 0
+        ? file.lastModified
+        : duplicate?.takenAtMs || Date.now();
+
+    const entry: PhotoLibraryItem = {
+      id,
+      title: duplicate?.title || titleWithoutExt,
+      fileName: file.name,
+      folderName: duplicate?.folderName || folderName,
+      origin: params.origin || duplicate?.origin || (handle ? 'folder-handle' : 'local-file'),
+      sizeBytes: file.size,
+      width: probe.width || duplicate?.width || 0,
+      height: probe.height || duplicate?.height || 0,
+      mimeType: file.type || (ext ? `image/${ext === 'jpg' ? 'jpeg' : ext}` : 'image/jpeg'),
+      extension: ext,
+      thumbnailDataUrl: probe.thumbnailDataUrl || duplicate?.thumbnailDataUrl || '',
+      takenAtMs,
+      addedAtMs: duplicate?.addedAtMs || Date.now(),
+      isFavorite: duplicate?.isFavorite || false,
+      hasStoredHandle: Boolean(handle) || duplicate?.hasStoredHandle,
+      hasStoredBlob: duplicate?.hasStoredBlob,
+      rootFolderId: params.rootFolderId || duplicate?.rootFolderId,
+    };
+
+    await saveLibraryPhoto(entry);
+    if (!duplicate) {
+      added.push(entry);
+    }
+    params.onProgress?.(i + 1, params.files.length);
+  }
+
+  return { added, skippedCount, activeIds };
+}
+
+export async function pruneMissingPhotosForRoot(
+  rootFolderId: string,
+  presentIds: Set<string>
+): Promise<number> {
+  const existing = await listLibraryPhotos();
+  const stale = existing.filter(
+    (p) => p.rootFolderId === rootFolderId && !presentIds.has(p.id)
+  );
+  if (stale.length === 0) return 0;
+
+  const db = await openPhotoDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction([STORE_PHOTOS, STORE_HANDLES, STORE_BLOBS], 'readwrite');
+    for (const item of stale) {
+      sessionPhotoRegistry.delete(item.id);
+      tx.objectStore(STORE_PHOTOS).delete(item.id);
+      tx.objectStore(STORE_HANDLES).delete(item.id);
+      tx.objectStore(STORE_BLOBS).delete(item.id);
+    }
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+  return stale.length;
+}
+
+export async function syncExternalAppPhotos(myUid?: string | null): Promise<number> {
+  const existing = await listLibraryPhotos();
+  let newlyAdded = 0;
+
+  try {
+    const nearbyMsgs = await listNearbyMessages();
+    for (const msg of nearbyMsgs) {
+      if (!msg.mediaDataUrl) continue;
+      const name = msg.mediaName || `waqas_share_${msg.id}.jpg`;
+      const mime = msg.mediaMime || '';
+      if (!isLikelyImageFile(name, mime)) continue;
+
+      if (existing.some((p) => p.nearbyMessageId === msg.id)) continue;
+
+      const entry: PhotoLibraryItem = {
+        id: `share_img_${msg.id}`,
+        title: name.replace(/\.[^.]+$/, '') || 'WAQAS Share Photo',
+        fileName: name,
+        folderName: 'WAQAS SHARE',
+        origin: 'waqas-share',
+        sizeBytes: msg.mediaSize || 0,
+        width: 0,
+        height: 0,
+        mimeType: mime || 'image/jpeg',
+        extension: getExtensionFromName(name) || 'jpg',
+        thumbnailDataUrl: msg.mediaDataUrl.startsWith('data:image/') ? msg.mediaDataUrl : '',
+        takenAtMs: msg.timestamp || Date.now(),
+        addedAtMs: msg.timestamp || Date.now(),
+        isFavorite: false,
+        nearbyMessageId: msg.id,
+        remoteUrl: msg.mediaDataUrl,
+      };
+      await saveLibraryPhoto(entry);
+      existing.push(entry);
+      newlyAdded += 1;
+    }
+  } catch {
+    // ignore
+  }
+
+  if (myUid) {
+    try {
+      const inbox = await loadCachedInbox(myUid);
+      for (const conv of inbox) {
+        const msgs = await loadCachedMessages(conv.convId);
+        for (const m of msgs) {
+          if (!m.mediaUrl || m.deletedForEveryone || m.viewOnce) continue;
+          const fileName = m.mediaName || `chat_photo_${m.id}.jpg`;
+          const isImg =
+            m.type === 'image' || isLikelyImageFile(fileName, m.mediaMime || '');
+          if (!isImg) continue;
+
+          if (existing.some((p) => p.remoteUrl === m.mediaUrl || p.id === `chat_img_${m.id}`)) {
+            continue;
+          }
+          const isIncoming = m.senderId !== myUid;
+          const tsVal =
+            typeof (m.createdAt as { toMillis?: () => number })?.toMillis === 'function'
+              ? (m.createdAt as { toMillis: () => number }).toMillis()
+              : typeof m.createdAt === 'number'
+                ? m.createdAt
+                : Date.now();
+
+          const entry: PhotoLibraryItem = {
+            id: `chat_img_${m.id}`,
+            title: fileName.replace(/\.[^.]+$/, '') || 'Chat Photo',
+            fileName,
+            folderName: conv.title || (isIncoming ? 'Received Chats' : 'Sent Chats'),
+            origin: isIncoming ? 'waqas-share' : 'chat-download',
+            sizeBytes: m.mediaSize || 0,
+            width: 0,
+            height: 0,
+            mimeType: m.mediaMime || 'image/jpeg',
+            extension: getExtensionFromName(fileName) || 'jpg',
+            thumbnailDataUrl: '',
+            takenAtMs: tsVal,
+            addedAtMs: Date.now(),
+            isFavorite: false,
+            remoteUrl: m.mediaUrl,
+            sourceConvId: conv.convId,
+          };
+          await saveLibraryPhoto(entry);
+          existing.push(entry);
+          newlyAdded += 1;
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return newlyAdded;
+}
+
+export async function saveOfflinePhotoBlob(
+  item: PhotoLibraryItem,
+  blob: Blob
+): Promise<PhotoLibraryItem> {
+  registerSessionPhotoFile(item.id, blob);
+  let savedBlob = false;
+  if (blob.size > 0 && blob.size <= 35 * 1024 * 1024) {
+    await savePhotoBlob(item.id, blob).catch(() => {});
+    savedBlob = true;
+  }
+  const probe = await probeImageMetadataAndThumbnail(blob);
+  const updated: PhotoLibraryItem = {
+    ...item,
+    sizeBytes: blob.size || item.sizeBytes,
+    width: probe.width || item.width,
+    height: probe.height || item.height,
+    thumbnailDataUrl: probe.thumbnailDataUrl || item.thumbnailDataUrl,
+    hasStoredBlob: savedBlob || item.hasStoredBlob,
+  };
+  await saveLibraryPhoto(updated);
+  return updated;
+}
+
+export type ResolvedPlayablePhoto =
+  | {
+      ok: true;
+      url: string;
+      blob?: Blob;
+      revokeOnCleanup: boolean;
+      isOfflineReady: boolean;
+    }
+  | {
+      ok: false;
+      needsReselect?: boolean;
+      reason: string;
+    };
+
+export async function resolvePlayablePhotoSource(
+  item: PhotoLibraryItem
+): Promise<ResolvedPlayablePhoto> {
+  const memFile = sessionPhotoRegistry.get(item.id);
+  if (memFile) {
+    return {
+      ok: true,
+      url: URL.createObjectURL(memFile),
+      blob: memFile,
+      revokeOnCleanup: true,
+      isOfflineReady: true,
+    };
+  }
+
+  if (item.hasStoredHandle) {
+    const handle = await getPhotoFileHandle(item.id);
+    if (handle) {
+      try {
+        const permHandle = handle as FileSystemFileHandle & {
+          queryPermission?: (desc: { mode: 'read' | 'readwrite' }) => Promise<PermissionState>;
+          requestPermission?: (desc: { mode: 'read' | 'readwrite' }) => Promise<PermissionState>;
+        };
+        let state: PermissionState = 'granted';
+        if (permHandle.queryPermission) {
+          state = await permHandle.queryPermission({ mode: 'read' });
+        }
+        if (state !== 'granted' && permHandle.requestPermission) {
+          state = await permHandle.requestPermission({ mode: 'read' });
+        }
+        if (state === 'granted') {
+          const file = await handle.getFile();
+          sessionPhotoRegistry.set(item.id, file);
+          return {
+            ok: true,
+            url: URL.createObjectURL(file),
+            blob: file,
+            revokeOnCleanup: true,
+            isOfflineReady: true,
+          };
+        }
+        return {
+          ok: false,
+          needsReselect: true,
+          reason:
+            'Folder/file read permission expired after restart. Tap "Re-allow Folder Access" or relink.',
+        };
+      } catch {
+        // File might have been moved/deleted on disk
+      }
+    }
+  }
+
+  if (item.hasStoredBlob) {
+    const blob = await getPhotoBlob(item.id);
+    if (blob) {
+      sessionPhotoRegistry.set(item.id, blob);
+      return {
+        ok: true,
+        url: URL.createObjectURL(blob),
+        blob,
+        revokeOnCleanup: true,
+        isOfflineReady: true,
+      };
+    }
+  }
+
+  if (item.nearbyMessageId) {
+    const msgs = await listNearbyMessages();
+    const found = msgs.find((m) => m.id === item.nearbyMessageId);
+    if (found?.mediaDataUrl) {
+      return {
+        ok: true,
+        url: found.mediaDataUrl,
+        revokeOnCleanup: false,
+        isOfflineReady: true,
+      };
+    }
+  }
+
+  if (item.remoteUrl) {
+    if (item.remoteUrl.startsWith('data:') || item.remoteUrl.startsWith('blob:')) {
+      return {
+        ok: true,
+        url: item.remoteUrl,
+        revokeOnCleanup: false,
+        isOfflineReady: true,
+      };
+    }
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      return {
+        ok: false,
+        reason:
+          'This chat photo is not cached offline yet. Reconnect once or save it for offline viewing.',
+      };
+    }
+    return {
+      ok: true,
+      url: item.remoteUrl,
+      revokeOnCleanup: false,
+      isOfflineReady: false,
+    };
+  }
+
+  return {
+    ok: false,
+    needsReselect: true,
+    reason:
+      'Browser security cleared transient file access after reload. Grant Folder Access on Chromium/Android for persistent offline discovery.',
+  };
+}
+
+export async function toggleFavoritePhoto(photoId: string): Promise<boolean> {
+  const list = await listLibraryPhotos();
+  const target = list.find((p) => p.id === photoId);
+  if (!target) return false;
+  const next = !target.isFavorite;
+  await saveLibraryPhoto({ ...target, isFavorite: next });
+  return next;
+}
+
+export async function deletePhotoItem(
+  item: PhotoLibraryItem
+): Promise<{ deletedFromDisk: boolean; message: string }> {
+  let deletedFromDisk = false;
+  let message = 'Photo removed from PHOTO GALLERY.';
+
+  const handle = await getPhotoFileHandle(item.id);
+  if (handle) {
+    const removable = handle as FileSystemFileHandle & {
+      remove?: () => Promise<void>;
+      requestPermission?: (desc: { mode: 'read' | 'readwrite' }) => Promise<PermissionState>;
+    };
+    if (typeof removable.remove === 'function') {
+      try {
+        if (removable.requestPermission) {
+          const perm = await removable.requestPermission({ mode: 'readwrite' });
+          if (perm !== 'granted') throw new Error('Write permission denied');
+        }
+        await removable.remove();
+        deletedFromDisk = true;
+        message = `Deleted "${item.fileName}" from device storage and PHOTO GALLERY.`;
+      } catch {
+        message =
+          'Removed from PHOTO GALLERY (browser/OS restricted direct deletion from device storage).';
+      }
+    }
+  }
+
+  sessionPhotoRegistry.delete(item.id);
+  const db = await openPhotoDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction([STORE_PHOTOS, STORE_HANDLES, STORE_BLOBS], 'readwrite');
+    tx.objectStore(STORE_PHOTOS).delete(item.id);
+    tx.objectStore(STORE_HANDLES).delete(item.id);
+    tx.objectStore(STORE_BLOBS).delete(item.id);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+
+  return { deletedFromDisk, message };
+}

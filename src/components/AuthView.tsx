@@ -29,7 +29,12 @@ import {
   Sun,
 } from 'lucide-react';
 import { t } from '../i18n/translations';
-import { activeFirebaseProjectId, auth } from '../lib/firebase';
+import {
+  activeFirebaseProjectId,
+  auth,
+  isConnectivityOrOfflineError,
+  withTimeout,
+} from '../lib/firebase';
 import { Language, ThemeMode } from '../types/chat';
 import { LinkExistingAccountModal } from './LinkExistingAccountModal';
 import { OfflineIndicator, PWAInstallButton } from './PWAControls';
@@ -258,15 +263,34 @@ export const AuthView: React.FC<AuthViewProps> = ({
     setProviderHelpNeeded(null);
   };
 
+  const requireOnlineForAuth = (): boolean => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setErrorMsg(
+        'You are offline. Connect to the internet to sign in, verify your account, or register.'
+      );
+      return false;
+    }
+    return true;
+  };
+
   const handleGoogleSignIn = async () => {
     clearAlerts();
+    if (!requireOnlineForAuth()) return;
     setLoading(true);
     try {
       const provider = new GoogleAuthProvider();
       provider.setCustomParameters({ prompt: 'select_account' });
-      await signInWithPopup(auth, provider);
+      await withTimeout(
+        signInWithPopup(auth, provider),
+        30000,
+        'Google sign-in timed out. Check your internet connection and try again.'
+      );
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Google sign-in failed.';
+      const msg = isConnectivityOrOfflineError(err)
+        ? 'Network connection issue during Google sign-in. Please check your internet and retry.'
+        : err instanceof Error
+          ? err.message
+          : 'Google sign-in failed.';
       setErrorMsg(msg);
     } finally {
       setLoading(false);
@@ -276,6 +300,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     clearAlerts();
+    if (!requireOnlineForAuth()) return;
     const cleanEmail = email.trim().toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
       setErrorMsg('Please enter a valid email address.');
@@ -288,32 +313,40 @@ export const AuthView: React.FC<AuthViewProps> = ({
 
     setLoading(true);
     try {
-      const guardRes = await fetch('/api/auth/login-guard', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ identifier: cleanEmail }),
-      });
-      if (guardRes.status === 429) {
+      const guardRes = await withTimeout(
+        fetch('/api/auth/login-guard', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ identifier: cleanEmail }),
+        }),
+        6000,
+        'Server guard timed out.'
+      ).catch(() => null);
+      if (guardRes && guardRes.status === 429) {
         const guardData = await guardRes.json();
         setErrorMsg(guardData.error || 'Too many login attempts. Please wait.');
         return;
       }
 
-      const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
-      await fetch('/api/auth/login-guard', {
+      const cred = await withTimeout(
+        signInWithEmailAndPassword(auth, cleanEmail, password),
+        12000,
+        'Sign-in timed out. Check your internet connection and try again.'
+      );
+      fetch('/api/auth/login-guard', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ identifier: cleanEmail, success: true }),
-      });
+      }).catch(() => {});
 
       if (!cred.user.emailVerified) {
-        await sendEmailVerification(cred.user);
+        await withTimeout(sendEmailVerification(cred.user), 8000, 'Verification email request timed out.');
         setInfoMsg('Your email is not verified yet. A fresh verification link has been sent.');
         setTab('register-email');
         setEmailRegStep('verify-email');
       }
     } catch (err: unknown) {
-      await fetch('/api/auth/login-guard', {
+      fetch('/api/auth/login-guard', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ identifier: cleanEmail, failed: true }),
@@ -327,6 +360,8 @@ export const AuthView: React.FC<AuthViewProps> = ({
         setErrorMsg('Invalid email or WAQAS CHAT password.');
       } else if (code === 'auth/too-many-requests') {
         setErrorMsg('Too many failed attempts. Please wait before trying again or reset your password.');
+      } else if (isConnectivityOrOfflineError(err)) {
+        setErrorMsg('Network unavailable or too slow. Check your internet connection and retry.');
       } else {
         setErrorMsg(err instanceof Error ? err.message : 'Sign-in failed.');
       }
@@ -350,6 +385,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
   const handleEmailRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     clearAlerts();
+    if (!requireOnlineForAuth()) return;
     const cleanEmail = email.trim().toLowerCase();
     const strength = evaluatePasswordStrength(password);
     if (password.length < 8 || strength.score < 2) {
@@ -363,8 +399,12 @@ export const AuthView: React.FC<AuthViewProps> = ({
 
     setLoading(true);
     try {
-      const cred = await createUserWithEmailAndPassword(auth, cleanEmail, password);
-      await sendEmailVerification(cred.user);
+      const cred = await withTimeout(
+        createUserWithEmailAndPassword(auth, cleanEmail, password),
+        12000,
+        'Account creation timed out. Check your internet connection.'
+      );
+      await withTimeout(sendEmailVerification(cred.user), 8000, 'Verification email request timed out.');
       setEmailRegStep('verify-email');
       setResendCooldown(60);
       setInfoMsg(`Verification link sent to ${cleanEmail}. Verify your email to activate your WAQAS CHAT account.`);
@@ -375,6 +415,8 @@ export const AuthView: React.FC<AuthViewProps> = ({
       } else if (code === 'auth/operation-not-allowed') {
         setProviderHelpNeeded('email');
         setErrorMsg('Email/Password sign-in provider must be enabled in Firebase Console.');
+      } else if (isConnectivityOrOfflineError(err)) {
+        setErrorMsg('Network unavailable or too slow. Check your internet connection and retry.');
       } else {
         setErrorMsg(err instanceof Error ? err.message : 'Registration failed.');
       }
@@ -386,9 +428,10 @@ export const AuthView: React.FC<AuthViewProps> = ({
   const handleResendVerification = async () => {
     if (!auth.currentUser || resendCooldown > 0) return;
     clearAlerts();
+    if (!requireOnlineForAuth()) return;
     setLoading(true);
     try {
-      await sendEmailVerification(auth.currentUser);
+      await withTimeout(sendEmailVerification(auth.currentUser), 8000, 'Resend verification timed out.');
       setResendCooldown(60);
       setInfoMsg('Verification email resent. Check your inbox and spam folder.');
     } catch (err: unknown) {
@@ -401,6 +444,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
   const submitPasswordResetRequest = async (rawEmail: string) => {
     if (sendingResetRef.current || loading) return;
     clearAlerts();
+    if (!requireOnlineForAuth()) return;
 
     const cleanEmail = rawEmail.trim().toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
@@ -420,12 +464,16 @@ export const AuthView: React.FC<AuthViewProps> = ({
     setLoading(true);
     try {
       // Server-side cooldown & abuse protection (never reveals account existence)
-      const guardRes = await fetch('/api/auth/password-reset-guard', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: cleanEmail, commit: false }),
-      });
-      if (guardRes.status === 429) {
+      const guardRes = await withTimeout(
+        fetch('/api/auth/password-reset-guard', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: cleanEmail, commit: false }),
+        }),
+        6000,
+        'Reset guard timed out.'
+      ).catch(() => null);
+      if (guardRes && guardRes.status === 429) {
         const guardData = await guardRes.json().catch(() => ({}));
         if (typeof guardData.waitSec === 'number' && guardData.waitSec > 0) {
           setResetCooldown(guardData.waitSec);
@@ -527,6 +575,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
     e.preventDefault();
     if (sendingOtpRef.current || loading) return;
     clearAlerts();
+    if (!requireOnlineForAuth()) return;
     const digits = phoneNumber.replace(/[^0-9]/g, '');
     if (digits.length < 7 || digits.length > 14) {
       setErrorMsg('Enter a valid mobile number without spaces.');
@@ -537,8 +586,16 @@ export const AuthView: React.FC<AuthViewProps> = ({
     sendingOtpRef.current = true;
     setLoading(true);
     try {
-      const verifier = await ensureRecaptchaVerifier();
-      const result = await signInWithPhoneNumber(auth, e164, verifier);
+      const verifier = await withTimeout(
+        ensureRecaptchaVerifier(),
+        10000,
+        'Security verification timed out. Check your connection and retry.'
+      );
+      const result = await withTimeout(
+        signInWithPhoneNumber(auth, e164, verifier),
+        15000,
+        'SMS OTP request timed out. Check your internet connection.'
+      );
       setConfirmationResult(result);
       setResendCooldown(60);
       setInfoMsg(`SMS verification code sent to ${e164}.`);
@@ -578,13 +635,18 @@ export const AuthView: React.FC<AuthViewProps> = ({
     e.preventDefault();
     if (!confirmationResult) return;
     clearAlerts();
+    if (!requireOnlineForAuth()) return;
     if (!/^[0-9]{6}$/.test(otpCode.trim())) {
       setErrorMsg('Enter the 6-digit SMS verification code.');
       return;
     }
     setLoading(true);
     try {
-      await confirmationResult.confirm(otpCode.trim());
+      await withTimeout(
+        confirmationResult.confirm(otpCode.trim()),
+        12000,
+        'OTP verification timed out. Check your connection.'
+      );
     } catch (err: unknown) {
       const code = (err as { code?: string })?.code || '';
       if (code === 'auth/invalid-verification-code') {
@@ -772,6 +834,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
                   <Mail className="w-4 h-4 text-slate-400 absolute top-3 left-3" />
                   <input
                     type="email"
+                    autoComplete="email"
                     required
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
@@ -801,6 +864,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
                   <Lock className="w-4 h-4 text-slate-400 absolute top-3 left-3" />
                   <input
                     type={showPassword ? 'text' : 'password'}
+                    autoComplete="current-password"
                     required
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
@@ -928,6 +992,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
                 <div className="relative">
                   <input
                     type={showPassword ? 'text' : 'password'}
+                    autoComplete="new-password"
                     required
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
@@ -961,6 +1026,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
                 </label>
                 <input
                   type={showPassword ? 'text' : 'password'}
+                  autoComplete="new-password"
                   required
                   value={confirmPassword}
                   onChange={(e) => setConfirmPassword(e.target.value)}

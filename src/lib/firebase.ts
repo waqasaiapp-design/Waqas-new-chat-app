@@ -6,6 +6,8 @@ import {
   getDocFromServer,
   getFirestore,
   initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
 } from 'firebase/firestore';
 import { FirebaseStorage, getStorage } from 'firebase/storage';
 import firebaseConfig from '../../firebase-applet-config.json';
@@ -35,11 +37,27 @@ export const db = (() => {
   try {
     return initializeFirestore(
       app,
-      { experimentalForceLongPolling: true },
+      {
+        experimentalForceLongPolling: true,
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager(),
+        }),
+      },
       firebaseConfig.firestoreDatabaseId
     );
   } catch {
-    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+    try {
+      return initializeFirestore(
+        app,
+        {
+          experimentalForceLongPolling: true,
+          localCache: persistentLocalCache(),
+        },
+        firebaseConfig.firestoreDatabaseId
+      );
+    } catch {
+      return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+    }
   }
 })();
 export const auth = getAuth(app);
@@ -52,6 +70,54 @@ export const rtdb: Database | null = resolvedDatabaseUrl
 export const hasRtdbConfigured = Boolean(rtdb);
 export const activeFirebaseProjectId = firebaseConfig.projectId;
 export const activeFirestoreDatabaseId = firebaseConfig.firestoreDatabaseId;
+
+export function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  timeoutMessage = 'Network request timed out.'
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  return Promise.race([
+    promise.finally(() => {
+      if (timer) clearTimeout(timer);
+    }),
+    new Promise<T>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        const err = new Error(timeoutMessage);
+        err.name = 'NetworkTimeoutError';
+        reject(err);
+      }, timeoutMs);
+    }),
+  ]);
+}
+
+export function isConnectivityOrOfflineError(err: unknown): boolean {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return true;
+  const name = err instanceof Error ? err.name : '';
+  if (name === 'NetworkTimeoutError') return true;
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code || '').toLowerCase()
+      : '';
+  if (
+    code === 'unavailable' ||
+    code === 'deadline-exceeded' ||
+    code === 'auth/network-request-failed'
+  ) {
+    return true;
+  }
+  const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+  return (
+    msg.includes('unavailable') ||
+    msg.includes('client is offline') ||
+    msg.includes('could not reach cloud firestore') ||
+    msg.includes('failed to get document because the client is offline') ||
+    msg.includes('network request failed') ||
+    msg.includes('networkerror') ||
+    msg.includes('failed to fetch') ||
+    msg.includes('timed out')
+  );
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -115,18 +181,19 @@ export function isUserIdentityVerified(user: User | null): boolean {
 
 /**
  * Ensures the Firebase ID token JWT claims reflect a newly verified email
- * (user.reload() updates local metadata, but Firestore rules read token claims).
+ * without blocking startup when offline or on very slow connections.
  */
-export async function ensureFreshVerifiedToken(user: User): Promise<void> {
+export async function ensureFreshVerifiedToken(user: User, timeoutMs = 3500): Promise<void> {
   if (!user.emailVerified) return;
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return;
   try {
-    const tokenResult = await user.getIdTokenResult();
+    const tokenResult = await withTimeout(user.getIdTokenResult(), timeoutMs, 'Token check timed out.');
     if (tokenResult.claims.email_verified !== true) {
-      await user.getIdToken(true);
+      await withTimeout(user.getIdToken(true), timeoutMs, 'Token refresh timed out.');
     }
   } catch {
-    // Fallback to forced refresh if reading claims failed
-    await user.getIdToken(true).catch(() => {});
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    await withTimeout(user.getIdToken(true), timeoutMs, 'Token refresh timed out.').catch(() => {});
   }
 }
 
@@ -199,15 +266,22 @@ export async function testConnection(): Promise<boolean> {
     return false;
   }
   try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
+    await withTimeout(getDocFromServer(doc(db, 'test', 'connection')), 4000, 'Firestore reachability check timed out.');
     return true;
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
+    if (
+      error instanceof Error &&
+      !isConnectivityOrOfflineError(error) &&
+      error.message.includes('the client is offline')
+    ) {
       console.error('Please check your Firebase configuration.');
     }
     return false;
   }
 }
 
-testConnection();
+if (typeof window !== 'undefined' && navigator.onLine) {
+  testConnection();
+}
+
 

@@ -127,9 +127,9 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'uid', 'email', 'emailLower', 'phoneNumber', 'authMethod',
-          'pinHash', 'biometricEnabled', 'notifyMessages', 'notifyCalls',
-          'notifyGroups', 'notifyStatus', 'notifySound', 'notifyVibrate',
-          'hideLockedPreviews', 'fcmToken', 'fcmUpdatedAtMs',
+          'pinHash', 'biometricEnabled', 'biometricCredentialId', 'autoLockTimeoutMs',
+          'notifyMessages', 'notifyCalls', 'notifyGroups', 'notifyStatus',
+          'notifySound', 'notifyVibrate', 'hideLockedPreviews', 'fcmToken', 'fcmUpdatedAtMs',
           'language', 'theme', 'updatedAt'
         ]) &&
         isValidId(data.uid) &&
@@ -139,6 +139,8 @@ service cloud.firestore {
         data.authMethod in ['email', 'phone', 'google'] &&
         (!('pinHash' in data) || isStringBounded(data.pinHash, 0, 128)) &&
         (!('biometricEnabled' in data) || data.biometricEnabled is bool) &&
+        (!('biometricCredentialId' in data) || isStringBounded(data.biometricCredentialId, 0, 512)) &&
+        (!('autoLockTimeoutMs' in data) || (data.autoLockTimeoutMs is number && data.autoLockTimeoutMs >= 0 && data.autoLockTimeoutMs <= 86400000)) &&
         data.notifyMessages is bool &&
         data.notifyCalls is bool &&
         data.notifyGroups is bool &&
@@ -206,7 +208,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'convId', 'type', 'peerUid', 'title', 'photoUrl', 'lastMessagePreview',
           'lastMessageSenderId', 'lastMessageAt', 'unreadCount',
-          'pinned', 'archived', 'locked', 'mutedUntil', 'updatedAt'
+          'pinned', 'archived', 'locked', 'clearedBeforeMs', 'mutedUntil', 'updatedAt'
         ]) &&
         isValidId(data.convId) &&
         data.type in ['direct', 'group'] &&
@@ -220,6 +222,7 @@ service cloud.firestore {
         data.pinned is bool &&
         data.archived is bool &&
         (!('locked' in data) || data.locked is bool) &&
+        (!('clearedBeforeMs' in data) || (data.clearedBeforeMs is number && data.clearedBeforeMs >= 0)) &&
         data.mutedUntil is number && data.mutedUntil >= 0 &&
         data.updatedAt is timestamp;
     }
@@ -466,6 +469,7 @@ service cloud.firestore {
           incoming().updatedAt == request.time &&
           incoming().diff(existing()).affectedKeys().hasOnly([
             'email', 'emailLower', 'phoneNumber', 'pinHash', 'biometricEnabled',
+            'biometricCredentialId', 'autoLockTimeoutMs',
             'notifyMessages', 'notifyCalls', 'notifyGroups', 'notifyStatus',
             'notifySound', 'notifyVibrate', 'hideLockedPreviews', 'fcmToken', 'fcmUpdatedAtMs',
             'language', 'theme', 'updatedAt'
@@ -835,7 +839,7 @@ service cloud.firestore {
     // 24-hour Status Updates
     match /statuses/{statusId} {
       allow get: if isVerifiedUser() && isValidId(statusId);
-      allow list: if isVerifiedUser() && (existing().uid == request.auth.uid || existing().privacy in ['contacts', 'everyone']) && request.query.limit <= 100;
+      allow list: if isVerifiedUser() && (existing().uid == request.auth.uid || existing().expiresAtMs is number) && request.query.limit <= 100;
       allow create: if isVerifiedUser() &&
         isValidId(statusId) &&
         isValidStatus(incoming()) &&

@@ -26,29 +26,34 @@ service firebase.storage {
     function isValidStatusMedia() {
       return request.resource != null &&
         request.resource.size > 0 &&
-        request.resource.size <= 25 * 1024 * 1024 &&
+        request.resource.size <= 500 * 1024 * 1024 &&
         (
           request.resource.contentType.matches('image/(jpeg|jpg|png|webp|gif)') ||
-          request.resource.contentType.matches('video/(mp4|webm|quicktime)')
+          request.resource.contentType.matches('video/(mp4|webm|quicktime|x-matroska)')
         );
     }
 
     function isValidChatMedia() {
       return request.resource != null &&
         request.resource.size > 0 &&
-        request.resource.size <= 25 * 1024 * 1024 &&
+        request.resource.size <= 500 * 1024 * 1024 &&
         (
           request.resource.contentType.matches('image/(jpeg|jpg|png|webp|gif)') ||
-          request.resource.contentType.matches('video/(mp4|webm|quicktime)') ||
-          request.resource.contentType.matches('audio/(webm|ogg|mpeg|mp3|mp4|wav)') ||
+          request.resource.contentType.matches('video/(mp4|webm|quicktime|x-matroska)') ||
+          request.resource.contentType.matches('audio/(webm|ogg|mpeg|mp3|mp4|wav|aac|flac)') ||
           request.resource.contentType in [
             'application/pdf',
             'application/msword',
             'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
             'application/vnd.ms-excel',
             'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            'application/vnd.ms-powerpoint',
+            'application/vnd.openxmlformats-officedocument.presentationml.presentation',
             'text/plain',
-            'application/zip'
+            'text/csv',
+            'application/zip',
+            'application/x-zip-compressed',
+            'application/octet-stream'
           ]
         );
     }
@@ -60,14 +65,14 @@ service firebase.storage {
       allow delete: if isVerifiedUser() && isOwner(userId);
     }
 
-    // 24-hour status media: verified users can view; ONLY the owner can write/delete up to 25MB
+    // 24-hour status media: verified users can view; ONLY the owner can write/delete up to 500MB
     match /status_media/{userId}/{fileName} {
       allow read: if isVerifiedUser();
       allow write: if isVerifiedUser() && isOwner(userId) && isValidStatusMedia();
       allow delete: if isVerifiedUser() && isOwner(userId);
     }
 
-    // Chat media: scoped to uploader UID; verified users can read; owner writes up to 25MB allowed types
+    // Chat media: scoped to uploader UID; verified users can read; owner writes up to 500MB allowed types
     match /chat_media/{userId}/{fileName} {
       allow read: if isVerifiedUser();
       allow write: if isVerifiedUser() && isOwner(userId) && isValidChatMedia();

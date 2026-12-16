@@ -1,3 +1,4 @@
+import { onAuthStateChanged } from 'firebase/auth';
 import {
   PresenceConnectionState,
   UserPresenceSnapshot,
@@ -49,23 +50,40 @@ function detectPlatform(): string {
   return 'web';
 }
 
+function withTokenTimeout<T>(promise: Promise<T>, ms = 6000): Promise<T> {
+  return Promise.race([
+    promise,
+    new Promise<T>((_resolve, reject) => {
+      window.setTimeout(() => reject(new Error('Token acquisition timed out')), ms);
+    }),
+  ]);
+}
+
 class WaqasWsClient {
   private ws: WebSocket | null = null;
   private listeners = new Set<WsEventHandler>();
   private presenceListeners = new Set<PresenceListener>();
   private presenceMap = new Map<string, UserPresenceSnapshot>();
   private connectionState: PresenceConnectionState = 'disconnected';
+  private lastConnectionError = '';
   private serverClockOffsetMs = 0;
 
   private reconnectTimer: number | null = null;
   private heartbeatTimer: number | null = null;
+  private handshakeTimer: number | null = null;
+  private authWaitTimer: number | null = null;
   private activeUid: string | null = null;
   private sessionId = '';
   private disposed = false;
   private lifecycleBound = false;
+  private authWatcherBound = false;
   private appIsForeground = true;
   private capacitorHandle: { remove: () => void } | null = null;
   private reconnectAttempts = 0;
+  private authWaitAttempts = 0;
+  private authFailureCount = 0;
+  private openInFlight = false;
+  private lastServerAuthError = '';
 
   private computeLocalActivity(): 'active' | 'online' {
     const visible =
@@ -83,11 +101,60 @@ class WaqasWsClient {
     });
   }
 
-  private setConnectionState(next: PresenceConnectionState): void {
-    if (this.connectionState !== next) {
-      this.connectionState = next;
+  private setConnectionState(next: PresenceConnectionState, errorMessage?: string): void {
+    const nextErr = errorMessage !== undefined ? errorMessage : this.lastConnectionError;
+    const changed = this.connectionState !== next || this.lastConnectionError !== nextErr;
+    this.connectionState = next;
+    this.lastConnectionError = nextErr;
+    if (changed) {
       this.emitPresenceChange();
     }
+  }
+
+  private clearTimers(): void {
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.heartbeatTimer !== null) {
+      window.clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    if (this.handshakeTimer !== null) {
+      window.clearTimeout(this.handshakeTimer);
+      this.handshakeTimer = null;
+    }
+    if (this.authWaitTimer !== null) {
+      window.clearTimeout(this.authWaitTimer);
+      this.authWaitTimer = null;
+    }
+  }
+
+  private bindAuthWatcher(): void {
+    if (this.authWatcherBound || typeof window === 'undefined') return;
+    this.authWatcherBound = true;
+    onAuthStateChanged(auth, (user) => {
+      if (this.disposed || !this.activeUid) return;
+      if (user && user.uid === this.activeUid) {
+        this.authWaitAttempts = 0;
+        this.authFailureCount = 0;
+        this.lastServerAuthError = '';
+        if (this.authWaitTimer !== null) {
+          window.clearTimeout(this.authWaitTimer);
+          this.authWaitTimer = null;
+        }
+        if (
+          (!this.ws || this.ws.readyState >= WebSocket.CLOSING) &&
+          (typeof navigator === 'undefined' || navigator.onLine)
+        ) {
+          this.reconnectAttempts = 0;
+          if (this.connectionState !== 'connected') {
+            this.setConnectionState('connecting', '');
+          }
+          this.openSocket();
+        }
+      }
+    });
   }
 
   private bindLifecycleHandlers(): void {
@@ -97,27 +164,34 @@ class WaqasWsClient {
     const handleVisibilityOrFocus = () => {
       if (!this.activeUid || this.disposed) return;
       const activity = this.computeLocalActivity();
-      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      if (this.ws && this.ws.readyState === WebSocket.OPEN && this.connectionState === 'connected') {
         this.send({ type: 'presence:activity', activity });
+      } else if (
+        document.visibilityState === 'visible' &&
+        (typeof navigator === 'undefined' || navigator.onLine) &&
+        (!this.ws || this.ws.readyState >= WebSocket.CLOSING) &&
+        this.connectionState !== 'auth_error'
+      ) {
+        this.reconnectAttempts = 0;
+        this.setConnectionState('reconnecting', '');
+        this.openSocket();
       }
     };
 
     const handleOnline = () => {
       if (!this.activeUid || this.disposed) return;
       this.reconnectAttempts = 0;
+      this.authWaitAttempts = 0;
       if (!this.ws || this.ws.readyState >= WebSocket.CLOSING) {
-        this.setConnectionState('reconnecting');
+        this.setConnectionState('reconnecting', '');
         this.openSocket();
       }
     };
 
     const handleOffline = () => {
       if (!this.activeUid || this.disposed) return;
-      this.setConnectionState('connecting');
-      if (this.reconnectTimer) {
-        window.clearTimeout(this.reconnectTimer);
-        this.reconnectTimer = null;
-      }
+      this.clearTimers();
+      this.setConnectionState('disconnected', 'Device is offline.');
       if (this.ws) {
         try {
           this.ws.close(4004, 'Network offline');
@@ -154,7 +228,8 @@ class WaqasWsClient {
           if (!this.activeUid || this.disposed) return;
           if (isActive) {
             if (!this.ws || this.ws.readyState >= WebSocket.CLOSING) {
-              this.setConnectionState('reconnecting');
+              this.reconnectAttempts = 0;
+              this.setConnectionState('reconnecting', '');
               this.openSocket();
             } else {
               this.send({ type: 'presence:activity', activity: this.computeLocalActivity() });
@@ -179,6 +254,7 @@ class WaqasWsClient {
   public connect(uid: string): void {
     this.disposed = false;
     this.bindLifecycleHandlers();
+    this.bindAuthWatcher();
 
     if (
       this.activeUid === uid &&
@@ -196,26 +272,39 @@ class WaqasWsClient {
     this.activeUid = uid;
     this.sessionId = getOrCreateSessionId(uid);
     this.reconnectAttempts = 0;
+    this.authWaitAttempts = 0;
+    this.authFailureCount = 0;
+    this.lastServerAuthError = '';
 
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      this.setConnectionState('connecting');
+      this.setConnectionState('disconnected', 'Device is offline.');
       return;
     }
 
-    this.setConnectionState('connecting');
+    this.setConnectionState('connecting', '');
     this.openSocket();
+  }
+
+  public notifyAuthReady(): void {
+    if (this.disposed || !this.activeUid) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    this.authWaitAttempts = 0;
+    this.authFailureCount = 0;
+    if (this.authWaitTimer !== null) {
+      window.clearTimeout(this.authWaitTimer);
+      this.authWaitTimer = null;
+    }
+    if (!this.ws || this.ws.readyState >= WebSocket.CLOSING) {
+      this.reconnectAttempts = 0;
+      this.setConnectionState('connecting', '');
+      this.openSocket();
+    }
   }
 
   public disconnect(explicitLogout = true): void {
     this.disposed = true;
-    if (this.reconnectTimer) {
-      window.clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-    if (this.heartbeatTimer) {
-      window.clearInterval(this.heartbeatTimer);
-      this.heartbeatTimer = null;
-    }
+    this.openInFlight = false;
+    this.clearTimers();
     if (this.ws) {
       if (explicitLogout && this.ws.readyState === WebSocket.OPEN) {
         try {
@@ -232,21 +321,25 @@ class WaqasWsClient {
       this.ws = null;
     }
     this.activeUid = null;
+    this.reconnectAttempts = 0;
+    this.authWaitAttempts = 0;
+    this.authFailureCount = 0;
+    this.lastServerAuthError = '';
     this.presenceMap.clear();
-    this.setConnectionState('disconnected');
+    this.setConnectionState('disconnected', '');
   }
 
   private startHeartbeat(): void {
-    if (this.heartbeatTimer) {
+    if (this.heartbeatTimer !== null) {
       window.clearInterval(this.heartbeatTimer);
     }
     this.heartbeatTimer = window.setInterval(() => {
       if (this.disposed || !this.activeUid) return;
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
-        this.setConnectionState('connecting');
+        this.setConnectionState('disconnected', 'Device is offline.');
         return;
       }
-      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      if (this.ws && this.ws.readyState === WebSocket.OPEN && this.connectionState === 'connected') {
         this.send({
           type: 'presence:heartbeat',
           activity: this.computeLocalActivity(),
@@ -258,15 +351,33 @@ class WaqasWsClient {
   private scheduleReconnect(): void {
     if (this.disposed || !this.activeUid) return;
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      this.setConnectionState('connecting');
+      this.setConnectionState('disconnected', 'Device is offline.');
       return;
     }
-    if (this.reconnectTimer) {
+    if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
     }
-    this.setConnectionState('reconnecting');
-    const delay = Math.min(12000, 1500 + this.reconnectAttempts * 1500);
+
+    const attempt = this.reconnectAttempts;
     this.reconnectAttempts += 1;
+
+    // Show active 'reconnecting' only during quick initial retries (~3 attempts / ~12s).
+    // Afterwards transition to 'unavailable' while keeping a gentle background retry so UI does not spin indefinitely.
+    if (attempt < 3) {
+      this.setConnectionState('reconnecting', '');
+    } else {
+      this.setConnectionState(
+        'unavailable',
+        'Real-time status server temporarily unavailable — retrying automatically.'
+      );
+    }
+
+    const baseDelay =
+      attempt < 3 ? Math.min(10000, 1500 * Math.pow(2, attempt)) : Math.min(45000, 20000 + (attempt - 3) * 10000);
+    const jitter = Math.floor(Math.random() * 500);
+    const delay = baseDelay + jitter;
+
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
       this.openSocket();
@@ -281,7 +392,6 @@ class WaqasWsClient {
 
     const nextMap = new Map<string, UserPresenceSnapshot>();
 
-    // Preserve known lastSeen records first
     if (data.recentLastSeen && typeof data.recentLastSeen === 'object') {
       const entries = Object.entries(data.recentLastSeen as Record<string, unknown>);
       for (const [uid, ts] of entries) {
@@ -336,20 +446,67 @@ class WaqasWsClient {
     this.emitPresenceChange();
   }
 
-  private async openSocket(): Promise<void> {
-    if (this.disposed || !this.activeUid || !auth.currentUser) return;
+  private async openSocket(forceTokenRefresh = false): Promise<void> {
+    if (this.disposed || !this.activeUid || this.openInFlight) return;
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      this.setConnectionState('connecting');
+      this.setConnectionState('disconnected', 'Device is offline.');
       return;
     }
+
+    // Boot race guard: Phase 1 local IndexedDB hydration runs before Firebase Auth restores auth.currentUser.
+    // Wait up to a few brief checks instead of freezing in 'connecting' forever.
+    const currentUser = auth.currentUser;
+    if (!currentUser || currentUser.uid !== this.activeUid) {
+      if (this.authWaitAttempts < 5) {
+        this.authWaitAttempts += 1;
+        if (this.authWaitTimer !== null) {
+          window.clearTimeout(this.authWaitTimer);
+        }
+        this.authWaitTimer = window.setTimeout(() => {
+          this.authWaitTimer = null;
+          this.openSocket(false);
+        }, 1000);
+      } else {
+        this.setConnectionState(
+          'unavailable',
+          'Waiting for authentication session — real-time status paused.'
+        );
+      }
+      return;
+    }
+
+    this.openInFlight = true;
     try {
-      const token = await auth.currentUser.getIdToken();
+      const token = await withTokenTimeout(currentUser.getIdToken(forceTokenRefresh), 6500);
       if (this.disposed || !this.activeUid) return;
+
+      if (this.ws && this.ws.readyState < WebSocket.CLOSING) {
+        try {
+          this.ws.close(4000, 'Opening fresh WebSocket session');
+        } catch {
+          // ignore
+        }
+        this.ws = null;
+      }
 
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const wsUrl = `${protocol}//${window.location.host}/ws`;
       const socket = new WebSocket(wsUrl);
       this.ws = socket;
+      let handshaked = false;
+
+      if (this.handshakeTimer !== null) {
+        window.clearTimeout(this.handshakeTimer);
+      }
+      this.handshakeTimer = window.setTimeout(() => {
+        if (!handshaked && this.ws === socket && socket.readyState !== WebSocket.CLOSED) {
+          try {
+            socket.close(4008, 'WebSocket connection handshake timed out');
+          } catch {
+            // ignore
+          }
+        }
+      }, 8000);
 
       socket.onopen = () => {
         if (this.disposed || this.ws !== socket) {
@@ -372,10 +529,20 @@ class WaqasWsClient {
         try {
           const data = JSON.parse(msg.data as string) as Record<string, unknown>;
           if (data.type === 'auth:ok') {
+            handshaked = true;
+            if (this.handshakeTimer !== null) {
+              window.clearTimeout(this.handshakeTimer);
+              this.handshakeTimer = null;
+            }
             this.reconnectAttempts = 0;
-            this.setConnectionState('connected');
+            this.authFailureCount = 0;
+            this.lastServerAuthError = '';
+            this.setConnectionState('connected', '');
             this.applySnapshotPayload(data);
             this.startHeartbeat();
+          } else if (data.type === 'auth:error') {
+            this.lastServerAuthError =
+              typeof data.message === 'string' ? data.message : 'Authentication failed.';
           } else if (data.type === 'presence:list') {
             this.applySnapshotPayload(data);
           } else if (data.type === 'presence:pong' && typeof data.serverNowMs === 'number') {
@@ -415,16 +582,44 @@ class WaqasWsClient {
       };
 
       socket.onclose = (evt) => {
-        if (this.ws === socket) {
+        const isCurrentSocket = this.ws === socket;
+        if (isCurrentSocket) {
           this.ws = null;
+          if (this.handshakeTimer !== null) {
+            window.clearTimeout(this.handshakeTimer);
+            this.handshakeTimer = null;
+          }
+          if (this.heartbeatTimer !== null) {
+            window.clearInterval(this.heartbeatTimer);
+            this.heartbeatTimer = null;
+          }
         }
-        if (this.heartbeatTimer) {
-          window.clearInterval(this.heartbeatTimer);
-          this.heartbeatTimer = null;
+        if (!isCurrentSocket) {
+          return;
         }
         if (evt.code === 4009) {
           this.disposed = true;
-          this.setConnectionState('disconnected');
+          this.setConnectionState('disconnected', 'Device access revoked.');
+          return;
+        }
+        if (evt.code === 4002 || evt.code === 4003) {
+          this.authFailureCount += 1;
+          if (evt.code === 4002 && this.authFailureCount === 1 && !this.disposed && this.activeUid) {
+            this.setConnectionState('reconnecting', '');
+            this.openSocket(true);
+            return;
+          }
+          this.setConnectionState(
+            'auth_error',
+            this.lastServerAuthError ||
+              (evt.code === 4003
+                ? 'Account verification required for real-time updates.'
+                : 'Session expired. Please sign in again if real-time updates do not resume.')
+          );
+          return;
+        }
+        if (evt.code === 4004 || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+          this.setConnectionState('disconnected', 'Device is offline.');
           return;
         }
         if (!this.disposed && this.activeUid) {
@@ -433,19 +628,25 @@ class WaqasWsClient {
       };
 
       socket.onerror = () => {
-        // onclose handles backoff reconnect cleanly
+        // onclose handles reconnect / error state cleanly
       };
     } catch {
       this.scheduleReconnect();
+    } finally {
+      this.openInFlight = false;
     }
   }
 
   public refreshPresence(): boolean {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.connectionState === 'connected') {
       return this.send({ type: 'presence:refresh' });
     }
     if (!this.disposed && this.activeUid) {
-      this.openSocket();
+      this.reconnectAttempts = 0;
+      this.authWaitAttempts = 0;
+      this.authFailureCount = 0;
+      this.setConnectionState('reconnecting', '');
+      this.openSocket(false);
     }
     return false;
   }
@@ -474,6 +675,10 @@ class WaqasWsClient {
 
   public getConnectionState(): PresenceConnectionState {
     return this.connectionState;
+  }
+
+  public getConnectionError(): string {
+    return this.lastConnectionError;
   }
 
   public getServerNowMs(): number {

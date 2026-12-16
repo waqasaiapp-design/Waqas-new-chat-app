@@ -42,9 +42,11 @@ import {
 } from 'lucide-react';
 import { t } from '../i18n/translations';
 import {
+  clearAllMessagesForMe,
   consumeViewOnceMessage,
   deleteMessageForEveryone,
   deleteMessageForMe,
+  deleteMyRecentMessagesForEveryone,
   editChatMessage,
   fetchAllowedContactViewerMap,
   getConversationDetails,
@@ -55,6 +57,7 @@ import {
   subscribeConversationMembers,
   subscribeConversationMessages,
   subscribeDidPeerBlockMe,
+  subscribeUserProfile,
   toggleMessageReaction,
   updateInboxFlags,
 } from '../lib/chatService';
@@ -65,8 +68,23 @@ import {
   WALLPAPER_EVENT,
 } from '../lib/chatWallpaper';
 import { decryptDirectMessage, encryptDirectMessage } from '../lib/crypto';
-import { formatAppError } from '../lib/firebase';
+import {
+  formatAppError,
+  isConnectivityOrOfflineError,
+  testConnection,
+  withTimeout,
+} from '../lib/firebase';
 import { downloadMediaWithProgress, uploadMediaFile, UploadTaskHandle } from '../lib/mediaUpload';
+import {
+  enqueueOfflineOperation,
+  listPendingOutboxOperations,
+  loadCachedMessages,
+  OfflineOutboxOperation,
+  removeOutboxOperation,
+  saveCachedMessages,
+  subscribeOutboxChanges,
+} from '../lib/offlineStore';
+import { flushOfflineOutbox } from '../lib/offlineSync';
 import { presenceService } from '../lib/presenceService';
 import { canSeeUserProfilePhoto, resolveVisiblePresence } from '../lib/presenceUtils';
 import { dispatchServerPush } from '../lib/pushService';
@@ -82,6 +100,7 @@ import {
   UserProfile,
 } from '../types/chat';
 import { CameraCaptureModal } from './CameraCaptureModal';
+import { useSyncStatus } from './PWAControls';
 import { WallpaperPickerModal } from './WallpaperPickerModal';
 
 interface ChatThreadProps {
@@ -97,6 +116,7 @@ interface ChatThreadProps {
   onOpenInfo: (conv: Conversation, members: ConversationMember[]) => void;
   onToggleBlockPeer?: (peer: UserProfile) => void;
   onToggleLockChat?: (entry: InboxEntry) => void;
+  onOpenInVideoPlayer?: (params: { url: string; fileName: string }) => void;
 }
 
 interface PendingOutgoingMessage {
@@ -106,7 +126,7 @@ interface PendingOutgoingMessage {
   replyToId?: string;
   replyPreview?: string;
   createdAtMs: number;
-  status: 'sending' | 'failed';
+  status: 'sending' | 'queued' | 'failed';
   errorText?: string;
 }
 
@@ -188,6 +208,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   onOpenInfo,
   onToggleBlockPeer,
   onToggleLockChat,
+  onOpenInVideoPlayer,
 }) => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [pendingMessages, setPendingMessages] = useState<PendingOutgoingMessage[]>([]);
@@ -203,6 +224,13 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const [deleteTargetMsg, setDeleteTargetMsg] = useState<ChatMessage | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteError, setDeleteError] = useState('');
+  const [showClearAllModal, setShowClearAllModal] = useState(false);
+  const [clearAllBusy, setClearAllBusy] = useState(false);
+  const [clearAllError, setClearAllError] = useState('');
+  const [alsoDeleteRecent, setAlsoDeleteRecent] = useState(false);
+  const [optimisticClearedMap, setOptimisticClearedMap] = useState<Record<string, number>>({});
+  const [fallbackPeerProfile, setFallbackPeerProfile] = useState<UserProfile | null>(null);
+  const [peerAvatarErr, setPeerAvatarErr] = useState(false);
   const [viewOnceArmed, setViewOnceArmed] = useState(false);
   const [viewOnceLoadingId, setViewOnceLoadingId] = useState<string | null>(null);
   const [viewOnceViewer, setViewOnceViewer] = useState<{
@@ -229,7 +257,9 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
   const [peerAllowsContactView, setPeerAllowsContactView] = useState(false);
   const [statusNotice, setStatusNotice] = useState('');
+  const [convServerSynced, setConvServerSynced] = useState(false);
   const [, setPresenceTick] = useState(0);
+  const syncStatus = useSyncStatus();
 
   // Wallpaper state synced with Settings & per-chat selection
   const [wallpaperId, setWallpaperId] = useState<string>(() =>
@@ -240,6 +270,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const [uploadState, setUploadState] = useState<{
     file: File;
     progress: number;
+    bytesTransferred?: number;
     error: string;
     handle: UploadTaskHandle;
   } | null>(null);
@@ -283,7 +314,9 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   }, [myProfile.uid, convId]);
 
   useEffect(() => {
+    let active = true;
     setMessages([]);
+    setConvServerSynced(false);
     setDecryptedTexts({});
     setReplyTo(null);
     setEditingMsg(null);
@@ -295,12 +328,82 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     setActiveActionMsgId(null);
     setMsgLimit(50);
 
-    getConversationDetails(convId).then(setConvMeta).catch(() => {});
-    markInboxRead(myProfile.uid, convId).catch(() => {});
+    // 1. Hydrate cached messages & persisted offline queued messages immediately from IndexedDB
+    loadCachedMessages(convId).then((cached) => {
+      if (active && cached.length > 0) {
+        setMessages((prev) => (prev.length > 0 ? prev : cached));
+      }
+    });
 
-    const unsubMsgs = subscribeConversationMessages(convId, msgLimit, setMessages);
+    const syncQueuedIntoPending = () => {
+      listPendingOutboxOperations(myProfile.uid).then((ops) => {
+        if (!active) return;
+        const queuedForConv: PendingOutgoingMessage[] = ops
+          .filter(
+            (op): op is Extract<OfflineOutboxOperation, { kind: 'send_message' }> =>
+              op.kind === 'send_message' && op.payload.convId === convId
+          )
+          .map((op) => ({
+            tempId: op.payload.messageId,
+            convId,
+            text:
+              op.payload.localPreviewText ||
+              op.payload.text ||
+              op.payload.replyPreview ||
+              '[Encrypted queued message]',
+            replyToId: op.payload.replyToId,
+            replyPreview: op.payload.replyPreview,
+            createdAtMs: op.createdAtMs,
+            status: 'queued' as const,
+            errorText: op.lastError,
+          }));
+        setPendingMessages((prev) => {
+          const activeInMemory = prev.filter(
+            (p) => p.convId === convId && p.status !== 'queued'
+          );
+          const merged = [...activeInMemory];
+          queuedForConv.forEach((q) => {
+            if (!merged.some((m) => m.tempId === q.tempId)) {
+              merged.push(q);
+            }
+          });
+          return merged.sort((a, b) => a.createdAtMs - b.createdAtMs);
+        });
+      });
+    };
+    syncQueuedIntoPending();
+    const unsubOutbox = subscribeOutboxChanges(syncQueuedIntoPending);
+
+    // 2. Background online fetch & Firestore persistent cache subscription
+    if (navigator.onLine) {
+      getConversationDetails(convId).then(setConvMeta).catch(() => {});
+      markInboxRead(myProfile.uid, convId).catch(() => {});
+    } else if (inboxEntry.unreadCount > 0) {
+      enqueueOfflineOperation({
+        opId: `mark_read:${myProfile.uid}:${convId}`,
+        uid: myProfile.uid,
+        kind: 'mark_read',
+        createdAtMs: Date.now(),
+        attempts: 0,
+        payload: { convId },
+      }).catch(() => {});
+    }
+
+    const unsubMsgs = subscribeConversationMessages(convId, msgLimit, (freshMsgs, meta) => {
+      if (!active) return;
+      setMessages(freshMsgs);
+      if (meta && !meta.fromCache) {
+        setConvServerSynced(true);
+      }
+      saveCachedMessages(
+        convId,
+        freshMsgs.map(({ pendingSync: _pending, ...rest }) => rest)
+      ).catch(() => {});
+    });
     const unsubMembers = subscribeConversationMembers(convId, setMembers);
     return () => {
+      active = false;
+      unsubOutbox();
       unsubMsgs();
       unsubMembers();
     };
@@ -386,7 +489,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
 
   // Mark inbox read whenever new incoming messages arrive while thread is open
   useEffect(() => {
-    if (inboxEntry.unreadCount > 0) {
+    if (inboxEntry.unreadCount > 0 && (typeof navigator === 'undefined' || navigator.onLine)) {
       markInboxRead(myProfile.uid, convId).catch(() => {});
     }
   }, [messages.length, inboxEntry.unreadCount, myProfile.uid, convId]);
@@ -410,15 +513,32 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     };
   }, []);
 
+  // Ensure direct peer profile is always subscribed live even for older chats
+  useEffect(() => {
+    setFallbackPeerProfile(null);
+    if (inboxEntry.type !== 'direct' || !inboxEntry.peerUid || peerProfile) {
+      return;
+    }
+    return subscribeUserProfile(inboxEntry.peerUid, (prof) => {
+      setFallbackPeerProfile(prof);
+    });
+  }, [inboxEntry.type, inboxEntry.peerUid, Boolean(peerProfile)]);
+
+  const effectivePeerProfile = peerProfile || fallbackPeerProfile;
+
+  useEffect(() => {
+    setPeerAvatarErr(false);
+  }, [effectivePeerProfile?.photoUrl, inboxEntry.photoUrl, convId]);
+
   // Check if direct peer allows contacts-scoped visibility for us
   useEffect(() => {
-    if (inboxEntry.type !== 'direct' || !peerProfile?.uid) {
+    if (inboxEntry.type !== 'direct' || !effectivePeerProfile?.uid) {
       setPeerAllowsContactView(false);
       return;
     }
     let active = true;
-    fetchAllowedContactViewerMap(myProfile.uid, [peerProfile.uid]).then((map) => {
-      if (active) setPeerAllowsContactView(Boolean(map[peerProfile.uid]));
+    fetchAllowedContactViewerMap(myProfile.uid, [effectivePeerProfile.uid]).then((map) => {
+      if (active) setPeerAllowsContactView(Boolean(map[effectivePeerProfile.uid]));
     });
     return () => {
       active = false;
@@ -426,20 +546,20 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   }, [
     inboxEntry.type,
     myProfile.uid,
-    peerProfile?.uid,
-    peerProfile?.privacyOnline,
-    peerProfile?.privacyLastSeen,
-    peerProfile?.privacyProfilePhoto,
+    effectivePeerProfile?.uid,
+    effectivePeerProfile?.privacyOnline,
+    effectivePeerProfile?.privacyLastSeen,
+    effectivePeerProfile?.privacyProfilePhoto,
   ]);
 
   // Subscribe to mutual block state in direct conversations
   useEffect(() => {
-    if (inboxEntry.type !== 'direct' || !peerProfile?.uid) {
+    if (inboxEntry.type !== 'direct' || !effectivePeerProfile?.uid) {
       setIsBlockedByPeer(false);
       return;
     }
-    return subscribeDidPeerBlockMe(peerProfile.uid, myProfile.uid, setIsBlockedByPeer);
-  }, [inboxEntry.type, peerProfile?.uid, myProfile.uid]);
+    return subscribeDidPeerBlockMe(effectivePeerProfile.uid, myProfile.uid, setIsBlockedByPeer);
+  }, [inboxEntry.type, effectivePeerProfile?.uid, myProfile.uid]);
 
   // Listen for WebSocket typing events
   useEffect(() => {
@@ -498,12 +618,27 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     [decryptedTexts, language, myProfile.uid]
   );
 
+  const effectiveClearedBeforeMs = Math.max(
+    inboxEntry.clearedBeforeMs || 0,
+    optimisticClearedMap[convId] || 0
+  );
+
   const visibleMessages = useMemo(() => {
-    const filtered = messages.filter((m) => !(m.deletedForIds || []).includes(myProfile.uid));
+    const seenIds = new Set<string>();
+    const filtered = messages.filter((m) => {
+      if (!m.id || seenIds.has(m.id)) return false;
+      seenIds.add(m.id);
+      if ((m.deletedForIds || []).includes(myProfile.uid)) return false;
+      if (effectiveClearedBeforeMs > 0) {
+        const ms = getTimestampMs(m.createdAt);
+        if (ms !== null && ms < effectiveClearedBeforeMs) return false;
+      }
+      return true;
+    });
     if (!searchQuery.trim()) return filtered;
     const q = searchQuery.toLowerCase();
     return filtered.filter((m) => getDisplayText(m).toLowerCase().includes(q));
-  }, [messages, myProfile.uid, searchQuery, getDisplayText]);
+  }, [messages, myProfile.uid, effectiveClearedBeforeMs, searchQuery, getDisplayText]);
 
   const activeWallpaper = useMemo(
     () => CHAT_WALLPAPERS.find((w) => w.id === wallpaperId) || CHAT_WALLPAPERS[0],
@@ -523,7 +658,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const hasVerifiedE2ee =
     inboxEntry.type === 'direct' &&
     Boolean(myProfile.publicKeyJwk) &&
-    Boolean(peerProfile?.publicKeyJwk);
+    Boolean(effectivePeerProfile?.publicKeyJwk);
 
   const emitTyping = (isTyping: boolean) => {
     const now = Date.now();
@@ -543,7 +678,8 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     replyTarget: { id?: string; preview?: string } | null,
     existingTempId?: string
   ) => {
-    const tempId = existingTempId || `pending_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const messageId =
+      existingTempId || `msg_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
 
     if (existingTempId) {
       setPendingMessages((prev) =>
@@ -555,7 +691,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
       setPendingMessages((prev) => [
         ...prev,
         {
-          tempId,
+          tempId: messageId,
           convId,
           text: content,
           replyToId: replyTarget?.id,
@@ -566,15 +702,19 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
       ]);
     }
 
-    try {
-      let isEncrypted = false;
-      let ciphertext: string | undefined;
-      let iv: string | undefined;
-      let senderPublicKeyJwk: string | undefined;
-      let textToSave = content;
+    let isEncrypted = false;
+    let ciphertext: string | undefined;
+    let iv: string | undefined;
+    let senderPublicKeyJwk: string | undefined;
+    let textToSave = content;
 
-      if (inboxEntry.type === 'direct' && peerProfile?.publicKeyJwk) {
-        const enc = await encryptDirectMessage(myProfile.uid, peerProfile.publicKeyJwk, content);
+    try {
+      if (inboxEntry.type === 'direct' && effectivePeerProfile?.publicKeyJwk) {
+        const enc = await encryptDirectMessage(
+          myProfile.uid,
+          effectivePeerProfile.publicKeyJwk,
+          content
+        );
         if (enc) {
           isEncrypted = true;
           ciphertext = enc.ciphertext;
@@ -584,27 +724,64 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         }
       }
 
-      const msgId = await sendChatMessage({
-        convId,
-        convType: inboxEntry.type,
-        convTitle: inboxEntry.title,
-        convPhoto: inboxEntry.photoUrl,
-        senderProfile: myProfile,
-        memberUids,
-        type: 'text',
-        text: textToSave,
-        ciphertext,
-        iv,
-        senderPublicKeyJwk,
-        isEncrypted,
-        replyToId: replyTarget?.id,
-        replyPreview: replyTarget?.preview,
-      });
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        await enqueueOfflineOperation({
+          opId: messageId,
+          uid: myProfile.uid,
+          kind: 'send_message',
+          createdAtMs: Date.now(),
+          attempts: 0,
+          payload: {
+            messageId,
+            convId,
+            convType: inboxEntry.type,
+            convTitle: inboxEntry.title,
+            convPhoto: inboxEntry.photoUrl,
+            memberUids,
+            type: 'text',
+            text: textToSave,
+            localPreviewText: content,
+            ciphertext,
+            iv,
+            senderPublicKeyJwk,
+            isEncrypted,
+            replyToId: replyTarget?.id,
+            replyPreview: replyTarget?.preview,
+          },
+        });
+        setPendingMessages((prev) =>
+          prev.map((p) => (p.tempId === messageId ? { ...p, status: 'queued' } : p))
+        );
+        return;
+      }
+
+      await withTimeout(
+        sendChatMessage({
+          messageId,
+          convId,
+          convType: inboxEntry.type,
+          convTitle: inboxEntry.title,
+          convPhoto: inboxEntry.photoUrl,
+          senderProfile: myProfile,
+          memberUids,
+          type: 'text',
+          text: textToSave,
+          ciphertext,
+          iv,
+          senderPublicKeyJwk,
+          isEncrypted,
+          replyToId: replyTarget?.id,
+          replyPreview: replyTarget?.preview,
+        }),
+        7000,
+        'Sending message timed out.'
+      );
 
       if (isEncrypted) {
-        setDecryptedTexts((prev) => ({ ...prev, [msgId]: content }));
+        setDecryptedTexts((prev) => ({ ...prev, [messageId]: content }));
       }
-      setPendingMessages((prev) => prev.filter((p) => p.tempId !== tempId));
+      await removeOutboxOperation(messageId);
+      setPendingMessages((prev) => prev.filter((p) => p.tempId !== messageId));
 
       wsClient.send({
         type: 'notify:event',
@@ -623,9 +800,44 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         lockedChat: Boolean(inboxEntry.locked),
       });
     } catch (err) {
+      if (isConnectivityOrOfflineError(err)) {
+        await enqueueOfflineOperation({
+          opId: messageId,
+          uid: myProfile.uid,
+          kind: 'send_message',
+          createdAtMs: Date.now(),
+          attempts: 1,
+          payload: {
+            messageId,
+            convId,
+            convType: inboxEntry.type,
+            convTitle: inboxEntry.title,
+            convPhoto: inboxEntry.photoUrl,
+            memberUids,
+            type: 'text',
+            text: textToSave,
+            localPreviewText: content,
+            ciphertext,
+            iv,
+            senderPublicKeyJwk,
+            isEncrypted,
+            replyToId: replyTarget?.id,
+            replyPreview: replyTarget?.preview,
+          },
+        }).catch(() => {});
+        setPendingMessages((prev) =>
+          prev.map((p) =>
+            p.tempId === messageId
+              ? { ...p, status: 'queued', errorText: undefined }
+              : p
+          )
+        );
+        return;
+      }
+
       setPendingMessages((prev) =>
         prev.map((p) =>
-          p.tempId === tempId
+          p.tempId === messageId
             ? {
                 ...p,
                 status: 'failed',
@@ -681,10 +893,12 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     if (!canPost) return;
     setShowAttachMenu(false);
     const sendAsViewOnce = viewOnceArmed;
-    const handle = uploadMediaFile(file, file.name, (progress) => {
-      setUploadState((prev) => (prev ? { ...prev, progress } : null));
+    const handle = uploadMediaFile(file, file.name, (progress, bytesTransferred) => {
+      setUploadState((prev) =>
+        prev ? { ...prev, progress, bytesTransferred } : null
+      );
     });
-    setUploadState({ file, progress: 0, error: '', handle });
+    setUploadState({ file, progress: 0, bytesTransferred: 0, error: '', handle });
 
     handle.promise
       .then(async (uploaded) => {
@@ -979,11 +1193,11 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   };
 
   const resolvedPeerPresence =
-    inboxEntry.type === 'direct' && peerProfile
+    inboxEntry.type === 'direct' && effectivePeerProfile
       ? resolveVisiblePresence({
           viewerUid: myProfile.uid,
-          targetProfile: peerProfile,
-          realtimePresence: presenceService.getUserPresence(peerProfile.uid),
+          targetProfile: effectivePeerProfile,
+          realtimePresence: presenceService.getUserPresence(effectivePeerProfile.uid),
           targetAllowsViewerAsContact: peerAllowsContactView,
           viewerConnectionState: presenceService.getConnectionState(),
           language,
@@ -992,9 +1206,19 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
       : null;
 
   const showPeerPhoto =
-    inboxEntry.type === 'direct' && peerProfile
-      ? canSeeUserProfilePhoto(myProfile.uid, peerProfile, peerAllowsContactView)
+    inboxEntry.type === 'direct' && effectivePeerProfile
+      ? canSeeUserProfilePhoto(myProfile.uid, effectivePeerProfile, peerAllowsContactView)
       : Boolean(inboxEntry.photoUrl);
+
+  const headerPhotoUrl =
+    inboxEntry.type === 'direct' && effectivePeerProfile
+      ? effectivePeerProfile.photoUrl
+      : inboxEntry.photoUrl;
+
+  const headerDisplayName =
+    inboxEntry.type === 'direct' && effectivePeerProfile
+      ? effectivePeerProfile.fullName
+      : inboxEntry.title;
 
   const subtitle = useMemo(() => {
     if (typingPeerName) {
@@ -1009,15 +1233,46 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
 
   const isMuted = inboxEntry.mutedUntil > Date.now();
   const wsConnectionState = presenceService.getConnectionState();
-  const isConnectionOffline =
-    (typeof navigator !== 'undefined' && !navigator.onLine) ||
-    wsConnectionState === 'reconnecting' ||
-    wsConnectionState === 'connecting';
+  const wsErrorText = presenceService.getConnectionError();
+  const isBrowserOffline =
+    (typeof navigator !== 'undefined' && !navigator.onLine) || syncStatus.mode === 'offline';
+  const isFirestoreSynced = convServerSynced || syncStatus.mode === 'online-synced';
 
-  const activePendingForConv = useMemo(
-    () => pendingMessages.filter((p) => p.convId === convId),
-    [pendingMessages, convId]
-  );
+  const connectionBannerText = useMemo(() => {
+    if (isBrowserOffline) {
+      return 'You appear offline — messages are saved locally and queued until reconnected.';
+    }
+    if (wsConnectionState === 'auth_error') {
+      return wsErrorText || 'Real-time session authentication failed. Refresh or sign in again.';
+    }
+    if (syncStatus.mode === 'sync-error') {
+      return syncStatus.lastError || 'Cloud message sync temporarily unavailable.';
+    }
+    if (!isFirestoreSynced && (wsConnectionState === 'connecting' || wsConnectionState === 'reconnecting')) {
+      return 'Connecting real-time updates...';
+    }
+    if (!isFirestoreSynced && wsConnectionState === 'unavailable') {
+      return 'Real-time connection unavailable right now — retrying automatically.';
+    }
+    return '';
+  }, [isBrowserOffline, wsConnectionState, wsErrorText, syncStatus.mode, syncStatus.lastError, isFirestoreSynced]);
+
+  const canRetryConnection =
+    !isBrowserOffline &&
+    (wsConnectionState === 'auth_error' ||
+      syncStatus.mode === 'sync-error' ||
+      (!isFirestoreSynced && wsConnectionState === 'unavailable'));
+
+  const activePendingForConv = useMemo(() => {
+    const existingIds = new Set(messages.map((m) => m.id));
+    const seenPending = new Set<string>();
+    return pendingMessages.filter((p) => {
+      if (p.convId !== convId) return false;
+      if (existingIds.has(p.tempId) || seenPending.has(p.tempId)) return false;
+      seenPending.add(p.tempId);
+      return true;
+    });
+  }, [pendingMessages, messages, convId]);
 
   // Build chronologically grouped feed items (with Date Separators + inline Encryption Banner)
   const timelineItems = useMemo(() => {
@@ -1027,6 +1282,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
       | { kind: 'pending'; key: string; pending: PendingOutgoingMessage };
 
     const items: TimelineItem[] = [];
+    const usedKeys = new Set<string>();
     let lastDateKey = '';
     let lastSenderId = '';
 
@@ -1034,22 +1290,37 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
       const ms = getTimestampMs(msg.createdAt) ?? Date.now();
       const dKey = getDateKey(ms);
       if (dKey !== lastDateKey) {
-        items.push({ kind: 'date', key: `date_${dKey}`, label: formatDateLabel(ms, language) });
+        const dateKey = `date_${dKey}`;
+        if (!usedKeys.has(dateKey)) {
+          usedKeys.add(dateKey);
+          items.push({ kind: 'date', key: dateKey, label: formatDateLabel(ms, language) });
+        }
         lastDateKey = dKey;
         lastSenderId = '';
       }
       const isFirstInRun = msg.senderId !== lastSenderId;
       lastSenderId = msg.senderId;
-      items.push({ kind: 'msg', key: msg.id, msg, isFirstInRun });
+      if (!usedKeys.has(msg.id)) {
+        usedKeys.add(msg.id);
+        items.push({ kind: 'msg', key: msg.id, msg, isFirstInRun });
+      }
     });
 
     activePendingForConv.forEach((p) => {
       const dKey = getDateKey(p.createdAtMs);
       if (dKey !== lastDateKey) {
-        items.push({ kind: 'date', key: `date_${dKey}`, label: formatDateLabel(p.createdAtMs, language) });
+        const dateKey = `date_pending_${dKey}`;
+        if (!usedKeys.has(`date_${dKey}`) && !usedKeys.has(dateKey)) {
+          usedKeys.add(dateKey);
+          items.push({ kind: 'date', key: dateKey, label: formatDateLabel(p.createdAtMs, language) });
+        }
         lastDateKey = dKey;
       }
-      items.push({ kind: 'pending', key: p.tempId, pending: p });
+      const pendingKey = `pending_${p.tempId}`;
+      if (!usedKeys.has(pendingKey)) {
+        usedKeys.add(pendingKey);
+        items.push({ kind: 'pending', key: pendingKey, pending: p });
+      }
     });
 
     return items;
@@ -1108,15 +1379,16 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
             className="flex items-center gap-2.5 min-w-0 flex-1 text-left py-1"
           >
             <div className="relative w-10 h-10 rounded-full bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 font-semibold flex items-center justify-center overflow-hidden shrink-0">
-              {showPeerPhoto && (peerProfile?.photoUrl || inboxEntry.photoUrl) ? (
+              {showPeerPhoto && headerPhotoUrl && !peerAvatarErr ? (
                 <img
-                  src={peerProfile?.photoUrl || inboxEntry.photoUrl}
-                  alt={inboxEntry.title}
+                  src={headerPhotoUrl}
+                  alt={headerDisplayName}
                   referrerPolicy="no-referrer"
+                  onError={() => setPeerAvatarErr(true)}
                   className="w-full h-full object-cover"
                 />
               ) : (
-                inboxEntry.title.slice(0, 1).toUpperCase()
+                headerDisplayName.slice(0, 1).toUpperCase()
               )}
               {resolvedPeerPresence?.showOnlineIndicator && (
                 <span
@@ -1128,7 +1400,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
 
             <div className="min-w-0 flex-1">
               <h2 className="font-semibold text-[15px] sm:text-base text-[#111B21] dark:text-[#E9EDEF] truncate leading-tight">
-                {inboxEntry.title}
+                {headerDisplayName}
               </h2>
               {subtitle && (
                 <p
@@ -1146,12 +1418,12 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
         </div>
 
         <div className="flex items-center gap-0.5 shrink-0 relative" ref={menuContainerRef}>
-          {inboxEntry.type === 'direct' && peerProfile && (
+          {inboxEntry.type === 'direct' && (effectivePeerProfile || peerProfile) && (
             <>
               <button
                 type="button"
                 disabled={effectiveBlocked}
-                onClick={() => onStartCall(peerProfile, 'video')}
+                onClick={() => onStartCall((effectivePeerProfile || peerProfile)!, 'video')}
                 className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full hover:bg-slate-100 dark:hover:bg-slate-700/60 text-[#111B21] dark:text-[#E9EDEF] disabled:opacity-40 transition-colors"
                 title={t(language, 'videoCall')}
                 aria-label={t(language, 'videoCall')}
@@ -1161,7 +1433,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               <button
                 type="button"
                 disabled={effectiveBlocked}
-                onClick={() => onStartCall(peerProfile, 'voice')}
+                onClick={() => onStartCall((effectivePeerProfile || peerProfile)!, 'voice')}
                 className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full hover:bg-slate-100 dark:hover:bg-slate-700/60 text-[#111B21] dark:text-[#E9EDEF] disabled:opacity-40 transition-colors"
                 title={t(language, 'voiceCall')}
                 aria-label={t(language, 'voiceCall')}
@@ -1280,12 +1552,12 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                 )}
                 <span>{isMuted ? t(language, 'unmuteChat') : t(language, 'muteChat')}</span>
               </button>
-              {peerProfile && onToggleBlockPeer && (
+              {(effectivePeerProfile || peerProfile) && onToggleBlockPeer && (
                 <button
                   type="button"
                   onClick={() => {
                     setShowMenu(false);
-                    onToggleBlockPeer(peerProfile);
+                    onToggleBlockPeer((effectivePeerProfile || peerProfile)!);
                   }}
                   className="w-full px-4 py-2.5 text-left hover:bg-rose-50 dark:hover:bg-rose-950/30 text-rose-600 dark:text-rose-400 flex items-center gap-2.5"
                 >
@@ -1295,12 +1567,25 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               )}
               <button
                 type="button"
+                onClick={() => {
+                  setShowMenu(false);
+                  setClearAllError('');
+                  setAlsoDeleteRecent(false);
+                  setShowClearAllModal(true);
+                }}
+                className="w-full px-4 py-2.5 text-left hover:bg-rose-50 dark:hover:bg-rose-950/30 text-rose-600 dark:text-rose-400 flex items-center gap-2.5"
+              >
+                <Trash2 className="w-4 h-4" />
+                <span>{t(language, 'deleteAllMessages')}</span>
+              </button>
+              <button
+                type="button"
                 onClick={async () => {
                   setShowMenu(false);
                   await submitAbuseReport({
                     reporterId: myProfile.uid,
                     targetType: inboxEntry.type === 'group' ? 'group' : 'user',
-                    targetId: peerProfile?.uid || convId,
+                    targetId: (effectivePeerProfile || peerProfile)?.uid || convId,
                     reason: 'Inappropriate behavior / spam',
                     details: `Reported from conversation ${convId}`,
                   });
@@ -1343,26 +1628,37 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
       )}
 
       {/* Reconnecting / Offline / Transient Error Notice */}
-      {(isConnectionOffline || statusNotice) && (
+      {(connectionBannerText || statusNotice) && (
         <div className="px-3 py-1.5 bg-amber-50/95 dark:bg-[#182229]/95 border-b border-amber-200/70 dark:border-slate-800 flex items-center justify-between gap-2 text-[11px] text-amber-800 dark:text-amber-300 z-10">
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 min-w-0">
             <WifiOff className="w-3.5 h-3.5 shrink-0" />
-            <span>
-              {statusNotice ||
-                (!navigator.onLine
-                  ? 'You appear offline — messages can be retried once reconnected.'
-                  : 'Reconnecting real-time updates...')}
-            </span>
+            <span className="truncate">{statusNotice || connectionBannerText}</span>
           </div>
-          {statusNotice && (
-            <button
-              type="button"
-              onClick={() => setStatusNotice('')}
-              className="p-0.5 text-slate-500"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          )}
+          <div className="flex items-center gap-1.5 shrink-0">
+            {canRetryConnection && !statusNotice && (
+              <button
+                type="button"
+                onClick={() => {
+                  presenceService.refresh();
+                  flushOfflineOutbox(true).catch(() => {});
+                  testConnection().catch(() => {});
+                }}
+                className="px-2 py-0.5 rounded-md bg-amber-600/15 hover:bg-amber-600/25 text-amber-900 dark:text-amber-200 font-semibold flex items-center gap-1"
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span>Retry</span>
+              </button>
+            )}
+            {statusNotice && (
+              <button
+                type="button"
+                onClick={() => setStatusNotice('')}
+                className="p-0.5 text-slate-500"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -1373,7 +1669,9 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
           if (activeActionMsgId) setActiveActionMsgId(null);
         }}
       >
-        {messages.length >= msgLimit && (
+        {messages.length >= msgLimit &&
+          (effectiveClearedBeforeMs === 0 ||
+            (messages[0] && (getTimestampMs(messages[0].createdAt) ?? 0) >= effectiveClearedBeforeMs)) && (
           <div className="text-center py-2">
             <button
               type="button"
@@ -1405,7 +1703,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
           if (item.kind === 'pending') {
             const p = item.pending;
             return (
-              <div key={p.tempId} className="flex flex-col items-end mt-1.5">
+              <div key={item.key} className="flex flex-col items-end mt-1.5">
                 <div className="relative max-w-[82%] sm:max-w-[66%] rounded-lg rounded-tr-none bg-[#D9FDD3] dark:bg-[#005C4B] text-[#111B21] dark:text-[#E9EDEF] px-3 py-1.5 text-[14px] shadow-[0_1px_0.5px_rgba(11,20,26,0.13)]">
                   {p.replyPreview && (
                     <div className="mb-1.5 px-2.5 py-1.5 rounded-md bg-black/[0.05] dark:bg-black/25 border border-black/[0.08] text-xs opacity-80">
@@ -1418,11 +1716,27 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                       <span>{formatMsgTime(p.createdAtMs)}</span>
                       {p.status === 'sending' ? (
                         <Clock className="w-3 h-3" />
+                      ) : p.status === 'queued' ? (
+                        <Clock className="w-3 h-3 text-amber-600 dark:text-amber-400" />
                       ) : (
                         <AlertCircle className="w-3.5 h-3.5 text-rose-600" />
                       )}
                     </span>
                   </div>
+                  {p.status === 'queued' && (
+                    <div className="mt-1 flex items-center justify-end gap-2 text-[10.5px] text-amber-700 dark:text-amber-300">
+                      <span>{t(language, 'offlineQueued')}</span>
+                      {navigator.onLine && (
+                        <button
+                          type="button"
+                          onClick={() => flushOfflineOutbox(true).catch(() => {})}
+                          className="underline font-semibold"
+                        >
+                          Sync now
+                        </button>
+                      )}
+                    </div>
+                  )}
                   {p.status === 'failed' && (
                     <button
                       type="button"
@@ -1446,8 +1760,12 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
 
           const msg = item.msg;
           const isMine = msg.senderId === myProfile.uid;
-          const isRead = (msg.readByIds || []).some((uid) => uid !== msg.senderId);
-          const isDelivered = isRead || (msg.deliveredByIds || []).some((uid) => uid !== msg.senderId);
+          const isPendingServerWrite = Boolean(msg.pendingSync);
+          const isRead =
+            !isPendingServerWrite && (msg.readByIds || []).some((uid) => uid !== msg.senderId);
+          const isDelivered =
+            !isPendingServerWrite &&
+            (isRead || (msg.deliveredByIds || []).some((uid) => uid !== msg.senderId));
           const displayText = getDisplayText(msg);
           const isHighlighted = highlightedMsgId === msg.id;
 
@@ -1474,7 +1792,12 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
               )}
               <span>{formatMsgTime(msg.createdAt)}</span>
               {isMine && !msg.deletedForEveryone && (
-                isRead ? (
+                isPendingServerWrite ? (
+                  <Clock
+                    className="w-3.5 h-3.5 text-[#667781] dark:text-[#99A8B0]"
+                    aria-label="Sending"
+                  />
+                ) : isRead ? (
                   <CheckCheck className="w-4 h-4 text-[#53BDEB]" aria-label="Read" />
                 ) : isDelivered ? (
                   <CheckCheck
@@ -1493,7 +1816,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
 
           return (
             <div
-              key={msg.id}
+              key={item.key}
               id={`msg-row-${msg.id}`}
               className={`flex flex-col ${isMine ? 'items-end' : 'items-start'} ${
                 item.isFirstInRun ? 'mt-2' : 'mt-0.5'
@@ -1660,11 +1983,28 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                     )}
 
                     {msg.type === 'video' && msg.mediaUrl && (
-                      <video
-                        src={msg.mediaUrl}
-                        controls
-                        className="max-h-72 rounded-lg mb-1 w-full bg-black"
-                      />
+                      <div className="mb-1 space-y-1">
+                        <video
+                          src={msg.mediaUrl}
+                          controls
+                          className="max-h-72 rounded-lg w-full bg-black"
+                        />
+                        {onOpenInVideoPlayer && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onOpenInVideoPlayer({
+                                url: msg.mediaUrl!,
+                                fileName: msg.mediaName || `chat_video_${msg.id}.mp4`,
+                              })
+                            }
+                            className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 hover:underline"
+                          >
+                            <Play className="w-3 h-3" />
+                            <span>Open in WAQAS VIDEO PLAYER</span>
+                          </button>
+                        )}
+                      </div>
                     )}
 
                     {(msg.type === 'voice' || msg.type === 'audio') && msg.mediaUrl && (
@@ -1880,7 +2220,11 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
             <p className="truncate font-medium text-slate-800 dark:text-slate-100">
               {uploadState.error
                 ? `Failed: ${uploadState.file.name} (${uploadState.error})`
-                : `Uploading ${uploadState.file.name} (${uploadState.progress}%)`}
+                : `Uploading ${uploadState.file.name} (${uploadState.progress}%${
+                    typeof uploadState.bytesTransferred === 'number' && uploadState.file.size > 1024 * 1024
+                      ? ` · ${formatBytes(uploadState.bytesTransferred)} / ${formatBytes(uploadState.file.size)}`
+                      : ''
+                  })`}
             </p>
             {!uploadState.error && (
               <div className="h-1.5 bg-slate-200 dark:bg-slate-700 rounded-full mt-1 overflow-hidden">
@@ -2455,6 +2799,88 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                 onClick={() => {
                   setDeleteError('');
                   setDeleteTargetMsg(null);
+                }}
+                className="w-full py-2.5 px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-300"
+              >
+                {t(language, 'cancel')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete All Messages Confirmation Modal */}
+      {showClearAllModal && (
+        <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="max-w-sm w-full rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-800 p-5 shadow-2xl space-y-4">
+            <div className="space-y-1.5">
+              <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                {t(language, 'deleteAllMessagesTitle')}
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                {t(language, 'deleteAllMessagesDesc')}
+              </p>
+            </div>
+
+            {clearAllError && (
+              <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-300">
+                {clearAllError}
+              </div>
+            )}
+
+            <label className="flex items-start gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={alsoDeleteRecent}
+                onChange={(e) => setAlsoDeleteRecent(e.target.checked)}
+                className="mt-0.5"
+              />
+              <span>
+                Also unsend my recent messages (&lt;15 min) for everyone in this chat
+              </span>
+            </label>
+
+            <div className="flex flex-col gap-2">
+              <button
+                type="button"
+                disabled={clearAllBusy}
+                onClick={async () => {
+                  setClearAllBusy(true);
+                  setClearAllError('');
+                  try {
+                    const lastMsg = messages[messages.length - 1];
+                    const knownLatestMs = lastMsg ? getTimestampMs(lastMsg.createdAt) ?? undefined : undefined;
+                    if (alsoDeleteRecent) {
+                      await deleteMyRecentMessagesForEveryone(convId, myProfile.uid);
+                    }
+                    const clearedTs = await clearAllMessagesForMe(
+                      myProfile.uid,
+                      convId,
+                      knownLatestMs
+                    );
+                    setOptimisticClearedMap((prev) => ({ ...prev, [convId]: clearedTs }));
+                    setPendingMessages((prev) => prev.filter((p) => p.convId !== convId));
+                    setReplyTo(null);
+                    setEditingMsg(null);
+                    setShowClearAllModal(false);
+                    setStatusNotice('All messages in this chat were cleared for you.');
+                  } catch (err) {
+                    setClearAllError(formatAppError(err, 'firestore'));
+                  } finally {
+                    setClearAllBusy(false);
+                  }
+                }}
+                className="w-full py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white text-xs font-semibold"
+              >
+                {clearAllBusy ? 'Clearing...' : t(language, 'deleteAllForMe')}
+              </button>
+
+              <button
+                type="button"
+                disabled={clearAllBusy}
+                onClick={() => {
+                  setClearAllError('');
+                  setShowClearAllModal(false);
                 }}
                 className="w-full py-2.5 px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-300"
               >

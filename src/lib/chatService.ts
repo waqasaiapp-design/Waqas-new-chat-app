@@ -39,9 +39,24 @@ import {
   db,
   ensureFreshVerifiedToken,
   handleFirestoreError,
+  isConnectivityOrOfflineError,
   OperationType,
 } from './firebase';
 import { deleteUploadedMediaFile } from './mediaUpload';
+import { setSyncStatusPatch } from './offlineStore';
+
+function handleSnapshotError(err: unknown, op: OperationType, path: string): void {
+  if (isConnectivityOrOfflineError(err)) {
+    const isOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
+    setSyncStatusPatch({
+      mode: isOnline ? 'sync-error' : 'offline',
+      isOnline,
+      lastError: isOnline ? 'Online sync unavailable right now.' : '',
+    });
+    return;
+  }
+  handleFirestoreError(err, op, path);
+}
 
 export function generateWaqasId(uid: string): string {
   const clean = uid.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
@@ -394,6 +409,8 @@ export async function updatePrivatePreferences(
       UserPrivateInfo,
       | 'pinHash'
       | 'biometricEnabled'
+      | 'biometricCredentialId'
+      | 'autoLockTimeoutMs'
       | 'notifyMessages'
       | 'notifyCalls'
       | 'notifyGroups'
@@ -631,9 +648,24 @@ export async function isBlockedBetweenUsers(myUid: string, peerUid: string): Pro
 
 export async function syncAllowedViewersFromContacts(
   myUid: string,
-  contacts: ContactRecord[]
+  contacts: ContactRecord[],
+  extraAllowedUids: string[] = []
 ): Promise<void> {
-  if (!myUid || contacts.length === 0) return;
+  if (!myUid) return;
+  const blockedSet = new Set(contacts.filter((c) => c.blocked).map((c) => c.contactUid));
+  const desiredMap = new Map<string, boolean>();
+  for (const c of contacts) {
+    if (c.contactUid && c.contactUid !== myUid) {
+      desiredMap.set(c.contactUid, !c.blocked);
+    }
+  }
+  for (const peerUid of extraAllowedUids) {
+    if (peerUid && peerUid !== myUid && !blockedSet.has(peerUid) && !desiredMap.has(peerUid)) {
+      desiredMap.set(peerUid, true);
+    }
+  }
+  if (desiredMap.size === 0) return;
+
   try {
     const existingSnap = await getDocs(
       query(collection(db, 'users', myUid, 'allowedViewers'), limit(200))
@@ -645,15 +677,15 @@ export async function syncAllowedViewersFromContacts(
 
     const batch = writeBatch(db);
     let pendingWrites = 0;
-    for (const c of contacts) {
-      const desired = !c.blocked;
-      if (existingMap.get(c.contactUid) !== desired) {
-        batch.set(doc(db, 'users', myUid, 'allowedViewers', c.contactUid), {
-          viewerUid: c.contactUid,
+    for (const [viewerUid, desired] of desiredMap.entries()) {
+      if (existingMap.get(viewerUid) !== desired) {
+        batch.set(doc(db, 'users', myUid, 'allowedViewers', viewerUid), {
+          viewerUid,
           allowed: desired,
           updatedAt: serverTimestamp(),
         });
         pendingWrites += 1;
+        if (pendingWrites >= 450) break;
       }
     }
     if (pendingWrites > 0) {
@@ -710,9 +742,12 @@ export function subscribeUserProfile(
   return onSnapshot(
     doc(db, 'users', uid),
     (snap) => {
+      if (!snap.metadata.fromCache) {
+        setSyncStatusPatch({ mode: 'online-synced', isOnline: true, lastSyncedAtMs: Date.now(), lastError: '' });
+      }
       cb(snap.exists() ? (snap.data() as UserProfile) : null);
     },
-    (err) => handleFirestoreError(err, OperationType.GET, path)
+    (err) => handleSnapshotError(err, OperationType.GET, path)
   );
 }
 
@@ -736,7 +771,7 @@ export function subscribeRegisteredUsersDirectory(
         .sort((a, b) => (a.usernameLower || '').localeCompare(b.usernameLower || ''));
       cb(list);
     },
-    (err) => handleFirestoreError(err, OperationType.LIST, 'users')
+    (err) => handleSnapshotError(err, OperationType.LIST, 'users')
   );
 }
 
@@ -749,9 +784,12 @@ export function subscribeContacts(
   return onSnapshot(
     q,
     (snap) => {
+      if (!snap.metadata.fromCache) {
+        setSyncStatusPatch({ mode: 'online-synced', isOnline: true, lastSyncedAtMs: Date.now(), lastError: '' });
+      }
       cb(snap.docs.map((d) => d.data() as ContactRecord));
     },
-    (err) => handleFirestoreError(err, OperationType.LIST, path)
+    (err) => handleSnapshotError(err, OperationType.LIST, path)
   );
 }
 
@@ -768,9 +806,12 @@ export function subscribeInbox(
   return onSnapshot(
     q,
     (snap) => {
+      if (!snap.metadata.fromCache) {
+        setSyncStatusPatch({ mode: 'online-synced', isOnline: true, lastSyncedAtMs: Date.now(), lastError: '' });
+      }
       cb(snap.docs.map((d) => d.data() as InboxEntry));
     },
-    (err) => handleFirestoreError(err, OperationType.LIST, path)
+    (err) => handleSnapshotError(err, OperationType.LIST, path)
   );
 }
 
@@ -1013,7 +1054,10 @@ export async function joinGroupByInviteCode(
 export function subscribeConversationMessages(
   convId: string,
   msgLimit: number,
-  cb: (messages: ChatMessage[]) => void
+  cb: (
+    messages: ChatMessage[],
+    meta?: { fromCache: boolean; hasPendingWrites: boolean }
+  ) => void
 ): () => void {
   const path = `conversations/${convId}/messages`;
   const q = query(
@@ -1023,13 +1067,24 @@ export function subscribeConversationMessages(
   );
   return onSnapshot(
     q,
+    { includeMetadataChanges: true },
     (snap) => {
+      if (!snap.metadata.fromCache) {
+        setSyncStatusPatch({ mode: 'online-synced', isOnline: true, lastSyncedAtMs: Date.now(), lastError: '' });
+      }
       const list = snap.docs
-        .map((d) => ({ id: d.id, ...(d.data() as Omit<ChatMessage, 'id'>) }))
+        .map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<ChatMessage, 'id'>),
+          pendingSync: d.metadata.hasPendingWrites,
+        }))
         .reverse();
-      cb(list);
+      cb(list, {
+        fromCache: snap.metadata.fromCache,
+        hasPendingWrites: snap.metadata.hasPendingWrites,
+      });
     },
-    (err) => handleFirestoreError(err, OperationType.LIST, path)
+    (err) => handleSnapshotError(err, OperationType.LIST, path)
   );
 }
 
@@ -1042,11 +1097,12 @@ export function subscribeConversationMembers(
   return onSnapshot(
     q,
     (snap) => cb(snap.docs.map((d) => d.data() as ConversationMember)),
-    (err) => handleFirestoreError(err, OperationType.LIST, path)
+    (err) => handleSnapshotError(err, OperationType.LIST, path)
   );
 }
 
 export async function sendChatMessage(params: {
+  messageId?: string;
   convId: string;
   convType: 'direct' | 'group';
   convTitle: string;
@@ -1070,6 +1126,7 @@ export async function sendChatMessage(params: {
   viewOnce?: boolean;
 }): Promise<string> {
   const {
+    messageId: customMessageId,
     convId,
     convType,
     convTitle,
@@ -1096,7 +1153,7 @@ export async function sendChatMessage(params: {
   const isViewOnce = Boolean(
     viewOnce && (type === 'image' || type === 'video' || type === 'voice' || type === 'audio')
   );
-  const messageId = `msg_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
+  const messageId = customMessageId || `msg_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
   const previewText = isViewOnce
     ? type === 'image'
       ? 'View Once Photo'
@@ -1300,6 +1357,109 @@ export async function deleteMessageForMe(
   }
 }
 
+export async function clearAllMessagesForMe(
+  myUid: string,
+  convId: string,
+  knownLatestMs?: number
+): Promise<number> {
+  const path = `users/${myUid}/inbox/${convId}`;
+  try {
+    let latestServerMs = knownLatestMs || 0;
+    try {
+      const latestSnap = await getDocs(
+        query(
+          collection(db, 'conversations', convId, 'messages'),
+          orderBy('createdAt', 'desc'),
+          limit(1)
+        )
+      );
+      if (!latestSnap.empty) {
+        const ts = latestSnap.docs[0].data()?.createdAt as
+          | { toMillis?: () => number; toDate?: () => Date }
+          | number
+          | undefined;
+        if (typeof ts === 'number') {
+          latestServerMs = Math.max(latestServerMs, ts);
+        } else if (typeof ts?.toMillis === 'function') {
+          latestServerMs = Math.max(latestServerMs, ts.toMillis());
+        } else if (typeof ts?.toDate === 'function') {
+          latestServerMs = Math.max(latestServerMs, ts.toDate().getTime());
+        }
+      }
+    } catch {
+      // Fallback to local clock if newest message lookup fails
+    }
+
+    const clearedBeforeMs = Math.max(latestServerMs + 1, Date.now());
+    await updateDoc(doc(db, 'users', myUid, 'inbox', convId), {
+      clearedBeforeMs,
+      lastMessagePreview: 'Messages cleared',
+      unreadCount: 0,
+      updatedAt: serverTimestamp(),
+    });
+    return clearedBeforeMs;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteMyRecentMessagesForEveryone(
+  convId: string,
+  myUid: string
+): Promise<number> {
+  const path = `conversations/${convId}/messages`;
+  try {
+    const snap = await getDocs(
+      query(
+        collection(db, 'conversations', convId, 'messages'),
+        orderBy('createdAt', 'desc'),
+        limit(100)
+      )
+    );
+    const nowMs = Date.now();
+    const eligible = snap.docs.filter((d) => {
+      const data = d.data() as ChatMessage;
+      if (data.senderId !== myUid || data.deletedForEveryone) return false;
+      const ts = data.createdAt as
+        | { toMillis?: () => number; toDate?: () => Date }
+        | number
+        | undefined;
+      const createdMs =
+        typeof ts === 'number'
+          ? ts
+          : typeof ts?.toMillis === 'function'
+            ? ts.toMillis()
+            : typeof ts?.toDate === 'function'
+              ? ts.toDate().getTime()
+              : null;
+      return createdMs !== null && nowMs - createdMs < 15 * 60 * 1000;
+    });
+
+    if (eligible.length === 0) return 0;
+
+    const batch = writeBatch(db);
+    const mediaToDelete: string[] = [];
+    eligible.forEach((d) => {
+      const data = d.data() as ChatMessage;
+      if (data.mediaUrl) mediaToDelete.push(data.mediaUrl);
+      batch.update(d.ref, {
+        text: '',
+        ciphertext: '',
+        iv: '',
+        mediaUrl: '',
+        deletedForEveryone: true,
+        updatedAt: serverTimestamp(),
+      });
+    });
+
+    await batch.commit();
+    await Promise.all(mediaToDelete.map((u) => deleteUploadedMediaFile(u).catch(() => {})));
+    return eligible.length;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
 export async function toggleMessageReaction(
   convId: string,
   messageId: string,
@@ -1410,24 +1570,79 @@ export async function publishStatusUpdate(params: {
   }
 }
 
-export function subscribeActiveStatuses(cb: (statuses: StatusUpdate[]) => void): () => void {
-  const q = query(
+export function subscribeActiveStatuses(
+  myUid: string,
+  cb: (statuses: StatusUpdate[]) => void
+): () => void {
+  const ownMap = new Map<string, StatusUpdate>();
+  const activeMap = new Map<string, StatusUpdate>();
+  const prunedIds = new Set<string>();
+
+  const emitCombined = () => {
+    const now = Date.now();
+    const merged = new Map<string, StatusUpdate>();
+
+    for (const [id, st] of activeMap.entries()) {
+      if (typeof st.expiresAtMs === 'number' && st.expiresAtMs > now) {
+        merged.set(id, st);
+      }
+    }
+    for (const [id, st] of ownMap.entries()) {
+      if (typeof st.expiresAtMs === 'number' && st.expiresAtMs > now) {
+        merged.set(id, st);
+      } else if (st.uid === myUid && !prunedIds.has(id)) {
+        prunedIds.add(id);
+        deleteDoc(doc(db, 'statuses', id)).catch(() => {});
+      }
+    }
+
+    const fresh = Array.from(merged.values()).sort((a, b) => b.expiresAtMs - a.expiresAtMs);
+    cb(fresh);
+  };
+
+  // Own statuses query (never displaced by peer statuses at query limit)
+  const ownQ = query(
     collection(db, 'statuses'),
-    where('privacy', 'in', ['everyone', 'contacts']),
+    where('uid', '==', myUid),
+    limit(50)
+  );
+
+  // Active global/peer statuses query (single-field expiresAtMs index — never returns expired items)
+  const activeQ = query(
+    collection(db, 'statuses'),
+    where('expiresAtMs', '>', Date.now() - 60_000),
+    orderBy('expiresAtMs', 'desc'),
     limit(100)
   );
-  return onSnapshot(
-    q,
+
+  const unsubOwn = onSnapshot(
+    ownQ,
     (snap) => {
-      const now = Date.now();
-      const fresh = snap.docs
-        .map((d) => ({ id: d.id, ...(d.data() as Omit<StatusUpdate, 'id'>) }))
-        .filter((s) => typeof s.expiresAtMs === 'number' && s.expiresAtMs > now)
-        .sort((a, b) => b.expiresAtMs - a.expiresAtMs);
-      cb(fresh);
+      ownMap.clear();
+      snap.docs.forEach((d) => {
+        ownMap.set(d.id, { id: d.id, ...(d.data() as Omit<StatusUpdate, 'id'>) });
+      });
+      emitCombined();
     },
-    (err) => handleFirestoreError(err, OperationType.LIST, 'statuses')
+    (err) => handleSnapshotError(err, OperationType.LIST, 'statuses')
   );
+
+  const unsubActive = onSnapshot(
+    activeQ,
+    (snap) => {
+      activeMap.clear();
+      snap.docs.forEach((d) => {
+        activeMap.set(d.id, { id: d.id, ...(d.data() as Omit<StatusUpdate, 'id'>) });
+      });
+      emitCombined();
+    },
+    (err) => handleSnapshotError(err, OperationType.LIST, 'statuses')
+  );
+
+  return () => {
+    unsubOwn();
+    unsubActive();
+  };
 }
 
 export async function recordStatusView(
@@ -1535,7 +1750,7 @@ export function subscribeCallHistory(
       });
       cb(list);
     },
-    (err) => handleFirestoreError(err, OperationType.LIST, 'calls')
+    (err) => handleSnapshotError(err, OperationType.LIST, 'calls')
   );
 }
 
@@ -1782,7 +1997,7 @@ export function subscribeLinkedDevices(
       });
       cb(list);
     },
-    (err) => handleFirestoreError(err, OperationType.LIST, path)
+    (err) => handleSnapshotError(err, OperationType.LIST, path)
   );
 }
 

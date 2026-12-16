@@ -13,6 +13,7 @@ import {
   searchRegisteredUsers,
   subscribeRegisteredUsersDirectory,
 } from '../lib/chatService';
+import { loadCachedPeerProfiles, saveCachedPeerProfiles } from '../lib/offlineStore';
 import { presenceService } from '../lib/presenceService';
 import {
   canSeeUserProfilePhoto,
@@ -70,18 +71,42 @@ export const OnlineStatusPanel: React.FC<OnlineStatusPanelProps> = ({
     };
   }, []);
 
-  // Real-time bounded Firestore user directory listener
+  // Real-time bounded Firestore user directory listener + immediate IndexedDB cache hydration
   useEffect(() => {
-    setLoadingDirectory(true);
+    let active = true;
+    loadCachedPeerProfiles().then((cached) => {
+      if (!active) return;
+      const cachedList = (Object.values(cached) as UserProfile[]).filter(
+        (u) => u.uid !== myProfile.uid
+      );
+      if (cachedList.length > 0) {
+        setDirectoryUsers((prev) => (prev.length > 0 ? prev : cachedList));
+        setLoadingDirectory(false);
+      } else if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setLoadingDirectory(false);
+      }
+    });
+
+    const safetyTimer = window.setTimeout(() => {
+      if (active) setLoadingDirectory(false);
+    }, 3500);
+
     const unsub = subscribeRegisteredUsersDirectory(myProfile.uid, (users) => {
+      if (!active) return;
       setDirectoryUsers(users);
       setLoadingDirectory(false);
+      saveCachedPeerProfiles(users).catch(() => {});
     });
-    return unsub;
+    return () => {
+      active = false;
+      window.clearTimeout(safetyTimer);
+      unsub();
+    };
   }, [myProfile.uid]);
 
   const loadAllowedContactMap = useCallback(
     async (users: UserProfile[]) => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
       const targetUids = users
         .filter(
           (u) =>
@@ -91,8 +116,12 @@ export const OnlineStatusPanel: React.FC<OnlineStatusPanelProps> = ({
         )
         .map((u) => u.uid);
       if (targetUids.length === 0) return;
-      const map = await fetchAllowedContactViewerMap(myProfile.uid, targetUids);
-      setAllowedViewersMap((prev) => ({ ...prev, ...map }));
+      try {
+        const map = await fetchAllowedContactViewerMap(myProfile.uid, targetUids);
+        setAllowedViewersMap((prev) => ({ ...prev, ...map }));
+      } catch {
+        // ignore offline/transient errors
+      }
     },
     [myProfile.uid]
   );
@@ -113,7 +142,7 @@ export const OnlineStatusPanel: React.FC<OnlineStatusPanelProps> = ({
   // Trigger extra server query if search term isn't only matched locally
   useEffect(() => {
     const q = searchQuery.trim();
-    if (q.length < 2) {
+    if (q.length < 2 || (typeof navigator !== 'undefined' && !navigator.onLine)) {
       setExtraSearchUsers([]);
       return;
     }

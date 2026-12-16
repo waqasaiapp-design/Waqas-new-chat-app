@@ -20,6 +20,7 @@ import {
   submitAbuseReport,
   subscribeUserProfile,
 } from '../lib/chatService';
+import { loadCachedPeerProfiles, saveCachedPeerProfiles } from '../lib/offlineStore';
 import { presenceService } from '../lib/presenceService';
 import { canSeeUserProfilePhoto, resolveVisiblePresence } from '../lib/presenceUtils';
 import { ContactRecord, Language, UserProfile } from '../types/chat';
@@ -63,17 +64,25 @@ export const ContactsPanel: React.FC<ContactsPanelProps> = ({
   }, []);
 
   useEffect(() => {
+    let active = true;
+    loadCachedPeerProfiles().then((cached) => {
+      if (active && Object.keys(cached).length > 0) {
+        setSavedProfiles((prev) => ({ ...cached, ...prev }));
+      }
+    });
     const unsubs: Array<() => void> = [];
-    for (const c of contacts.slice(0, 25)) {
+    for (const c of contacts.slice(0, 100)) {
       unsubs.push(
         subscribeUserProfile(c.contactUid, (prof) => {
           if (prof) {
             setSavedProfiles((prev) => ({ ...prev, [c.contactUid]: prof }));
+            saveCachedPeerProfiles([prof]).catch(() => {});
           }
         })
       );
     }
     return () => {
+      active = false;
       unsubs.forEach((u) => u());
     };
   }, [contacts]);
@@ -86,10 +95,13 @@ export const ContactsPanel: React.FC<ContactsPanelProps> = ({
       ])
     );
     if (uids.length === 0) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
     let active = true;
-    fetchAllowedContactViewerMap(myProfile.uid, uids).then((map) => {
-      if (active) setAllowedViewersMap((prev) => ({ ...prev, ...map }));
-    });
+    fetchAllowedContactViewerMap(myProfile.uid, uids)
+      .then((map) => {
+        if (active) setAllowedViewersMap((prev) => ({ ...prev, ...map }));
+      })
+      .catch(() => {});
     return () => {
       active = false;
     };
@@ -97,11 +109,37 @@ export const ContactsPanel: React.FC<ContactsPanelProps> = ({
 
   const handleSearch = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!queryText.trim()) return;
+    const raw = queryText.trim();
+    if (!raw) return;
+    setSyncMessage('');
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      const q = raw.toLowerCase().replace(/^@/, '');
+      const localMatches = (Object.values(savedProfiles) as UserProfile[]).filter(
+        (u) =>
+          u.uid !== myProfile.uid &&
+          (u.fullName.toLowerCase().includes(q) ||
+            u.usernameLower?.includes(q) ||
+            u.waqasId?.toLowerCase().includes(q))
+      );
+      setSearchResults(localMatches);
+      setSyncMessage(
+        localMatches.length > 0
+          ? 'Offline Mode: showing matching cached contacts only. Connect to the internet to discover new users.'
+          : 'Offline Mode: cannot search uncached users without internet.'
+      );
+      return;
+    }
+
     setSearching(true);
     try {
-      const list = await searchRegisteredUsers(queryText, myProfile.uid);
+      const list = await searchRegisteredUsers(raw, myProfile.uid);
       setSearchResults(list);
+      if (list.length > 0) {
+        saveCachedPeerProfiles(list).catch(() => {});
+      }
+    } catch {
+      setSyncMessage('Could not reach the user directory right now. Check your connection.');
     } finally {
       setSearching(false);
     }
@@ -368,6 +406,8 @@ export const ContactsPanel: React.FC<ContactsPanelProps> = ({
                               {resolved?.statusLabel || 'Offline'}
                             </span>
                           </>
+                        ) : typeof navigator !== 'undefined' && !navigator.onLine ? (
+                          'Offline (cached contact)'
                         ) : (
                           'Loading profile...'
                         )}

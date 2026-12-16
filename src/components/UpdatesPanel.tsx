@@ -31,7 +31,8 @@ import {
   updateUserProfile,
 } from '../lib/chatService';
 import { formatAppError } from '../lib/firebase';
-import { uploadStatusMedia } from '../lib/mediaUpload';
+import { uploadStatusMedia, UploadTaskHandle } from '../lib/mediaUpload';
+import { loadCachedStatuses, saveCachedStatuses } from '../lib/offlineStore';
 import {
   ContactRecord,
   Language,
@@ -44,6 +45,8 @@ import {
 interface UpdatesPanelProps {
   myProfile: UserProfile;
   contacts: ContactRecord[];
+  peerProfiles?: Record<string, UserProfile>;
+  directPeerUids?: string[];
   language: Language;
   onOpenChatConv?: (convId: string) => void;
   onProfileUpdated?: () => Promise<void>;
@@ -74,7 +77,9 @@ const STORY_DURATION_MS = 6000;
 
 function formatStatusTime(ts: unknown, expiresAtMs: number): string {
   let ms = expiresAtMs - 24 * 60 * 60 * 1000;
-  if (typeof (ts as { toMillis?: () => number })?.toMillis === 'function') {
+  if (typeof ts === 'number') {
+    ms = ts;
+  } else if (typeof (ts as { toMillis?: () => number })?.toMillis === 'function') {
     ms = (ts as { toMillis: () => number }).toMillis();
   } else if (typeof (ts as { toDate?: () => Date })?.toDate === 'function') {
     ms = (ts as { toDate: () => Date }).toDate().getTime();
@@ -109,6 +114,11 @@ const SegmentedRingAvatar: React.FC<SegmentedRingAvatarProps> = ({
   unseenCount,
   size = 54,
 }) => {
+  const [imgFailed, setImgFailed] = useState(false);
+  useEffect(() => {
+    setImgFailed(false);
+  }, [photoUrl]);
+
   const stroke = 2.8;
   const radius = (size - stroke * 2) / 2;
   const cx = size / 2;
@@ -144,11 +154,12 @@ const SegmentedRingAvatar: React.FC<SegmentedRingAvatarProps> = ({
       <div
         className="absolute inset-[5px] rounded-full overflow-hidden bg-emerald-100 dark:bg-emerald-950 flex items-center justify-center font-semibold text-emerald-700 dark:text-emerald-300 text-sm"
       >
-        {photoUrl ? (
+        {photoUrl && !imgFailed ? (
           <img
             src={photoUrl}
             alt={name}
             referrerPolicy="no-referrer"
+            onError={() => setImgFailed(true)}
             className="w-full h-full object-cover"
           />
         ) : (
@@ -162,13 +173,17 @@ const SegmentedRingAvatar: React.FC<SegmentedRingAvatarProps> = ({
 export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
   myProfile,
   contacts,
+  peerProfiles = {},
+  directPeerUids = [],
   language,
   onOpenChatConv,
   onProfileUpdated,
 }) => {
   const [statuses, setStatuses] = useState<StatusUpdate[]>([]);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [allowedAuthors, setAllowedAuthors] = useState<Record<string, boolean>>({});
   const [myViewerCounts, setMyViewerCounts] = useState<Record<string, number>>({});
+  const [myAvatarErr, setMyAvatarErr] = useState(false);
   const [viewedIds, setViewedIds] = useState<Set<string>>(() => {
     try {
       const saved = localStorage.getItem(`waqas_viewed_statuses_${myProfile.uid}`);
@@ -215,6 +230,16 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
   const [lastReplyConvId, setLastReplyConvId] = useState<string | null>(null);
 
   const videoViewerRef = useRef<HTMLVideoElement | null>(null);
+  const uploadHandleRef = useRef<UploadTaskHandle | null>(null);
+
+  useEffect(() => {
+    setMyAvatarErr(false);
+  }, [myProfile.photoUrl]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     setPrivacyMode(
@@ -230,8 +255,22 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
   ]);
 
   useEffect(() => {
-    return subscribeActiveStatuses(setStatuses);
-  }, []);
+    let active = true;
+    loadCachedStatuses(myProfile.uid).then((cached) => {
+      if (active && cached.length > 0) {
+        setStatuses((prev) => (prev.length > 0 ? prev : cached));
+      }
+    });
+    const unsub = subscribeActiveStatuses(myProfile.uid, (fresh) => {
+      if (!active) return;
+      setStatuses(fresh);
+      saveCachedStatuses(myProfile.uid, fresh).catch(() => {});
+    });
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, [myProfile.uid]);
 
   // Generate local object URL preview for selected composer media
   useEffect(() => {
@@ -244,7 +283,15 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
     return () => URL.revokeObjectURL(url);
   }, [mediaFile]);
 
-  // Check `allowedViewers` for authors of `contacts`/`except` statuses
+  const blockedUidSet = useMemo(() => {
+    const set = new Set<string>();
+    contacts.forEach((c) => {
+      if (c.blocked) set.add(c.contactUid);
+    });
+    return set;
+  }, [contacts]);
+
+  // Saved non-blocked contacts map
   const contactMap = useMemo(() => {
     const map = new Map<string, ContactRecord>();
     contacts.forEach((c) => {
@@ -252,6 +299,8 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
     });
     return map;
   }, [contacts]);
+
+  const directPeerSet = useMemo(() => new Set(directPeerUids), [directPeerUids]);
 
   const peerAuthorUids = useMemo(() => {
     const set = new Set<string>();
@@ -263,17 +312,28 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
 
   useEffect(() => {
     if (peerAuthorUids.length === 0) return;
-    fetchAllowedContactViewerMap(myProfile.uid, peerAuthorUids)
-      .then(setAllowedAuthors)
-      .catch(() => {});
+    let active = true;
+    const refreshAllowed = () => {
+      fetchAllowedContactViewerMap(myProfile.uid, peerAuthorUids)
+        .then((map) => {
+          if (active) setAllowedAuthors(map);
+        })
+        .catch(() => {});
+    };
+    refreshAllowed();
+    const timer = window.setInterval(refreshAllowed, 20_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
   }, [myProfile.uid, peerAuthorUids.join(',')]);
 
   const myStatuses = useMemo(
     () =>
       statuses
-        .filter((s) => s.uid === myProfile.uid)
+        .filter((s) => s.uid === myProfile.uid && s.expiresAtMs > nowMs)
         .sort((a, b) => a.expiresAtMs - b.expiresAtMs),
-    [statuses, myProfile.uid]
+    [statuses, myProfile.uid, nowMs]
   );
 
   // Load real viewer counts for user's own active statuses
@@ -308,37 +368,53 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
   const visiblePeerStatuses = useMemo(() => {
     return statuses.filter((s) => {
       if (s.uid === myProfile.uid) return false;
+      if (typeof s.expiresAtMs !== 'number' || s.expiresAtMs <= nowMs) return false;
+      if (blockedUidSet.has(s.uid)) return false;
+
       const mode = getEffectivePrivacyMode(s);
       if (mode === 'everyone') return true;
       if (mode === 'only') {
         return Array.isArray(s.includedUids) && s.includedUids.includes(myProfile.uid);
       }
-      const isContact = contactMap.has(s.uid) || allowedAuthors[s.uid] === true;
-      if (!isContact) return false;
+
+      const isKnownFriend =
+        contactMap.has(s.uid) || allowedAuthors[s.uid] === true || directPeerSet.has(s.uid);
+      if (!isKnownFriend) return false;
+
       if (mode === 'except') {
         return !(Array.isArray(s.excludedUids) && s.excludedUids.includes(myProfile.uid));
       }
       return true;
     });
-  }, [statuses, myProfile.uid, contactMap, allowedAuthors]);
+  }, [statuses, myProfile.uid, nowMs, blockedUidSet, contactMap, allowedAuthors, directPeerSet]);
 
   const { unseenGroups, viewedGroups } = useMemo(() => {
     const byUid = new Map<string, AuthorStatusGroup>();
     for (const st of visiblePeerStatuses) {
+      const livePeer = peerProfiles[st.uid];
+      const resolvedName =
+        contactMap.get(st.uid)?.displayName || livePeer?.fullName || st.authorName;
+      const resolvedPhoto = livePeer?.photoUrl ?? st.authorPhoto;
       let grp = byUid.get(st.uid);
-      const savedName = contactMap.get(st.uid)?.displayName || st.authorName;
       if (!grp) {
         grp = {
           uid: st.uid,
-          authorName: savedName,
-          authorPhoto: st.authorPhoto,
+          authorName: resolvedName,
+          authorPhoto: resolvedPhoto,
           statuses: [],
           unseenCount: 0,
           latestMs: st.expiresAtMs,
         };
         byUid.set(st.uid, grp);
+      } else {
+        if (resolvedPhoto) grp.authorPhoto = resolvedPhoto;
+        grp.authorName = resolvedName;
       }
-      grp.statuses.push(st);
+      grp.statuses.push({
+        ...st,
+        authorName: resolvedName,
+        authorPhoto: resolvedPhoto,
+      });
       if (!viewedIds.has(st.id)) {
         grp.unseenCount += 1;
       }
@@ -357,7 +433,22 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
     unseen.sort((a, b) => b.latestMs - a.latestMs);
     viewed.sort((a, b) => b.latestMs - a.latestMs);
     return { unseenGroups: unseen, viewedGroups: viewed };
-  }, [visiblePeerStatuses, contactMap, viewedIds]);
+  }, [visiblePeerStatuses, contactMap, peerProfiles, viewedIds]);
+
+  const privacySelectablePeers = useMemo(() => {
+    const map = new Map<string, string>();
+    contacts.forEach((c) => {
+      if (!c.blocked && c.contactUid !== myProfile.uid) {
+        map.set(c.contactUid, c.displayName);
+      }
+    });
+    directPeerUids.forEach((uid) => {
+      if (uid !== myProfile.uid && !blockedUidSet.has(uid) && !map.has(uid)) {
+        map.set(uid, peerProfiles[uid]?.fullName || 'Chat Friend');
+      }
+    });
+    return Array.from(map.entries()).map(([uid, name]) => ({ uid, name }));
+  }, [contacts, directPeerUids, blockedUidSet, peerProfiles, myProfile.uid]);
 
   const activeStatus = viewerStack[viewerIndex] || null;
 
@@ -447,6 +538,10 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
   };
 
   const handleSavePrivacy = async () => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setComposerError('Connect to the internet to update status privacy settings.');
+      return;
+    }
     setSavingPrivacy(true);
     try {
       await updateUserProfile(myProfile, {
@@ -467,6 +562,10 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
   const handlePublish = async (e: React.FormEvent) => {
     e.preventDefault();
     setComposerError('');
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setComposerError('You are offline. Connect to the internet to publish a status update.');
+      return;
+    }
     if (composeType === 'text' && !statusText.trim()) {
       setComposerError('Please enter text for your status.');
       return;
@@ -498,7 +597,9 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
         });
       } else if (mediaFile) {
         const handle = uploadStatusMedia(mediaFile, myProfile.uid, setUploadPercent);
+        uploadHandleRef.current = handle;
         const uploaded = await handle.promise;
+        uploadHandleRef.current = null;
         await publishStatusUpdate({
           myProfile,
           type: uploaded.mediaMime.startsWith('video/') ? 'video' : 'image',
@@ -516,6 +617,7 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
       setMediaFile(null);
       setShowComposer(false);
     } catch (err) {
+      uploadHandleRef.current = null;
       setComposerError(formatAppError(err, 'storage'));
     } finally {
       setPublishing(false);
@@ -653,11 +755,12 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
                 />
               ) : (
                 <div className="w-14 h-14 rounded-full bg-emerald-100 dark:bg-emerald-950 overflow-hidden flex items-center justify-center font-bold text-lg text-emerald-700">
-                  {myProfile.photoUrl ? (
+                  {myProfile.photoUrl && !myAvatarErr ? (
                     <img
                       src={myProfile.photoUrl}
                       alt={myProfile.fullName}
                       referrerPolicy="no-referrer"
+                      onError={() => setMyAvatarErr(true)}
                       className="w-full h-full object-cover"
                     />
                   ) : (
@@ -958,8 +1061,8 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
                   ) : (
                     <div className="space-y-1">
                       <Camera className="w-7 h-7 mx-auto text-emerald-600" />
-                      <p className="text-xs font-medium">Choose Photo or Video (max 25 MB)</p>
-                      <p className="text-[11px] text-slate-400">Saved securely to Firebase Storage</p>
+                      <p className="text-xs font-medium">Choose Photo or Video (up to 500 MB)</p>
+                      <p className="text-[11px] text-slate-400">Resumable upload to Firebase Storage / chunked media server</p>
                     </div>
                   )}
                 </label>
@@ -988,12 +1091,24 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
                   </div>
                 </div>
 
-                {publishing && uploadPercent > 0 && (
-                  <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
-                    <div
-                      className="h-full bg-emerald-600 transition-all"
-                      style={{ width: `${uploadPercent}%` }}
-                    />
+                {publishing && (
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px] text-slate-500">
+                      <span>Uploading status media... {uploadPercent}%</span>
+                      <button
+                        type="button"
+                        onClick={() => uploadHandleRef.current?.cancel()}
+                        className="text-rose-600 font-semibold hover:underline"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                    <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                      <div
+                        className="h-full bg-emerald-600 transition-all"
+                        style={{ width: `${uploadPercent}%` }}
+                      />
+                    </div>
                   </div>
                 )}
               </div>
@@ -1080,32 +1195,30 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
                     ? 'Select contacts to exclude:'
                     : 'Select contacts to share with:'}
                 </p>
-                {contacts.filter((c) => !c.blocked).length === 0 ? (
+                {privacySelectablePeers.length === 0 ? (
                   <p className="text-[11px] text-slate-400">
-                    Add contacts first to customize per-contact status sharing.
+                    Add contacts or start a chat first to customize per-friend status sharing.
                   </p>
                 ) : (
                   <div className="max-h-44 overflow-y-auto space-y-1 pr-1">
-                    {contacts
-                      .filter((c) => !c.blocked)
-                      .map((c) => {
-                        const targetList = privacyMode === 'except' ? excludedUids : includedUids;
-                        const setter = privacyMode === 'except' ? setExcludedUids : setIncludedUids;
-                        const checked = targetList.includes(c.contactUid);
-                        return (
-                          <label
-                            key={c.contactUid}
-                            className="flex items-center justify-between p-2 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-900 cursor-pointer text-xs"
-                          >
-                            <span>{c.displayName}</span>
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={() => toggleSelectionUid(c.contactUid, targetList, setter)}
-                            />
-                          </label>
-                        );
-                      })}
+                    {privacySelectablePeers.map((c) => {
+                      const targetList = privacyMode === 'except' ? excludedUids : includedUids;
+                      const setter = privacyMode === 'except' ? setExcludedUids : setIncludedUids;
+                      const checked = targetList.includes(c.uid);
+                      return (
+                        <label
+                          key={c.uid}
+                          className="flex items-center justify-between p-2 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-900 cursor-pointer text-xs"
+                        >
+                          <span>{c.name}</span>
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleSelectionUid(c.uid, targetList, setter)}
+                          />
+                        </label>
+                      );
+                    })}
                   </div>
                 )}
               </div>

@@ -62,6 +62,8 @@
         "authMethod": { "type": "string", "enum": ["email", "phone", "google"] },
         "pinHash": { "type": "string", "maxLength": 128 },
         "biometricEnabled": { "type": "boolean" },
+        "biometricCredentialId": { "type": "string", "maxLength": 512 },
+        "autoLockTimeoutMs": { "type": "number" },
         "notifyMessages": { "type": "boolean" },
         "notifyCalls": { "type": "boolean" },
         "notifyGroups": { "type": "boolean" },
@@ -151,6 +153,7 @@
         "pinned": { "type": "boolean" },
         "archived": { "type": "boolean" },
         "locked": { "type": "boolean" },
+        "clearedBeforeMs": { "type": "number" },
         "mutedUntil": { "type": "number" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
