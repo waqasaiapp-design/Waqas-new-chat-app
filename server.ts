@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import dotenv from 'dotenv';
 import express, { NextFunction, Request, Response } from 'express';
 import rateLimit from 'express-rate-limit';
-import { getApp, getApps, initializeApp } from 'firebase-admin/app';
+import { cert, getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { getMessaging } from 'firebase-admin/messaging';
 import fs from 'fs';
@@ -30,6 +30,7 @@ import {
 import path from 'path';
 import { getFirestore } from 'firebase-admin/firestore';
 import { sweepExpiredStatusDocs, type StatusStore } from './server/statusExpiry';
+import { initCleanupDb } from './server/adminCredentials';
 import { createServer as createViteServer } from 'vite';
 import { WebSocket, WebSocketServer } from 'ws';
 
@@ -2264,13 +2265,43 @@ async function startServer(): Promise<void> {
   } catch {
     // ignore
   }
-  // Delete expired status documents even if their author never reopens the app. This needs Firebase Admin
-  // credentials (GOOGLE_APPLICATION_CREDENTIALS or FIREBASE_SERVICE_ACCOUNT_JSON); without them it logs once and stays off.
-  let docSweepDisabled = false;
+  // Delete expired status documents even if their author never reopens the app. Uses a SEPARATE Admin app built from
+  // FIREBASE_SERVICE_ACCOUNT_JSON (a service account limited to Cloud Datastore User); the default Admin app used for
+  // Auth/FCM is untouched. Without a valid key the job stays off and says so once. The key is never logged.
+  let cleanupDb: ReturnType<typeof getFirestore> | null = null;
+  let cleanupDisabled = false;
   const runDocSweep = async () => {
-    if (docSweepDisabled) return;
+    if (cleanupDisabled) return;
+    if (!cleanupDb) {
+      const init = initCleanupDb(process.env.FIREBASE_SERVICE_ACCOUNT_JSON, firebaseProjectId || undefined, {
+        createDb(account) {
+          const name = 'status-cleanup';
+          const app =
+            getApps().find((a) => a.name === name) ??
+            initializeApp(
+              {
+                credential: cert({
+                  projectId: account.projectId,
+                  clientEmail: account.clientEmail,
+                  privateKey: account.privateKey,
+                }),
+                projectId: account.projectId,
+              },
+              name
+            );
+          return getFirestore(app, parsedFirebaseConfig?.firestoreDatabaseId || '(default)');
+        },
+      });
+      if (!init.enabled) {
+        cleanupDisabled = true;
+        console.warn(`[status-expiry] ${init.message}`);
+        return;
+      }
+      cleanupDb = init.db;
+      console.log('[status-expiry] Firestore cleanup enabled.');
+    }
+    const adminDb = cleanupDb;
     try {
-      const adminDb = getFirestore(adminApp, parsedFirebaseConfig?.firestoreDatabaseId || '(default)');
       const store: StatusStore = {
         async listExpired(cutoffMs, max) {
           const snap = await adminDb.collection('statuses').where('expiresAtMs', '<', cutoffMs).limit(max).get();
@@ -2283,8 +2314,9 @@ async function startServer(): Promise<void> {
       const r = await sweepExpiredStatusDocs(store, deleteStatusAssetByUrl);
       if (r.scanned > 0) console.log(`[status-expiry] scanned=${r.scanned} docs=${r.deletedDocs} media=${r.deletedMedia} failed=${r.failed}`);
     } catch (e) {
-      docSweepDisabled = true;
-      console.warn(`[status-expiry] Firestore cleanup disabled (no Admin credentials?): ${(e as Error)?.message?.slice(0, 160)}`);
+      // Permission/network problems: report the error code only (never the message, which could echo request details).
+      const code = (e as { code?: string | number })?.code;
+      console.warn(`[status-expiry] cleanup run failed (code ${code ?? 'unknown'}); will retry next hour. Check the service account has the Cloud Datastore User role.`);
     }
   };
   setTimeout(() => void runDocSweep(), 90_000).unref();
