@@ -2,14 +2,36 @@ import crypto from 'crypto';
 import dotenv from 'dotenv';
 import express, { NextFunction, Request, Response } from 'express';
 import rateLimit from 'express-rate-limit';
-import { getApp, getApps, initializeApp } from 'firebase-admin/app';
+import { cert, getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { getMessaging } from 'firebase-admin/messaging';
 import fs from 'fs';
 import http from 'http';
 import multer from 'multer';
 import os from 'os';
+import {
+  cloudinary,
+  CLOUDINARY_CLOUD_NAME,
+  CLOUDINARY_ENABLED,
+  CLOUDINARY_ROOT_FOLDER,
+  TMP_UPLOADS_DIR,
+  logCloudinaryError,
+  maxBytesForMime,
+  parseCloudinaryUrl,
+  parsePurpose,
+  pushFileToCloudinary,
+  safeUnlink,
+  sizeLimitMessage,
+  sniffMediaKind,
+  sweepExpiredStatusMedia,
+  describeCloudinaryError,
+  deleteStatusAssetByUrl,
+  type UploadPurpose,
+} from './server/cloudinaryMedia';
 import path from 'path';
+import { getFirestore } from 'firebase-admin/firestore';
+import { sweepExpiredStatusDocs, type StatusStore } from './server/statusExpiry';
+import { initCleanupDb } from './server/adminCredentials';
 import { createServer as createViteServer } from 'vite';
 import { WebSocket, WebSocketServer } from 'ws';
 
@@ -336,6 +358,8 @@ async function requireFirebaseAuth(
 
 // Allowed upload MIME types & extensions
 const AVATAR_MIME_TYPES = new Set([
+  'image/heic',
+  'image/heif',
   'image/jpeg',
   'image/png',
   'image/webp',
@@ -343,6 +367,8 @@ const AVATAR_MIME_TYPES = new Set([
 ]);
 
 const ALLOWED_MIME_TYPES = new Set([
+  'image/heic',
+  'image/heif',
   'image/jpeg',
   'image/jpg',
   'image/png',
@@ -393,6 +419,7 @@ function isAllowedChatMime(rawMime: string): boolean {
   return ALLOWED_MIME_TYPES.has(baseMime);
 }
 
+
 interface ChunkUploadMeta {
   uploadId: string;
   uid: string;
@@ -402,6 +429,7 @@ interface ChunkUploadMeta {
   totalChunks: number;
   chunkSize: number;
   createdAtMs: number;
+  purpose?: UploadPurpose;
 }
 
 function pruneStaleChunkUploads(): void {
@@ -419,8 +447,35 @@ function pruneStaleChunkUploads(): void {
   }
 }
 
+// Permanent user media must never silently land on Railway's ephemeral disk. In production, uploads need
+// Cloudinary (CLOUDINARY_URL) or a mounted Railway Volume; otherwise they are refused with a clear message.
+const PERSISTENT_MEDIA_STORAGE_OK =
+  CLOUDINARY_ENABLED ||
+  process.env.NODE_ENV !== 'production' ||
+  Boolean((process.env.RAILWAY_VOLUME_MOUNT_PATH || '').trim()) ||
+  (process.env.ALLOW_EPHEMERAL_MEDIA_STORAGE || '').trim().toLowerCase() === 'true';
+if (!PERSISTENT_MEDIA_STORAGE_OK) {
+  console.error(
+    '[media] Persistent media storage is NOT configured: set CLOUDINARY_URL (or mount a Railway Volume). Media uploads are disabled until then.'
+  );
+}
+function requirePersistentMediaStorage(_req: Request, res: Response, next: NextFunction): void {
+  if (PERSISTENT_MEDIA_STORAGE_OK) {
+    next();
+    return;
+  }
+  res.status(503).json({
+    error: 'Media storage is not configured on the server yet. Please try again later.',
+    source: 'storage',
+  });
+}
+
 const storage = multer.diskStorage({
   destination: (req: AuthenticatedRequest, _file, cb) => {
+    if (CLOUDINARY_ENABLED) {
+      cb(null, TMP_UPLOADS_DIR);
+      return;
+    }
     const purpose = req.query.purpose === 'avatar' ? 'avatar' : 'chat';
     if (purpose === 'avatar' && req.authUid) {
       const safeUid = path.basename(req.authUid).replace(/[^a-zA-Z0-9_-]/g, '');
@@ -453,6 +508,14 @@ const upload = multer({
         cb(null, true);
       } else {
         cb(new Error(`Profile photos must be JPEG, PNG, WebP, or GIF images (received ${baseMime}).`));
+      }
+      return;
+    }
+    if (req.query.purpose === 'status') {
+      if (/^(image|video)\//.test(baseMime) && isAllowedChatMime(baseMime)) {
+        cb(null, true);
+      } else {
+        cb(new Error(`Status media must be a photo or video (received ${baseMime}).`));
       }
       return;
     }
@@ -734,6 +797,7 @@ async function startServer(): Promise<void> {
     res.json({
       ok: true,
       service: 'waqas-chat-server',
+      mediaStorage: CLOUDINARY_ENABLED ? 'cloudinary' : PERSISTENT_MEDIA_STORAGE_OK ? 'local' : 'unavailable',
       firebaseConfigured: runtimeEnv.firebaseConfigured,
       hasTurn: runtimeEnv.turnStatus === 'configured',
       turnStatus: runtimeEnv.turnStatus,
@@ -874,6 +938,7 @@ async function startServer(): Promise<void> {
     '/api/media/upload',
     uploadLimiter,
     requireFirebaseAuth,
+    requirePersistentMediaStorage,
     (req: AuthenticatedRequest, res: Response) => {
       const isAvatar = req.query.purpose === 'avatar';
       const middleware = isAvatar ? avatarUpload.single('file') : upload.single('file');
@@ -893,6 +958,47 @@ async function startServer(): Promise<void> {
           res.status(400).json({ error: 'No file provided.', source: 'storage' });
           return;
         }
+        const purpose = parsePurpose(req.query.purpose);
+        const mime = (req.file.mimetype || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+        const original = req.file.originalname.slice(0, 255);
+
+        if (CLOUDINARY_ENABLED) {
+          const tmpPath = req.file.path;
+          if (req.file.size > maxBytesForMime(mime, purpose)) {
+            safeUnlink(tmpPath);
+            res.status(400).json({ error: sizeLimitMessage(mime, purpose), source: 'storage' });
+            return;
+          }
+          const kind = sniffMediaKind(tmpPath);
+          const wantsMedia = /^(image|video)\//.test(mime);
+          if (wantsMedia && kind !== mime.split('/')[0]) {
+            safeUnlink(tmpPath);
+            res.status(400).json({ error: 'File contents do not match its declared type.', source: 'storage' });
+            return;
+          }
+          pushFileToCloudinary(tmpPath, {
+            uid: req.authUid!,
+            purpose,
+            mime,
+            originalName: original,
+            size: req.file.size,
+          })
+            .then((asset) => {
+              res.status(201).json({
+                ...asset,
+                mediaName: original,
+                mediaSize: req.file!.size,
+                mediaMime: mime,
+              });
+            })
+            .catch((e: unknown) => {
+              logCloudinaryError('upload', e);
+              res.status(502).json({ error: describeCloudinaryError(e), source: 'storage' });
+            })
+            .finally(() => safeUnlink(tmpPath));
+          return;
+        }
+
         const filename = req.file.filename;
         if (isAvatar && req.authUid) {
           const safeUid = path.basename(req.authUid).replace(/[^a-zA-Z0-9_-]/g, '');
@@ -901,9 +1007,9 @@ async function startServer(): Promise<void> {
           const mediaUrl = `/api/media/avatars/${encodeURIComponent(safeUid)}/${encodeURIComponent(filename)}?sig=${sig}`;
           res.status(201).json({
             mediaUrl,
-            mediaName: req.file.originalname.slice(0, 255),
+            mediaName: original,
             mediaSize: req.file.size,
-            mediaMime: (req.file.mimetype || 'image/jpeg').split(';')[0].trim(),
+            mediaMime: mime,
           });
           return;
         }
@@ -911,9 +1017,9 @@ async function startServer(): Promise<void> {
         const mediaUrl = `/api/media/${encodeURIComponent(filename)}?sig=${sig}`;
         res.status(201).json({
           mediaUrl,
-          mediaName: req.file.originalname.slice(0, 255),
+          mediaName: original,
           mediaSize: req.file.size,
-          mediaMime: (req.file.mimetype || 'application/octet-stream').split(';')[0].trim(),
+          mediaMime: mime,
         });
       });
     }
@@ -924,21 +1030,27 @@ async function startServer(): Promise<void> {
     '/api/media/upload/init',
     uploadLimiter,
     requireFirebaseAuth,
+    requirePersistentMediaStorage,
     (req: AuthenticatedRequest, res: Response) => {
       pruneStaleChunkUploads();
       const { filename, mimeType, totalSize, totalChunks } = req.body || {};
+      const initPurpose = parsePurpose(req.body?.purpose);
       const cleanName = typeof filename === 'string' && filename.trim() ? filename.trim().slice(0, 255) : 'attachment';
       const baseMime =
         typeof mimeType === 'string' && mimeType.trim()
           ? mimeType.split(';')[0].trim().toLowerCase()
           : 'application/octet-stream';
 
-      if (!isAllowedChatMime(baseMime)) {
+      if (!isAllowedChatMime(baseMime) || (initPurpose === 'status' && !/^(image|video)\//.test(baseMime))) {
         res.status(400).json({ error: `Unsupported file type: ${baseMime}`, source: 'storage' });
         return;
       }
       if (typeof totalSize !== 'number' || !Number.isFinite(totalSize) || totalSize <= 0) {
         res.status(400).json({ error: 'Invalid file size.', source: 'storage' });
+        return;
+      }
+      if (CLOUDINARY_ENABLED && totalSize > maxBytesForMime(baseMime, initPurpose)) {
+        res.status(400).json({ error: sizeLimitMessage(baseMime, initPurpose), source: 'storage' });
         return;
       }
       if (totalSize > MAX_MEDIA_UPLOAD_BYTES) {
@@ -970,6 +1082,7 @@ async function startServer(): Promise<void> {
         totalChunks,
         chunkSize: CHUNK_SIZE_BYTES,
         createdAtMs: Date.now(),
+        purpose: initPurpose,
       };
       fs.writeFileSync(path.join(sessionDir, 'meta.json'), JSON.stringify(meta), 'utf-8');
       res.status(201).json({
@@ -1087,7 +1200,7 @@ async function startServer(): Promise<void> {
 
       const ext = path.extname(meta.filename).toLowerCase().replace(/[^a-z0-9.]/g, '');
       const finalFilename = `${Date.now()}-${crypto.randomUUID()}${ext}`;
-      const finalPath = path.resolve(UPLOADS_DIR, finalFilename);
+      const finalPath = path.resolve(CLOUDINARY_ENABLED ? TMP_UPLOADS_DIR : UPLOADS_DIR, finalFilename);
 
       try {
         await new Promise<void>((resolve, reject) => {
@@ -1122,7 +1235,38 @@ async function startServer(): Promise<void> {
           });
           return;
         }
-        fs.rmSync(sessionDir, { recursive: true, force: true });
+        if (!CLOUDINARY_ENABLED) fs.rmSync(sessionDir, { recursive: true, force: true });
+
+        if (CLOUDINARY_ENABLED) {
+          try {
+            const wantsMedia = /^(image|video)\//.test(meta.mimeType);
+            if (wantsMedia && sniffMediaKind(finalPath) !== meta.mimeType.split('/')[0]) {
+              res.status(400).json({ error: 'File contents do not match its declared type.', source: 'storage' });
+              return;
+            }
+            const asset = await pushFileToCloudinary(finalPath, {
+              uid: meta.uid,
+              purpose: meta.purpose || 'chat',
+              mime: meta.mimeType,
+              originalName: meta.filename,
+              size: finalStat.size,
+            });
+            fs.rmSync(sessionDir, { recursive: true, force: true });
+            res.status(201).json({
+              ...asset,
+              mediaName: meta.filename.slice(0, 255),
+              mediaSize: finalStat.size,
+              mediaMime: meta.mimeType,
+            });
+          } catch (e) {
+            // Chunks are kept so the client can retry "complete" without re-uploading
+            logCloudinaryError('chunked upload', e);
+            res.status(502).json({ error: describeCloudinaryError(e), source: 'storage' });
+          } finally {
+            safeUnlink(finalPath);
+          }
+          return;
+        }
 
         const sig = signMediaFilename(finalFilename);
         const mediaUrl = `/api/media/${encodeURIComponent(finalFilename)}?sig=${sig}`;
@@ -1141,6 +1285,78 @@ async function startServer(): Promise<void> {
       }
     }
   );
+
+  // Copy a chat asset into the caller's own folder so forwarded messages survive deletion of the original
+  app.post('/api/media/cloudinary/copy', uploadLimiter, requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+    if (!CLOUDINARY_ENABLED) {
+      res.status(503).json({ error: 'Cloudinary is not configured.' });
+      return;
+    }
+    const mediaUrl = typeof req.body?.mediaUrl === 'string' ? req.body.mediaUrl : '';
+    const parsed = parseCloudinaryUrl(mediaUrl);
+    if (!parsed || !parsed.publicId.startsWith(`${CLOUDINARY_ROOT_FOLDER}/chat/`)) {
+      res.status(400).json({ error: 'Only chat media can be copied.' });
+      return;
+    }
+    const safeUid = (req.authUid || '').replace(/[^a-zA-Z0-9_-]/g, '');
+    try {
+      const r = (await cloudinary.uploader.upload(mediaUrl, {
+        resource_type: parsed.resourceType,
+        folder: `${CLOUDINARY_ROOT_FOLDER}/chat/${safeUid}`,
+        unique_filename: true,
+        overwrite: false,
+      })) as { secure_url: string; public_id: string; resource_type: string };
+      res.status(201).json({
+        mediaUrl: r.secure_url,
+        mediaPublicId: r.public_id,
+        mediaResourceType: r.resource_type,
+      });
+    } catch (e) {
+      logCloudinaryError('copy', e);
+      res.status(502).json({ error: 'Failed to copy media.' });
+    }
+  });
+
+  // Public, non-secret upload limits so clients can validate before uploading
+  app.get('/api/media/limits', (_req, res) => {
+    res.json({
+      storage: CLOUDINARY_ENABLED ? 'cloudinary' : PERSISTENT_MEDIA_STORAGE_OK ? 'local' : 'unavailable',
+      imageBytes: maxBytesForMime('image/jpeg', 'chat'),
+      videoBytes: maxBytesForMime('video/mp4', 'chat'),
+      fileBytes: maxBytesForMime('application/pdf', 'chat'),
+      avatarBytes: maxBytesForMime('image/jpeg', 'avatar'),
+    });
+  });
+
+  // Delete a Cloudinary asset the caller uploaded (ownership enforced by per-user folder)
+  app.post('/api/media/cloudinary/delete', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+    if (!CLOUDINARY_ENABLED) {
+      res.status(503).json({ error: 'Cloudinary is not configured.' });
+      return;
+    }
+    const mediaUrl = typeof req.body?.mediaUrl === 'string' ? req.body.mediaUrl : '';
+    const parsed = parseCloudinaryUrl(mediaUrl);
+    const safeUid = (req.authUid || '').replace(/[^a-zA-Z0-9_-]/g, '');
+    // Chat media may be removed by a recipient (View Once consumption); profile and status media only by their owner.
+    // scope "status" (status delete/expiry) never allows chat media: a status may only reference its author's own status folder.
+    const statusScoped = req.body?.scope === 'status';
+    const allowed =
+      !!parsed &&
+      !!safeUid &&
+      ((!statusScoped && parsed.publicId.startsWith(`${CLOUDINARY_ROOT_FOLDER}/chat/`)) ||
+        new RegExp(`^${CLOUDINARY_ROOT_FOLDER}/${statusScoped ? 'status' : '(avatar|status)'}/${safeUid}/`).test(parsed.publicId));
+    if (!parsed || !allowed) {
+      res.status(403).json({ error: 'You can only delete media you uploaded.' });
+      return;
+    }
+    try {
+      await cloudinary.uploader.destroy(parsed.publicId, { resource_type: parsed.resourceType, invalidate: true });
+      res.json({ ok: true });
+    } catch (e) {
+      logCloudinaryError('delete', e);
+      res.status(502).json({ error: 'Failed to delete media.' });
+    }
+  });
 
   // Secure profile photo serving with HMAC signature or authenticated Bearer verification
   app.get('/api/media/avatars/:uid/:filename', async (req: Request, res: Response) => {
@@ -2804,6 +3020,73 @@ async function startServer(): Promise<void> {
       res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distDir, 'index.html'));
     });
+  }
+
+  // Clean orphaned temp uploads and schedule status media expiry sweeps
+  try {
+    for (const f of fs.readdirSync(TMP_UPLOADS_DIR)) safeUnlink(path.resolve(TMP_UPLOADS_DIR, f));
+  } catch {
+    // ignore
+  }
+  // Delete expired status documents even if their author never reopens the app. Uses a SEPARATE Admin app built from
+  // FIREBASE_SERVICE_ACCOUNT_JSON (a service account limited to Cloud Datastore User); the default Admin app used for
+  // Auth/FCM is untouched. Without a valid key the job stays off and says so once. The key is never logged.
+  let cleanupDb: ReturnType<typeof getFirestore> | null = null;
+  let cleanupDisabled = false;
+  const runDocSweep = async () => {
+    if (cleanupDisabled) return;
+    if (!cleanupDb) {
+      const init = initCleanupDb(process.env.FIREBASE_SERVICE_ACCOUNT_JSON, firebaseProjectId || undefined, {
+        createDb(account) {
+          const name = 'status-cleanup';
+          const app =
+            getApps().find((a) => a.name === name) ??
+            initializeApp(
+              {
+                credential: cert({
+                  projectId: account.projectId,
+                  clientEmail: account.clientEmail,
+                  privateKey: account.privateKey,
+                }),
+                projectId: account.projectId,
+              },
+              name
+            );
+          return getFirestore(app, parsedFirebaseConfig?.firestoreDatabaseId || '(default)');
+        },
+      });
+      if (!init.enabled) {
+        cleanupDisabled = true;
+        console.warn(`[status-expiry] ${init.message}`);
+        return;
+      }
+      cleanupDb = init.db;
+      console.log('[status-expiry] Firestore cleanup enabled.');
+    }
+    const adminDb = cleanupDb;
+    try {
+      const store: StatusStore = {
+        async listExpired(cutoffMs, max) {
+          const snap = await adminDb.collection('statuses').where('expiresAtMs', '<', cutoffMs).limit(max).get();
+          return snap.docs.map((d) => ({ id: d.id, mediaUrl: String(d.data().mediaUrl || '') }));
+        },
+        async deleteStatus(id) {
+          await adminDb.recursiveDelete(adminDb.collection('statuses').doc(id));
+        },
+      };
+      const r = await sweepExpiredStatusDocs(store, deleteStatusAssetByUrl);
+      if (r.scanned > 0) console.log(`[status-expiry] scanned=${r.scanned} docs=${r.deletedDocs} media=${r.deletedMedia} failed=${r.failed}`);
+    } catch (e) {
+      // Permission/network problems: report the error code only (never the message, which could echo request details).
+      const code = (e as { code?: string | number })?.code;
+      console.warn(`[status-expiry] cleanup run failed (code ${code ?? 'unknown'}); will retry next hour. Check the service account has the Cloud Datastore User role.`);
+    }
+  };
+  setTimeout(() => void runDocSweep(), 90_000).unref();
+  setInterval(() => void runDocSweep(), 60 * 60 * 1000).unref();
+  if (CLOUDINARY_ENABLED) {
+    setTimeout(() => void sweepExpiredStatusMedia(), 60_000).unref();
+    setInterval(() => void sweepExpiredStatusMedia(), 60 * 60 * 1000).unref();
   }
 
   server.listen(PORT, '0.0.0.0', () => {
