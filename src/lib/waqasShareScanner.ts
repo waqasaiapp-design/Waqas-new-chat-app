@@ -335,6 +335,7 @@ async function walkShareDirectory(params: {
  * 4. Existing WAQAS CHAT Photo/Video/Audio libraries + cached chat Documents/Voice Notes/Downloads
  */
 export async function scanAllPhoneContentIncremental(params?: {
+  myUid?: string | null;
   onProgress?: (p: ShareScanProgress) => void;
 }): Promise<ShareScanSummary> {
   if (activeShareScanPromise) return activeShareScanPromise;
@@ -777,7 +778,7 @@ export async function scanAllPhoneContentIncremental(params?: {
       listLibraryVideos().catch(() => []),
       listLibraryAudioTracks().catch(() => []),
       listNearbyMessages().catch(() => []),
-      loadCachedInbox().catch(() => []),
+      (params?.myUid ? loadCachedInbox(params.myUid) : Promise.resolve([])).catch(() => []),
     ]);
 
     const currentItems = await listShareItems();
@@ -979,36 +980,36 @@ export async function scanAllPhoneContentIncremental(params?: {
 
     // Also discover documents/APKs/archives/voice notes from cached Offline Nearby Chat messages & WAQAS CHAT messages
     for (const nm of nearbyMsgs) {
-      if (!nm.mediaDataUrl || !nm.fileName) continue;
-      if (nm.mediaKind !== 'document' && nm.mediaKind !== 'audio') continue;
+      if (!nm.mediaDataUrl || !nm.mediaName) continue;
+      if (nm.type !== 'file' && nm.type !== 'audio' && nm.type !== 'voice') continue;
       const id = `mir_nb_${nm.id}`;
       if (existingById.has(id)) continue;
-      const sizeBytes = nm.fileSize || nm.mediaDataUrl.length;
+      const sizeBytes = nm.mediaSize || nm.mediaDataUrl.length;
       const cls = classifyFileItem({
-        fileName: nm.fileName,
-        mimeType: nm.mimeType,
+        fileName: nm.mediaName,
+        mimeType: nm.mediaMime,
         folderPath: 'Nearby Chat',
       });
-      if (knownKeyMap.has(`${cls.kind}:${nm.fileName.toLowerCase()}:${sizeBytes}`)) continue;
+      if (knownKeyMap.has(`${cls.kind}:${nm.mediaName.toLowerCase()}:${sizeBytes}`)) continue;
       mirrorToUpsert.push({
         id,
         fingerprint: buildShareFingerprint({
           sourceOrigin: 'local-file',
           folderPath: 'Nearby Chat',
-          fileName: nm.fileName,
+          fileName: nm.mediaName,
           sizeBytes,
         }),
         kind: cls.kind,
         subcategory: cls.subcategory,
-        name: nm.fileName.replace(/\.[^.]+$/, '') || nm.fileName,
-        fileName: nm.fileName,
+        name: nm.mediaName.replace(/\.[^.]+$/, '') || nm.mediaName,
+        fileName: nm.mediaName,
         folderName: 'Nearby Chat',
         folderPath: 'WAQAS CHAT/Nearby',
         sizeBytes,
         modifiedAtMs: nm.timestamp || Date.now(),
         addedAtMs: nm.timestamp || Date.now(),
-        extension: getExtensionFromName(nm.fileName),
-        mimeType: inferShareMimeType(nm.fileName, nm.mimeType),
+        extension: getExtensionFromName(nm.mediaName),
+        mimeType: inferShareMimeType(nm.mediaName, nm.mediaMime),
         canShareBinary: true,
         sourceOrigin: 'local-file',
         remoteUrl: nm.mediaDataUrl,
@@ -1019,14 +1020,14 @@ export async function scanAllPhoneContentIncremental(params?: {
     for (const conv of inbox.slice(0, 35)) {
       const msgs = await loadCachedMessages(conv.convId).catch(() => []);
       for (const m of msgs) {
-        if (!m.mediaUrl || (m.type !== 'document' && m.type !== 'audio')) continue;
-        const fileName = m.fileName || (m.type === 'audio' ? `voice_${m.id}.webm` : `doc_${m.id}`);
+        if (!m.mediaUrl || (m.type !== 'file' && m.type !== 'audio' && m.type !== 'voice')) continue;
+        const fileName = m.mediaName || (m.type === 'audio' || m.type === 'voice' ? `voice_${m.id}.webm` : `doc_${m.id}`);
         const id = `mir_chatdoc_${m.id}`;
         if (existingById.has(id)) continue;
-        const sizeBytes = m.fileSize || 0;
+        const sizeBytes = m.mediaSize || 0;
         const cls = classifyFileItem({
           fileName,
-          mimeType: m.mediaMimeType,
+          mimeType: m.mediaMime,
           folderPath: 'WAQAS CHAT Downloads',
         });
         if (knownKeyMap.has(`${cls.kind}:${fileName.toLowerCase()}:${sizeBytes}`)) continue;
@@ -1048,7 +1049,7 @@ export async function scanAllPhoneContentIncremental(params?: {
           modifiedAtMs: Date.now(),
           addedAtMs: Date.now(),
           extension: getExtensionFromName(fileName),
-          mimeType: inferShareMimeType(fileName, m.mediaMimeType),
+          mimeType: inferShareMimeType(fileName, m.mediaMime),
           canShareBinary: true,
           sourceOrigin: 'local-file',
           remoteUrl: m.mediaUrl,

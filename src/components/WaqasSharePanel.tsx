@@ -292,6 +292,7 @@ export const WaqasSharePanel: React.FC<WaqasSharePanelProps> = ({
       setCapabilities(detectShareCapabilities());
       if (runIncrementalScan) {
         await scanAllPhoneContentIncremental({
+          myUid: myProfile.uid,
           onProgress: (p) => setScanProgress(p),
         });
         window.setTimeout(() => setScanProgress(null), 1200);
