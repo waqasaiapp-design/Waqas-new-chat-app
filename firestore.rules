@@ -321,6 +321,13 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidStatusMediaUrl(url) {
+      return url == '' ||
+        url.matches('^https://res\\.cloudinary\\.com/[^/]+/(image|video)/upload/.*waqas-chat/status/' + request.auth.uid + '/[^/]+$') ||
+        url.matches('^/api/media/.*') ||
+        url.matches('^https://firebasestorage\\.googleapis\\.com/.*');
+    }
+
     function isValidStatus(data) {
       return data.keys().hasAll([
           'uid', 'authorName', 'authorPhoto', 'type', 'text', 'bgColor',
@@ -331,6 +338,8 @@ service cloud.firestore {
           'mediaUrl', 'caption', 'privacy', 'privacyMode', 'excludedUids', 'includedUids',
           'visibleTo', 'createdAt', 'expiresAtMs'
         ]) &&
+        isValidStatusMediaUrl(data.mediaUrl) &&
+        data.expiresAtMs <= request.time.toMillis() + 36 * 60 * 60 * 1000 &&
         isValidId(data.uid) &&
         isStringBounded(data.authorName, 1, 80) &&
         isStringBounded(data.authorPhoto, 0, 1000) &&
@@ -913,7 +922,8 @@ service cloud.firestore {
 
       match /viewers/{viewerUid} {
         allow get: if isVerifiedUser() && isValidId(statusId) && isValidId(viewerUid) &&
-          get(/databases/$(database)/documents/statuses/$(statusId)).data.uid == request.auth.uid;
+          (viewerUid == request.auth.uid ||
+            get(/databases/$(database)/documents/statuses/$(statusId)).data.uid == request.auth.uid);
         allow list: if isVerifiedUser() &&
           get(/databases/$(database)/documents/statuses/$(statusId)).data.uid == request.auth.uid;
         allow create: if isVerifiedUser() &&
@@ -922,10 +932,14 @@ service cloud.firestore {
           viewerUid == request.auth.uid &&
           exists(/databases/$(database)/documents/statuses/$(statusId)) &&
           canReadStatusDoc(get(/databases/$(database)/documents/statuses/$(statusId)).data) &&
+          get(/databases/$(database)/documents/statuses/$(statusId)).data.expiresAtMs > request.time.toMillis() &&
           isValidStatusViewer(incoming()) &&
           incoming().viewerUid == request.auth.uid &&
           incoming().viewedAt == request.time;
-        allow update, delete: if false;
+        allow update: if false;
+        // The status author clears view records before deleting the status itself.
+        allow delete: if isVerifiedUser() &&
+          get(/databases/$(database)/documents/statuses/$(statusId)).data.uid == request.auth.uid;
       }
     }
 

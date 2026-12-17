@@ -179,7 +179,10 @@ export interface StatusUpdate {
   privacyMode?: StatusPrivacyMode;
   excludedUids?: string[];
   includedUids?: string[];
+  /** Uids allowed to read this status (enforced by Firestore rules). */
   visibleTo?: string[];
+  /** Present only on public "everyone" statuses; equals expiresAtMs. */
+  everyoneExpiresAtMs?: number;
   createdAt: unknown;
   expiresAtMs: number;
 }

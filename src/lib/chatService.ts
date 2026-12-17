@@ -1687,6 +1687,8 @@ export async function syncMyActiveStatusesAudience(myUid: string): Promise<void>
 
 export async function publishStatusUpdate(params: {
   myProfile: UserProfile;
+  /** Stable per composing attempt so a retry after a lost response cannot create a duplicate. */
+  statusId?: string;
   type: 'text' | 'image' | 'video';
   text: string;
   bgColor: string;
@@ -1725,7 +1727,7 @@ export async function publishStatusUpdate(params: {
     includedUids: params.includedUids,
   });
 
-  const statusId = `st_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
+  const statusId = params.statusId || `st_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
   const path = `statuses/${statusId}`;
   const legacyPrivacy: 'contacts' | 'everyone' =
     params.privacyMode === 'everyone' ? 'everyone' : 'contacts';
@@ -1755,6 +1757,15 @@ export async function publishStatusUpdate(params: {
     });
     return statusId;
   } catch (err) {
+    // A retry after a lost response: if our own document already exists the publish did succeed.
+    try {
+      const existing = await getDoc(doc(db, 'statuses', statusId));
+      if (existing.exists() && (existing.data() as { uid?: string }).uid === params.myProfile.uid) {
+        return statusId;
+      }
+    } catch {
+      // fall through to the original error
+    }
     const code = (err as { code?: string })?.code || '';
     const msg = err instanceof Error ? err.message.toLowerCase() : '';
     const isPermDenied = code === 'permission-denied' || msg.includes('missing or insufficient permissions');
@@ -1769,6 +1780,7 @@ export async function publishStatusUpdate(params: {
     }
     handleFirestoreError(err, OperationType.CREATE, path);
   }
+  return statusId;
 }
 
 export async function fetchActiveStatusesSnapshot(myUid: string): Promise<StatusUpdate[]> {
@@ -1839,7 +1851,7 @@ export function subscribeActiveStatuses(
           merged.set(id, st);
         } else if (key === 'own' && st.uid === myUid && !prunedIds.has(id)) {
           prunedIds.add(id);
-          deleteDoc(doc(db, 'statuses', id)).catch(() => {});
+          void purgeStatus(id, st.mediaUrl);
         }
       }
     }
@@ -1934,6 +1946,15 @@ export async function recordStatusView(
   }
 }
 
+export async function hasViewedStatus(statusId: string, viewerUid: string): Promise<boolean> {
+  try {
+    const snap = await getDoc(doc(db, 'statuses', statusId, 'viewers', viewerUid));
+    return snap.exists();
+  } catch {
+    return false;
+  }
+}
+
 export async function getStatusViewers(statusId: string): Promise<StatusViewer[]> {
   const path = `statuses/${statusId}/viewers`;
   try {
@@ -1944,13 +1965,40 @@ export async function getStatusViewers(statusId: string): Promise<StatusViewer[]
   }
 }
 
-export async function deleteStatusUpdate(statusId: string): Promise<void> {
+/**
+ * Remove a status completely: its view records, the status document, then its Cloudinary media.
+ * The media is only touched after the document is gone, so a failed delete never strands a
+ * visible status without its media. Throws if the document itself cannot be deleted.
+ */
+async function purgeStatus(statusId: string, knownMediaUrl?: string, strict = false): Promise<void> {
   const path = `statuses/${statusId}`;
+  let mediaUrl = knownMediaUrl || '';
+  if (!mediaUrl) {
+    try {
+      const snap = await getDoc(doc(db, 'statuses', statusId));
+      mediaUrl = snap.exists() ? String((snap.data() as { mediaUrl?: string }).mediaUrl || '') : '';
+    } catch {
+      // proceed with deletion even if the pre-read fails
+    }
+  }
+  try {
+    const viewers = await getDocs(query(collection(db, 'statuses', statusId, 'viewers'), limit(500)));
+    await Promise.all(viewers.docs.map((v) => deleteDoc(v.ref).catch(() => {})));
+  } catch {
+    // view records are best-effort; orphaned ones become unreadable once the status is gone
+  }
   try {
     await deleteDoc(doc(db, 'statuses', statusId));
   } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, path);
+    if (strict) handleFirestoreError(err, OperationType.DELETE, path);
+    return;
   }
+  // Server enforces that the caller owns the status media; the hourly sweeper is the backstop.
+  await deleteUploadedMediaFile(mediaUrl, 'status');
+}
+
+export async function deleteStatusUpdate(statusId: string): Promise<void> {
+  await purgeStatus(statusId, undefined, true);
 }
 
 export async function createCallRecord(params: {

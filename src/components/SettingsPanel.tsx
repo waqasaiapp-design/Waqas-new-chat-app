@@ -450,17 +450,31 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   )}
                 </div>
                 <div>
-                  <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium cursor-pointer hover:bg-emerald-50 dark:hover:bg-slate-800">
-                    <Camera className="w-4 h-4 text-emerald-600" />
-                    <span>{uploadingPhoto ? 'Uploading...' : 'Change Photo'}</span>
-                    <input
-                      type="file"
-                      accept="image/jpeg,image/png,image/webp,image/gif"
-                      className="hidden"
-                      disabled={uploadingPhoto}
-                      onChange={handlePhotoUpload}
-                    />
-                  </label>
+                  <div className="flex flex-wrap gap-2">
+                    <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium cursor-pointer hover:bg-emerald-50 dark:hover:bg-slate-800">
+                      <Camera className="w-4 h-4 text-emerald-600" />
+                      <span>{uploadingPhoto ? 'Uploading...' : 'Gallery'}</span>
+                      <input
+                        type="file"
+                        accept="image/jpeg,image/png,image/webp,image/gif,image/heic,image/heif"
+                        className="hidden"
+                        disabled={uploadingPhoto}
+                        onChange={handlePhotoUpload}
+                      />
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium cursor-pointer hover:bg-emerald-50 dark:hover:bg-slate-800">
+                      <Camera className="w-4 h-4 text-emerald-600" />
+                      <span>Camera</span>
+                      <input
+                        type="file"
+                        accept="image/*"
+                        capture="user"
+                        className="hidden"
+                        disabled={uploadingPhoto}
+                        onChange={handlePhotoUpload}
+                      />
+                    </label>
+                  </div>
                   <p className="text-[11px] text-slate-400 mt-1 font-mono">
                     ID: {myProfile.waqasId} · Joined {createdDateStr}
                   </p>
