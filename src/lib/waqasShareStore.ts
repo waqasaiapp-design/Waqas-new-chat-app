@@ -1,9 +1,11 @@
 import {
   ShareDiscoveredItem,
   ShareRootRecord,
+  ShareStorageEstimate,
   ShareTransferHistoryRecord,
   ShareTransferSessionState,
 } from '../types/waqasShare';
+import { readNativeAndroidStorageStats } from './nativeAndroidMediaBridge';
 
 const DB_NAME = 'waqas-share-db';
 const DB_VERSION = 1;
@@ -447,4 +449,30 @@ export async function resolveShareReadableBlob(
   }
 
   return null;
+}
+
+export async function getShareAvailableStorage(): Promise<ShareStorageEstimate> {
+  const native = readNativeAndroidStorageStats();
+  if (native) {
+    return {
+      availableBytes: native.availableBytes,
+      totalBytes: native.totalBytes,
+      source: 'android-statfs',
+    };
+  }
+  try {
+    if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
+      const est = await navigator.storage.estimate();
+      if (typeof est.quota === 'number' && typeof est.usage === 'number') {
+        return {
+          availableBytes: Math.max(0, est.quota - est.usage),
+          totalBytes: est.quota,
+          source: 'browser-quota',
+        };
+      }
+    }
+  } catch {
+    // fall through
+  }
+  return { availableBytes: null, totalBytes: null, source: 'unavailable' };
 }
