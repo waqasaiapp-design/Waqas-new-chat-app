@@ -447,6 +447,29 @@ function pruneStaleChunkUploads(): void {
   }
 }
 
+// Permanent user media must never silently land on Railway's ephemeral disk. In production, uploads need
+// Cloudinary (CLOUDINARY_URL) or a mounted Railway Volume; otherwise they are refused with a clear message.
+const PERSISTENT_MEDIA_STORAGE_OK =
+  CLOUDINARY_ENABLED ||
+  process.env.NODE_ENV !== 'production' ||
+  Boolean((process.env.RAILWAY_VOLUME_MOUNT_PATH || '').trim()) ||
+  (process.env.ALLOW_EPHEMERAL_MEDIA_STORAGE || '').trim().toLowerCase() === 'true';
+if (!PERSISTENT_MEDIA_STORAGE_OK) {
+  console.error(
+    '[media] Persistent media storage is NOT configured: set CLOUDINARY_URL (or mount a Railway Volume). Media uploads are disabled until then.'
+  );
+}
+function requirePersistentMediaStorage(_req: Request, res: Response, next: NextFunction): void {
+  if (PERSISTENT_MEDIA_STORAGE_OK) {
+    next();
+    return;
+  }
+  res.status(503).json({
+    error: 'Media storage is not configured on the server yet. Please try again later.',
+    source: 'storage',
+  });
+}
+
 const storage = multer.diskStorage({
   destination: (req: AuthenticatedRequest, _file, cb) => {
     if (CLOUDINARY_ENABLED) {
@@ -774,6 +797,7 @@ async function startServer(): Promise<void> {
     res.json({
       ok: true,
       service: 'waqas-chat-server',
+      mediaStorage: CLOUDINARY_ENABLED ? 'cloudinary' : PERSISTENT_MEDIA_STORAGE_OK ? 'local' : 'unavailable',
       firebaseConfigured: runtimeEnv.firebaseConfigured,
       hasTurn: runtimeEnv.turnStatus === 'configured',
       turnStatus: runtimeEnv.turnStatus,
@@ -914,6 +938,7 @@ async function startServer(): Promise<void> {
     '/api/media/upload',
     uploadLimiter,
     requireFirebaseAuth,
+    requirePersistentMediaStorage,
     (req: AuthenticatedRequest, res: Response) => {
       const isAvatar = req.query.purpose === 'avatar';
       const middleware = isAvatar ? avatarUpload.single('file') : upload.single('file');
@@ -1005,6 +1030,7 @@ async function startServer(): Promise<void> {
     '/api/media/upload/init',
     uploadLimiter,
     requireFirebaseAuth,
+    requirePersistentMediaStorage,
     (req: AuthenticatedRequest, res: Response) => {
       pruneStaleChunkUploads();
       const { filename, mimeType, totalSize, totalChunks } = req.body || {};
@@ -1294,7 +1320,7 @@ async function startServer(): Promise<void> {
   // Public, non-secret upload limits so clients can validate before uploading
   app.get('/api/media/limits', (_req, res) => {
     res.json({
-      storage: CLOUDINARY_ENABLED ? 'cloudinary' : 'local',
+      storage: CLOUDINARY_ENABLED ? 'cloudinary' : PERSISTENT_MEDIA_STORAGE_OK ? 'local' : 'unavailable',
       imageBytes: maxBytesForMime('image/jpeg', 'chat'),
       videoBytes: maxBytesForMime('video/mp4', 'chat'),
       fileBytes: maxBytesForMime('application/pdf', 'chat'),

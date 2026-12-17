@@ -23,7 +23,7 @@ export const MAX_MEDIA_UPLOAD_BYTES = 500 * 1024 * 1024; // 500 MB
 const CHUNK_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB chunks matching server.ts
 
 export interface ServerMediaLimits {
-  storage: 'cloudinary' | 'local';
+  storage: 'cloudinary' | 'local' | 'unavailable';
   imageBytes: number;
   videoBytes: number;
   fileBytes: number;
