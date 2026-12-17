@@ -1,26 +1,33 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   Camera,
   ChevronLeft,
   ChevronRight,
   Eye,
   Image as ImageIcon,
+  Loader2,
   Lock,
   Pause,
   Play,
   Plus,
+  RefreshCw,
   Send,
   Shield,
   Smile,
   Trash2,
   Type,
   Users,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import { t } from '../i18n/translations';
 import {
   deleteStatusUpdate,
+  fetchActiveStatusesSnapshot,
   fetchAllowedContactViewerMap,
+  fetchBlockedByAuthorsMap,
   getMyProfile,
   getStatusViewers,
   publishStatusUpdate,
@@ -31,8 +38,9 @@ import {
   updateUserProfile,
 } from '../lib/chatService';
 import { formatAppError } from '../lib/firebase';
-import { uploadStatusMedia, UploadTaskHandle } from '../lib/mediaUpload';
+import { isVideoMediaFile, uploadStatusMedia, UploadTaskHandle } from '../lib/mediaUpload';
 import { loadCachedStatuses, saveCachedStatuses } from '../lib/offlineStore';
+import { canViewerSeeStatus } from '../lib/statusVisibility';
 import {
   ContactRecord,
   Language,
@@ -92,11 +100,6 @@ function formatStatusTime(ts: unknown, expiresAtMs: number): string {
   const isToday = d.toDateString() === now.toDateString();
   const timeStr = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   return isToday ? `Today at ${timeStr}` : `Yesterday at ${timeStr}`;
-}
-
-function getEffectivePrivacyMode(st: StatusUpdate): StatusPrivacyMode {
-  if (st.privacyMode) return st.privacyMode;
-  return st.privacy === 'everyone' ? 'everyone' : 'contacts';
 }
 
 interface SegmentedRingAvatarProps {
@@ -182,6 +185,8 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
   const [statuses, setStatuses] = useState<StatusUpdate[]>([]);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [allowedAuthors, setAllowedAuthors] = useState<Record<string, boolean>>({});
+  const [blockedByAuthors, setBlockedByAuthors] = useState<Record<string, boolean>>({});
+  const [refreshingFeed, setRefreshingFeed] = useState(false);
   const [myViewerCounts, setMyViewerCounts] = useState<Record<string, number>>({});
   const [myAvatarErr, setMyAvatarErr] = useState(false);
   const [viewedIds, setViewedIds] = useState<Set<string>>(() => {
@@ -220,6 +225,10 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
   const [viewerIndex, setViewerIndex] = useState(0);
   const [viewerProgress, setViewerProgress] = useState(0);
   const [viewerPaused, setViewerPaused] = useState(false);
+  const [videoMuted, setVideoMuted] = useState(false);
+  const [mediaLoading, setMediaLoading] = useState(false);
+  const [mediaError, setMediaError] = useState(false);
+  const [mediaRetryNonce, setMediaRetryNonce] = useState(0);
   const [viewersList, setViewersList] = useState<StatusViewer[]>([]);
   const [showViewersSheet, setShowViewersSheet] = useState(false);
 
@@ -235,6 +244,15 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
   useEffect(() => {
     setMyAvatarErr(false);
   }, [myProfile.photoUrl]);
+
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem(`waqas_viewed_statuses_${myProfile.uid}`);
+      setViewedIds(new Set(saved ? JSON.parse(saved) : []));
+    } catch {
+      setViewedIds(new Set());
+    }
+  }, [myProfile.uid]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
@@ -264,6 +282,7 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
     const unsub = subscribeActiveStatuses(myProfile.uid, (fresh) => {
       if (!active) return;
       setStatuses(fresh);
+      setNowMs(Date.now());
       saveCachedStatuses(myProfile.uid, fresh).catch(() => {});
     });
     return () => {
@@ -300,6 +319,8 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
     return map;
   }, [contacts]);
 
+  const contactUidSet = useMemo(() => new Set(contactMap.keys()), [contactMap]);
+
   const directPeerSet = useMemo(() => new Set(directPeerUids), [directPeerUids]);
 
   const peerAuthorUids = useMemo(() => {
@@ -310,23 +331,82 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
     return Array.from(set).sort();
   }, [statuses, myProfile.uid]);
 
-  useEffect(() => {
+  const peerAuthorKey = peerAuthorUids.join(',');
+
+  const refreshPeerPermissions = async () => {
     if (peerAuthorUids.length === 0) return;
+    const [allowedRes, blockedRes] = await Promise.allSettled([
+      fetchAllowedContactViewerMap(myProfile.uid, peerAuthorUids),
+      fetchBlockedByAuthorsMap(myProfile.uid, peerAuthorUids),
+    ]);
+    if (allowedRes.status === 'fulfilled') {
+      setAllowedAuthors(allowedRes.value);
+    }
+    if (blockedRes.status === 'fulfilled') {
+      setBlockedByAuthors(blockedRes.value);
+    }
+  };
+
+  useEffect(() => {
+    if (peerAuthorUids.length === 0) {
+      setAllowedAuthors({});
+      setBlockedByAuthors({});
+      return;
+    }
     let active = true;
-    const refreshAllowed = () => {
-      fetchAllowedContactViewerMap(myProfile.uid, peerAuthorUids)
-        .then((map) => {
-          if (active) setAllowedAuthors(map);
-        })
-        .catch(() => {});
+    const runRefresh = () => {
+      if (!active) return;
+      Promise.allSettled([
+        fetchAllowedContactViewerMap(myProfile.uid, peerAuthorUids),
+        fetchBlockedByAuthorsMap(myProfile.uid, peerAuthorUids),
+      ]).then(([allowedRes, blockedRes]) => {
+        if (!active) return;
+        if (allowedRes.status === 'fulfilled') setAllowedAuthors(allowedRes.value);
+        if (blockedRes.status === 'fulfilled') setBlockedByAuthors(blockedRes.value);
+      });
     };
-    refreshAllowed();
-    const timer = window.setInterval(refreshAllowed, 20_000);
+    runRefresh();
+    const timer = window.setInterval(runRefresh, 20_000);
     return () => {
       active = false;
       window.clearInterval(timer);
     };
-  }, [myProfile.uid, peerAuthorUids.join(',')]);
+  }, [myProfile.uid, peerAuthorKey]);
+
+  const lastResumeRefreshRef = useRef(0);
+
+  const handleManualRefresh = async () => {
+    if (refreshingFeed) return;
+    lastResumeRefreshRef.current = Date.now();
+    setRefreshingFeed(true);
+    try {
+      setNowMs(Date.now());
+      const fresh = await fetchActiveStatusesSnapshot(myProfile.uid);
+      setStatuses(fresh);
+      saveCachedStatuses(myProfile.uid, fresh).catch(() => {});
+      await refreshPeerPermissions();
+    } catch {
+      // Non-fatal if temporarily offline
+    } finally {
+      setRefreshingFeed(false);
+    }
+  };
+
+  useEffect(() => {
+    const onResume = () => {
+      if (document.visibilityState === 'visible') {
+        const now = Date.now();
+        if (now - lastResumeRefreshRef.current < 4000) return;
+        handleManualRefresh().catch(() => {});
+      }
+    };
+    document.addEventListener('visibilitychange', onResume);
+    window.addEventListener('focus', onResume);
+    return () => {
+      document.removeEventListener('visibilitychange', onResume);
+      window.removeEventListener('focus', onResume);
+    };
+  }, [myProfile.uid, peerAuthorKey]);
 
   const myStatuses = useMemo(
     () =>
@@ -366,27 +446,28 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
   }, [myStatuses.map((s) => s.id).join(',')]);
 
   const visiblePeerStatuses = useMemo(() => {
-    return statuses.filter((s) => {
-      if (s.uid === myProfile.uid) return false;
-      if (typeof s.expiresAtMs !== 'number' || s.expiresAtMs <= nowMs) return false;
-      if (blockedUidSet.has(s.uid)) return false;
-
-      const mode = getEffectivePrivacyMode(s);
-      if (mode === 'everyone') return true;
-      if (mode === 'only') {
-        return Array.isArray(s.includedUids) && s.includedUids.includes(myProfile.uid);
-      }
-
-      const isKnownFriend =
-        contactMap.has(s.uid) || allowedAuthors[s.uid] === true || directPeerSet.has(s.uid);
-      if (!isKnownFriend) return false;
-
-      if (mode === 'except') {
-        return !(Array.isArray(s.excludedUids) && s.excludedUids.includes(myProfile.uid));
-      }
-      return true;
-    });
-  }, [statuses, myProfile.uid, nowMs, blockedUidSet, contactMap, allowedAuthors, directPeerSet]);
+    return statuses.filter((s) =>
+      canViewerSeeStatus({
+        status: s,
+        viewerUid: myProfile.uid,
+        nowMs,
+        myBlockedUids: blockedUidSet,
+        blockedByAuthorMap: blockedByAuthors,
+        contactUids: contactUidSet,
+        allowedByAuthorMap: allowedAuthors,
+        directPeerUids: directPeerSet,
+      })
+    );
+  }, [
+    statuses,
+    myProfile.uid,
+    nowMs,
+    blockedUidSet,
+    blockedByAuthors,
+    contactUidSet,
+    allowedAuthors,
+    directPeerSet,
+  ]);
 
   const { unseenGroups, viewedGroups } = useMemo(() => {
     const byUid = new Map<string, AuthorStatusGroup>();
@@ -452,15 +533,20 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
 
   const activeStatus = viewerStack[viewerIndex] || null;
 
-  // Record view and load viewers when activeStatus changes
+  // Record view, reset media state, and load viewers when activeStatus changes
   useEffect(() => {
     if (!activeStatus) {
       setViewersList([]);
       setShowViewersSheet(false);
       setReplyNotice('');
       setLastReplyConvId(null);
+      setMediaLoading(false);
+      setMediaError(false);
       return;
     }
+
+    setMediaError(false);
+    setMediaLoading(activeStatus.type !== 'text' && Boolean(activeStatus.mediaUrl));
 
     if (activeStatus.uid === myProfile.uid) {
       getStatusViewers(activeStatus.id)
@@ -503,10 +589,11 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
     }
   };
 
-  // Auto-advance timer for text and image statuses
+  // Auto-advance timer for text and loaded image statuses
   useEffect(() => {
     if (!activeStatus || viewerPaused || showViewersSheet) return;
     if (activeStatus.type === 'video') return;
+    if (activeStatus.type === 'image' && (mediaLoading || mediaError)) return;
 
     setViewerProgress(0);
     const startedAt = Date.now();
@@ -521,7 +608,15 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
     }, 50);
 
     return () => window.clearInterval(timer);
-  }, [activeStatus?.id, viewerPaused, showViewersSheet, viewerIndex, viewerStack.length]);
+  }, [
+    activeStatus?.id,
+    viewerPaused,
+    showViewersSheet,
+    mediaLoading,
+    mediaError,
+    viewerIndex,
+    viewerStack.length,
+  ]);
 
   const openStack = (items: StatusUpdate[], startIdx = 0) => {
     if (items.length === 0) return;
@@ -602,7 +697,10 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
         uploadHandleRef.current = null;
         await publishStatusUpdate({
           myProfile,
-          type: uploaded.mediaMime.startsWith('video/') ? 'video' : 'image',
+          type:
+            uploaded.mediaMime.startsWith('video/') || isVideoMediaFile(mediaFile)
+              ? 'video'
+              : 'image',
           text: '',
           bgColor,
           mediaUrl: uploaded.mediaUrl,
@@ -701,6 +799,15 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
           </p>
         </div>
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={handleManualRefresh}
+            disabled={refreshingFeed}
+            className="p-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-emerald-50 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
+            title="Refresh statuses"
+          >
+            <RefreshCw className={`w-4 h-4 ${refreshingFeed ? 'animate-spin text-emerald-600' : ''}`} />
+          </button>
           <button
             type="button"
             onClick={() => setShowPrivacyModal(true)}
@@ -816,6 +923,14 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
                         src={st.mediaUrl}
                         alt=""
                         referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover"
+                      />
+                    ) : st.type === 'video' && st.mediaUrl ? (
+                      <video
+                        src={st.mediaUrl}
+                        muted
+                        playsInline
+                        preload="metadata"
                         className="w-full h-full object-cover"
                       />
                     ) : st.type === 'video' ? (
@@ -1040,15 +1155,23 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
                 <label className="block p-4 rounded-2xl border-2 border-dashed border-emerald-300 dark:border-emerald-800 text-center cursor-pointer hover:bg-emerald-50/40 dark:hover:bg-slate-900/50">
                   <input
                     type="file"
-                    accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime"
+                    accept="image/*,video/*,.mp4,.mov,.webm,.3gp,.mkv,.m4v,.heic,.heif"
                     className="hidden"
-                    onChange={(e) => setMediaFile(e.target.files?.[0] || null)}
+                    onChange={(e) => {
+                      const picked = e.target.files?.[0] || null;
+                      e.currentTarget.value = '';
+                      setComposerError('');
+                      setMediaFile(picked);
+                    }}
                   />
                   {mediaPreviewUrl && mediaFile ? (
-                    mediaFile.type.startsWith('video/') ? (
+                    isVideoMediaFile(mediaFile) ? (
                       <video
+                        key={mediaPreviewUrl}
                         src={mediaPreviewUrl}
                         controls
+                        playsInline
+                        preload="metadata"
                         className="max-h-48 mx-auto rounded-xl"
                       />
                     ) : (
@@ -1282,6 +1405,16 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
               </div>
 
               <div className="flex items-center gap-1">
+                {activeStatus.type === 'video' && (
+                  <button
+                    type="button"
+                    onClick={() => setVideoMuted((m) => !m)}
+                    className="p-2 rounded-full hover:bg-white/10"
+                    title={videoMuted ? 'Unmute' : 'Mute'}
+                  >
+                    {videoMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {
@@ -1324,11 +1457,17 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
           {/* Center Media / Text Canvas with Prev & Next Controls */}
           <div className="relative flex-1 my-3 max-w-2xl w-full mx-auto flex items-center justify-center overflow-hidden rounded-2xl">
             <div
-              onMouseDown={() => setViewerPaused(true)}
+              onMouseDown={(e) => {
+                if ((e.target as HTMLElement)?.closest('video, button, input')) return;
+                setViewerPaused(true);
+              }}
               onMouseUp={() => setViewerPaused(false)}
-              onTouchStart={() => setViewerPaused(true)}
+              onTouchStart={(e) => {
+                if ((e.target as HTMLElement)?.closest('video, button, input')) return;
+                setViewerPaused(true);
+              }}
               onTouchEnd={() => setViewerPaused(false)}
-              className="w-full h-full flex items-center justify-center p-6 rounded-2xl"
+              className="relative w-full h-full flex items-center justify-center p-6 rounded-2xl"
               style={{
                 backgroundColor: activeStatus.type === 'text' ? activeStatus.bgColor : '#090D10',
               }}
@@ -1346,21 +1485,50 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
                   {activeStatus.text}
                 </p>
               )}
-              {activeStatus.type === 'image' && activeStatus.mediaUrl && (
+              {activeStatus.type === 'image' && activeStatus.mediaUrl && !mediaError && (
                 <img
+                  key={`${activeStatus.id}_${mediaRetryNonce}`}
                   src={activeStatus.mediaUrl}
-                  alt=""
+                  alt={activeStatus.caption || 'Status photo'}
                   referrerPolicy="no-referrer"
+                  onLoad={() => {
+                    setMediaLoading(false);
+                    setMediaError(false);
+                  }}
+                  onError={() => {
+                    setMediaLoading(false);
+                    setMediaError(true);
+                  }}
                   className="max-h-full max-w-full object-contain rounded-xl"
                 />
               )}
-              {activeStatus.type === 'video' && activeStatus.mediaUrl && (
+              {activeStatus.type === 'video' && activeStatus.mediaUrl && !mediaError && (
                 <video
+                  key={`${activeStatus.id}_${mediaRetryNonce}`}
                   ref={videoViewerRef}
                   src={activeStatus.mediaUrl}
                   controls
                   autoPlay
+                  muted={videoMuted}
                   playsInline
+                  preload="auto"
+                  onLoadedData={(e) => {
+                    setMediaLoading(false);
+                    setMediaError(false);
+                    const vid = e.currentTarget;
+                    vid.play().catch(() => {
+                      // Mobile browsers often block unmuted autoplay; retry muted cleanly
+                      if (!vid.muted) {
+                        setVideoMuted(true);
+                        vid.muted = true;
+                        vid.play().catch(() => {});
+                      }
+                    });
+                  }}
+                  onError={() => {
+                    setMediaLoading(false);
+                    setMediaError(true);
+                  }}
                   onTimeUpdate={(e) => {
                     const vid = e.currentTarget;
                     if (vid.duration > 0) {
@@ -1370,6 +1538,31 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
                   onEnded={handleNextStory}
                   className="max-h-full max-w-full rounded-xl"
                 />
+              )}
+              {mediaLoading && !mediaError && activeStatus.type !== 'text' && (
+                <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/35 pointer-events-none">
+                  <Loader2 className="w-7 h-7 animate-spin text-emerald-400" />
+                  <span className="text-xs text-slate-200">Loading {activeStatus.type}...</span>
+                </div>
+              )}
+              {mediaError && activeStatus.type !== 'text' && (
+                <div className="flex flex-col items-center justify-center gap-3 text-center max-w-xs">
+                  <AlertCircle className="w-9 h-9 text-rose-400" />
+                  <p className="text-xs text-slate-200">
+                    Unable to load this {activeStatus.type} status right now. Check your internet connection and retry.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMediaError(false);
+                      setMediaLoading(true);
+                      setMediaRetryNonce((n) => n + 1);
+                    }}
+                    className="px-4 py-1.5 rounded-full bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white"
+                  >
+                    Retry
+                  </button>
+                </div>
               )}
             </div>
 

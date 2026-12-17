@@ -6,15 +6,18 @@ import {
   Download,
   EyeOff,
   FileText,
+  FolderOpen,
   History,
   Image as ImageIcon,
   Lock,
   MessageSquare,
   Mic,
+  Music,
   Paperclip,
   QrCode,
   Radio,
   RefreshCw,
+  RotateCcw,
   Send,
   Settings,
   Shield,
@@ -31,10 +34,7 @@ import {
 } from 'lucide-react';
 import { t } from '../i18n/translations';
 import { ensureIdentityKeyPair } from '../lib/crypto';
-import {
-  MAX_NEARBY_FILE_BYTES,
-  OfflinePairingTokenPayload,
-} from '../lib/nearbyProtocol';
+import { MAX_NEARBY_FILE_BYTES } from '../lib/nearbyProtocol';
 import {
   appendNearbyHistory,
   clearNearbyHistory,
@@ -64,6 +64,8 @@ import {
   NearbyPublicIdentity,
   NearbySettings,
   NearbySubTab,
+  NearbyTransferProgress,
+  OfflinePairingInvite,
 } from '../types/nearby';
 import { OfflineQrPairingModal } from './OfflineQrPairingModal';
 
@@ -115,6 +117,14 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
   const [isScanning, setIsScanning] = useState(false);
   const [banner, setBanner] = useState<{ type: 'info' | 'error' | 'warn'; text: string } | null>(null);
   const [showQrModal, setShowQrModal] = useState(false);
+  const [qrModalMode, setQrModalMode] = useState<'invite' | 'join'>('invite');
+  const [activeInvite, setActiveInvite] = useState<OfflinePairingInvite | null>(null);
+  const [transferProgressMap, setTransferProgressMap] = useState<
+    Record<string, NearbyTransferProgress>
+  >({});
+  const [galleryFilter, setGalleryFilter] = useState<
+    'all' | 'image' | 'video' | 'audio' | 'file' | 'transfers'
+  >('all');
   const [showNewGroupModal, setShowNewGroupModal] = useState(false);
   const [newGroupName, setNewGroupName] = useState('');
   const [selectedGroupMemberIds, setSelectedGroupMemberIds] = useState<string[]>([]);
@@ -123,11 +133,13 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
   const [draftText, setDraftText] = useState('');
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [sending, setSending] = useState(false);
+  const [retryingId, setRetryingId] = useState<string | null>(null);
   const [isRecordingVoice, setIsRecordingVoice] = useState(false);
   const [voiceSeconds, setVoiceSeconds] = useState(0);
 
   const transportRef = useRef<NearbyTransportManager | null>(null);
   const mediaInputRef = useRef<HTMLInputElement | null>(null);
+  const audioInputRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const voiceRecorderRef = useRef<MediaRecorder | null>(null);
   const voiceChunksRef = useRef<Blob[]>([]);
@@ -203,11 +215,23 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
               return [...prev, msg];
             });
           },
-          onMessageStatusChanged: (messageId, status) => {
+          onMessageStatusChanged: (messageId, status, errorReason) => {
             if (!active) return;
             setMessages((prev) =>
-              prev.map((m) => (m.id === messageId ? { ...m, deliveryStatus: status } : m))
+              prev.map((m) =>
+                m.id === messageId ? { ...m, deliveryStatus: status, errorReason } : m
+              )
             );
+          },
+          onTransferProgress: (prog) => {
+            if (!active) return;
+            setTransferProgressMap((prev) => ({
+              ...prev,
+              [prog.transferId]: prog,
+            }));
+          },
+          onInviteUpdated: (inv) => {
+            if (active) setActiveInvite(inv);
           },
           onStatusBanner: (b) => {
             if (active) setBanner(b);
@@ -251,10 +275,18 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
           setMessages((prev) =>
             prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]
           ),
-        onMessageStatusChanged: (messageId, status) =>
+        onMessageStatusChanged: (messageId, status, errorReason) =>
           setMessages((prev) =>
-            prev.map((m) => (m.id === messageId ? { ...m, deliveryStatus: status } : m))
+            prev.map((m) =>
+              m.id === messageId ? { ...m, deliveryStatus: status, errorReason } : m
+            )
           ),
+        onTransferProgress: (prog) =>
+          setTransferProgressMap((prev) => ({
+            ...prev,
+            [prog.transferId]: prog,
+          })),
+        onInviteUpdated: setActiveInvite,
         onStatusBanner: setBanner,
         onCapabilitiesUpdated: setCapabilities,
       },
@@ -320,10 +352,15 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
     setCapabilities(caps);
   };
 
+  const openPairingModal = (mode: 'invite' | 'join') => {
+    setQrModalMode(mode);
+    setShowQrModal(true);
+  };
+
   const handleConnectPeer = async (peer: NearbyPeer) => {
     setBanner(null);
     if (peer.transport === 'webrtc-local-p2p') {
-      setShowQrModal(true);
+      openPairingModal('invite');
       return;
     }
     if (peer.transport === 'web-bluetooth') {
@@ -498,7 +535,9 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
         groupName,
         groupMemberIds,
       });
-      setMessages((prev) => [...prev, msg]);
+      setMessages((prev) =>
+        prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]
+      );
     } catch (err) {
       setBanner({
         type: 'error',
@@ -511,7 +550,7 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
 
   const handlePickMediaOrFile = async (
     e: React.ChangeEvent<HTMLInputElement>,
-    kind: 'image' | 'file'
+    kind: 'media' | 'audio' | 'file'
   ) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -532,7 +571,7 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
     if (!hasConnectedTarget) {
       setBanner({
         type: 'error',
-        text: 'Connect to the nearby peer before transferring images or files.',
+        text: 'Connect to the nearby peer before sharing photos, videos, audio, or files.',
       });
       return;
     }
@@ -540,20 +579,33 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
     setSending(true);
     try {
       const dataUrl = await fileToDataUrl(file);
-      const isImg = kind === 'image' || file.type.startsWith('image/');
+      const mime = file.type || 'application/octet-stream';
+      const resolvedType: Exclude<NearbyMessage['type'], 'text'> =
+        mime.startsWith('image/')
+          ? 'image'
+          : mime.startsWith('video/')
+            ? 'video'
+            : mime.startsWith('audio/') || kind === 'audio'
+              ? 'audio'
+              : kind === 'media'
+                ? 'image'
+                : 'file';
+
       const msg = await transportRef.current.sendMediaMessage({
         targetPeerIds,
         conversationId: activeConvId,
-        msgType: isImg ? 'image' : 'file',
+        msgType: resolvedType,
         mediaName: file.name,
-        mediaMime: file.type || 'application/octet-stream',
+        mediaMime: mime,
         mediaSize: file.size,
         mediaDataUrl: dataUrl,
         caption: '',
         groupName,
         groupMemberIds,
       });
-      setMessages((prev) => [...prev, msg]);
+      setMessages((prev) =>
+        prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]
+      );
     } catch (err) {
       setBanner({
         type: 'error',
@@ -561,6 +613,35 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
       });
     } finally {
       setSending(false);
+    }
+  };
+
+  const handleRetryFailedMessage = async (msg: NearbyMessage) => {
+    if (!transportRef.current || retryingId) return;
+    const { targetPeerIds } = getActiveTargetPeers();
+    const activeConnected = targetPeerIds.filter((id) =>
+      connectedPeers.some((p) => p.peerId === id)
+    );
+    if (activeConnected.length === 0) {
+      setBanner({
+        type: 'error',
+        text: 'Device is disconnected. Connect again before retrying.',
+      });
+      return;
+    }
+    setRetryingId(msg.id);
+    try {
+      const updated = await transportRef.current.retryFailedMessage(
+        msg.id,
+        targetPeerIds
+      );
+      if (updated) {
+        setMessages((prev) =>
+          prev.map((m) => (m.id === updated.id ? updated : m))
+        );
+      }
+    } finally {
+      setRetryingId(null);
     }
   };
 
@@ -617,7 +698,9 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
             groupName,
             groupMemberIds,
           });
-          setMessages((prev) => [...prev, msg]);
+          setMessages((prev) =>
+            prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]
+          );
         } catch (err) {
           setBanner({
             type: 'error',
@@ -667,10 +750,30 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
     setSubTab('conversations');
   };
 
+  const offlineMediaItems = useMemo(
+    () =>
+      messages
+        .filter((m) => m.type !== 'text' && Boolean(m.mediaDataUrl))
+        .sort((a, b) => b.timestamp - a.timestamp),
+    [messages]
+  );
+
+  const transferHistoryList = useMemo(
+    () =>
+      Object.values(transferProgressMap).sort((a, b) => b.updatedAt - a.updatedAt),
+    [transferProgressMap]
+  );
+
+  const activeTransfers = useMemo(
+    () => transferHistoryList.filter((t) => t.status === 'transferring'),
+    [transferHistoryList]
+  );
+
   const subTabs: Array<{ id: NearbySubTab; label: string; icon: React.ReactNode }> = [
     { id: 'scan', label: t(language, 'nearbyScanTab'), icon: <Radio className="w-4 h-4" /> },
     { id: 'connected', label: t(language, 'nearbyConnectedTab'), icon: <Wifi className="w-4 h-4" /> },
     { id: 'conversations', label: t(language, 'nearbyConversationsTab'), icon: <MessageSquare className="w-4 h-4" /> },
+    { id: 'gallery', label: t(language, 'nearbyGalleryTab'), icon: <FolderOpen className="w-4 h-4" /> },
     { id: 'history', label: t(language, 'nearbyHistoryTab'), icon: <History className="w-4 h-4" /> },
     { id: 'settings', label: t(language, 'nearbySettingsTab'), icon: <Settings className="w-4 h-4" /> },
   ];
@@ -690,20 +793,21 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
-            <span className="text-xs font-medium text-slate-600 dark:text-slate-300">
-              {settings.discoveryEnabled
-                ? settings.invisibleMode
-                  ? 'Discovery ON · Invisible'
-                  : 'Discovery ON · Offline Ready'
-                : 'Discovery OFF'}
-            </span>
             <button
               type="button"
-              onClick={() => setShowQrModal(true)}
-              className="min-h-[40px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              onClick={() => openPairingModal('invite')}
+              className="min-h-[44px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
             >
               <QrCode className="w-4 h-4" />
               <span>{t(language, 'pairOfflineQr')}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => openPairingModal('join')}
+              className="min-h-[44px] px-4 py-2 rounded-xl border border-emerald-600 text-emerald-700 dark:text-emerald-300 bg-white dark:bg-slate-900 hover:bg-emerald-50 dark:hover:bg-slate-800 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <Wifi className="w-4 h-4" />
+              <span>{t(language, 'joinOfflineQr')}</span>
             </button>
           </div>
         </div>
@@ -842,14 +946,24 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                   </span>
                 </button>
 
-                <button
-                  type="button"
-                  onClick={() => setShowQrModal(true)}
-                  className="w-full min-h-[44px] py-2.5 px-4 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-emerald-50/70 dark:hover:bg-slate-800 text-xs font-semibold flex items-center justify-center gap-2"
-                >
-                  <QrCode className="w-4 h-4 text-emerald-600" />
-                  <span>{t(language, 'pairOfflineQr')} (Android ↔ iPhone)</span>
-                </button>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => openPairingModal('invite')}
+                    className="min-h-[44px] py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5"
+                  >
+                    <QrCode className="w-4 h-4" />
+                    <span>{t(language, 'pairOfflineQr')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openPairingModal('join')}
+                    className="min-h-[44px] py-2.5 px-4 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-emerald-50/70 dark:hover:bg-slate-800 text-xs font-semibold flex items-center justify-center gap-1.5"
+                  >
+                    <Wifi className="w-4 h-4 text-emerald-600" />
+                    <span>{t(language, 'joinOfflineQr')}</span>
+                  </button>
+                </div>
 
                 {(capabilities?.permissions.bluetooth === 'denied' ||
                   capabilities?.permissions.bluetooth === 'prompt') && (
@@ -1104,7 +1218,7 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                             type="button"
                             onClick={() => {
                               if (peer.transport === 'webrtc-local-p2p') {
-                                setShowQrModal(true);
+                                openPairingModal('invite');
                               } else {
                                 transportRef.current?.reconnectPeer(peer.peerId);
                               }
@@ -1226,7 +1340,7 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                       ) : (
                         <button
                           type="button"
-                          onClick={() => setShowQrModal(true)}
+                          onClick={() => openPairingModal('invite')}
                           className="min-h-[36px] px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-semibold"
                         >
                           {t(language, 'reconnect')}
@@ -1254,11 +1368,33 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                   <span>Direct device-to-device offline messaging · Stored locally only · ECDH + AES-GCM encrypted</span>
                 </div>
 
+                {/* Live Chunked Transfer Progress */}
+                {activeTransfers.length > 0 && (
+                  <div className="px-4 py-2 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111B21] space-y-1.5">
+                    {activeTransfers.map((tr) => (
+                      <div key={tr.transferId} className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                          <span className="truncate">
+                            {tr.direction === 'send' ? 'Sending' : 'Receiving'} {tr.mediaName}
+                          </span>
+                          <span className="tabular-nums shrink-0">{tr.percent}%</span>
+                        </div>
+                        <div className="h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                          <div
+                            className="h-full bg-emerald-600 transition-all"
+                            style={{ width: `${tr.percent}%` }}
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
                 {/* Messages */}
                 <div className="flex-1 overflow-y-auto p-4 space-y-3">
                   {activeMessages.length === 0 ? (
                     <div className="py-12 text-center text-xs text-slate-500">
-                      Send a text, emoji, photo, voice note, or file directly over your offline peer connection.
+                      Send a text, photo, video, audio, voice note, or document over your offline peer connection.
                     </div>
                   ) : (
                     activeMessages.map((msg) => {
@@ -1269,7 +1405,7 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                           className={`flex ${mine ? 'justify-end' : 'justify-start'}`}
                         >
                           <div
-                            className={`max-w-[82%] sm:max-w-[70%] rounded-2xl px-3.5 py-2.5 text-sm shadow-xs border ${
+                            className={`max-w-[85%] sm:max-w-[72%] rounded-2xl px-3.5 py-2.5 text-sm shadow-xs border ${
                               mine
                                 ? 'bg-emerald-600 text-white border-emerald-600'
                                 : 'bg-white dark:bg-[#111B21] text-slate-900 dark:text-slate-100 border-slate-200 dark:border-slate-800'
@@ -1289,12 +1425,34 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                               />
                             )}
 
-                            {msg.type === 'voice' && msg.mediaDataUrl && (
-                              <audio
-                                controls
-                                src={msg.mediaDataUrl}
-                                className="max-w-full h-9 mb-1"
-                              />
+                            {msg.type === 'video' && msg.mediaDataUrl && (
+                              <div className="space-y-1 mb-1.5">
+                                <video
+                                  controls
+                                  playsInline
+                                  preload="metadata"
+                                  src={msg.mediaDataUrl}
+                                  className="max-h-64 w-full rounded-xl bg-black"
+                                />
+                                <p className="text-[11px] opacity-85 truncate">
+                                  {msg.mediaName} {msg.mediaSize ? `· ${formatBytes(msg.mediaSize)}` : ''}
+                                </p>
+                              </div>
+                            )}
+
+                            {(msg.type === 'voice' || msg.type === 'audio') && msg.mediaDataUrl && (
+                              <div className="space-y-1 mb-1">
+                                <audio
+                                  controls
+                                  src={msg.mediaDataUrl}
+                                  className="max-w-full h-9"
+                                />
+                                {msg.mediaName && msg.type === 'audio' && (
+                                  <p className="text-[11px] opacity-85 truncate">
+                                    {msg.mediaName}
+                                  </p>
+                                )}
+                              </div>
                             )}
 
                             {msg.type === 'file' && msg.mediaDataUrl && (
@@ -1325,7 +1483,7 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                             )}
 
                             <div
-                              className={`mt-1 flex items-center justify-end gap-1 text-[10px] tabular-nums ${
+                              className={`mt-1 flex items-center justify-end gap-1.5 text-[10px] tabular-nums ${
                                 mine ? 'text-emerald-100' : 'text-slate-400'
                               }`}
                             >
@@ -1342,6 +1500,23 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                                 </>
                               )}
                             </div>
+
+                            {mine && msg.deliveryStatus === 'failed' && (
+                              <div className="mt-1.5 pt-1.5 border-t border-white/20 flex items-center justify-between gap-2">
+                                <span className="text-[11px] text-amber-200 truncate">
+                                  {msg.errorReason || 'Send failed'}
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={retryingId === msg.id}
+                                  onClick={() => handleRetryFailedMessage(msg)}
+                                  className="px-2.5 py-1 rounded-lg bg-white text-emerald-800 text-[11px] font-bold flex items-center gap-1 shrink-0"
+                                >
+                                  <RotateCcw className="w-3 h-3" />
+                                  <span>{retryingId === msg.id ? 'Retrying...' : 'Retry'}</span>
+                                </button>
+                              </div>
+                            )}
                           </div>
                         </div>
                       );
@@ -1369,14 +1544,21 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                 {/* Composer */}
                 <form
                   onSubmit={handleSendText}
-                  className="p-3 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111B21] flex items-center gap-1.5"
+                  className="p-2.5 sm:p-3 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111B21] flex items-center gap-1"
                 >
                   <input
                     ref={mediaInputRef}
                     type="file"
-                    accept="image/*"
+                    accept="image/*,video/*"
                     className="hidden"
-                    onChange={(e) => handlePickMediaOrFile(e, 'image')}
+                    onChange={(e) => handlePickMediaOrFile(e, 'media')}
+                  />
+                  <input
+                    ref={audioInputRef}
+                    type="file"
+                    accept="audio/*"
+                    className="hidden"
+                    onChange={(e) => handlePickMediaOrFile(e, 'audio')}
                   />
                   <input
                     ref={fileInputRef}
@@ -1388,7 +1570,7 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                   <button
                     type="button"
                     onClick={() => setShowEmojiPicker((v) => !v)}
-                    className="min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center text-slate-500 hover:bg-emerald-50 dark:hover:bg-slate-800"
+                    className="min-w-[38px] min-h-[40px] rounded-xl flex items-center justify-center text-slate-500 hover:bg-emerald-50 dark:hover:bg-slate-800"
                     title="Emoji"
                   >
                     <Smile className="w-5 h-5" />
@@ -1396,23 +1578,31 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                   <button
                     type="button"
                     onClick={() => mediaInputRef.current?.click()}
-                    className="min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center text-slate-500 hover:bg-emerald-50 dark:hover:bg-slate-800"
-                    title="Share Image"
+                    className="min-w-[38px] min-h-[40px] rounded-xl flex items-center justify-center text-slate-500 hover:bg-emerald-50 dark:hover:bg-slate-800"
+                    title="Share Photo or Video"
                   >
                     <ImageIcon className="w-5 h-5" />
                   </button>
                   <button
                     type="button"
+                    onClick={() => audioInputRef.current?.click()}
+                    className="min-w-[38px] min-h-[40px] rounded-xl flex items-center justify-center text-slate-500 hover:bg-emerald-50 dark:hover:bg-slate-800"
+                    title="Share Audio File"
+                  >
+                    <Music className="w-5 h-5" />
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => fileInputRef.current?.click()}
-                    className="min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center text-slate-500 hover:bg-emerald-50 dark:hover:bg-slate-800"
-                    title="Share File"
+                    className="min-w-[38px] min-h-[40px] rounded-xl flex items-center justify-center text-slate-500 hover:bg-emerald-50 dark:hover:bg-slate-800"
+                    title="Share Document or File"
                   >
                     <Paperclip className="w-5 h-5" />
                   </button>
                   <button
                     type="button"
                     onClick={toggleVoiceRecording}
-                    className={`min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center ${
+                    className={`min-w-[38px] min-h-[40px] rounded-xl flex items-center justify-center ${
                       isRecordingVoice
                         ? 'bg-rose-600 text-white'
                         : 'text-slate-500 hover:bg-emerald-50 dark:hover:bg-slate-800'
@@ -1432,7 +1622,7 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                       value={draftText}
                       onChange={(e) => setDraftText(e.target.value)}
                       placeholder={t(language, 'typeMessage')}
-                      className="flex-1 min-w-0 px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B141A] text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                      className="flex-1 min-w-0 px-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B141A] text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
                     />
                   )}
 
@@ -1451,9 +1641,167 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                 <MessageSquare className="w-10 h-10 text-emerald-600 mb-3" />
                 <p className="text-sm font-bold">{t(language, 'nearbyBrand')}</p>
                 <p className="text-xs text-slate-500 max-w-sm mt-1">
-                  Select a connected nearby conversation or pair a peer from Scan Nearby.
+                  Select a connected nearby conversation or pair a peer using Invite Nearby Device.
                 </p>
               </div>
+            )}
+          </div>
+        )}
+
+        {/* TAB 3B: OFFLINE MEDIA GALLERY & TRANSFER HISTORY */}
+        {subTab === 'gallery' && (
+          <div className="max-w-5xl mx-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111B21] p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-base font-bold">
+                  {t(language, 'nearbyGalleryTab')} &amp; Transfers
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Saved offline photos, videos, audio clips, documents, and recent transfer activity.
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {(
+                  [
+                    { id: 'all', label: 'All Media' },
+                    { id: 'image', label: 'Photos' },
+                    { id: 'video', label: 'Videos' },
+                    { id: 'audio', label: 'Audio / Voice' },
+                    { id: 'file', label: 'Documents' },
+                    { id: 'transfers', label: 'Transfers' },
+                  ] as const
+                ).map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => setGalleryFilter(f.id)}
+                    className={`min-h-[36px] px-3 rounded-lg text-xs font-semibold ${
+                      galleryFilter === f.id
+                        ? 'bg-emerald-600 text-white'
+                        : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {galleryFilter === 'transfers' ? (
+              transferHistoryList.length === 0 ? (
+                <p className="py-10 text-center text-xs text-slate-500">
+                  No file or media transfers in this session yet.
+                </p>
+              ) : (
+                <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {transferHistoryList.map((tr) => (
+                    <div
+                      key={tr.transferId}
+                      className="py-3 flex items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold truncate">{tr.mediaName}</p>
+                        <p className="text-xs text-slate-500">
+                          {tr.direction === 'send' ? 'Sent' : 'Received'} · {formatBytes(tr.totalBytes)} · {tr.status}
+                        </p>
+                      </div>
+                      <span className="text-xs font-bold tabular-nums text-emerald-600 shrink-0">
+                        {tr.percent}%
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )
+            ) : (
+              (() => {
+                const filteredMedia = offlineMediaItems.filter((item) => {
+                  if (galleryFilter === 'all') return true;
+                  if (galleryFilter === 'audio') {
+                    return item.type === 'audio' || item.type === 'voice';
+                  }
+                  return item.type === galleryFilter;
+                });
+
+                if (filteredMedia.length === 0) {
+                  return (
+                    <p className="py-10 text-center text-xs text-slate-500">
+                      No offline media saved for this category yet.
+                    </p>
+                  );
+                }
+
+                return (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                    {filteredMedia.map((item) => (
+                      <div
+                        key={item.id}
+                        className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden bg-slate-50 dark:bg-[#0B141A] flex flex-col"
+                      >
+                        {item.type === 'image' && item.mediaDataUrl && (
+                          <img
+                            src={item.mediaDataUrl}
+                            alt={item.mediaName || 'Offline photo'}
+                            className="h-44 w-full object-cover"
+                          />
+                        )}
+                        {item.type === 'video' && item.mediaDataUrl && (
+                          <video
+                            controls
+                            playsInline
+                            preload="metadata"
+                            src={item.mediaDataUrl}
+                            className="h-44 w-full bg-black"
+                          />
+                        )}
+                        {(item.type === 'audio' || item.type === 'voice') && item.mediaDataUrl && (
+                          <div className="p-4 flex-1 flex flex-col justify-center gap-2">
+                            <div className="flex items-center gap-2 text-emerald-600">
+                              <Music className="w-5 h-5" />
+                              <span className="text-xs font-bold truncate">
+                                {item.mediaName || 'Voice / Audio Clip'}
+                              </span>
+                            </div>
+                            <audio controls src={item.mediaDataUrl} className="w-full h-9" />
+                          </div>
+                        )}
+                        {item.type === 'file' && item.mediaDataUrl && (
+                          <div className="p-4 flex-1 flex items-center gap-3">
+                            <FileText className="w-7 h-7 text-emerald-600 shrink-0" />
+                            <div className="min-w-0">
+                              <p className="text-xs font-bold truncate">
+                                {item.mediaName || 'Document'}
+                              </p>
+                              <p className="text-[11px] text-slate-500">
+                                {formatBytes(item.mediaSize)}
+                              </p>
+                            </div>
+                          </div>
+                        )}
+                        <div className="px-3 py-2 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111B21] flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="text-xs font-semibold truncate">
+                              {item.mediaName || item.type}
+                            </p>
+                            <p className="text-[10px] text-slate-500">
+                              {item.senderName} · {new Date(item.timestamp).toLocaleDateString()}
+                            </p>
+                          </div>
+                          {item.mediaDataUrl && (
+                            <a
+                              href={item.mediaDataUrl}
+                              download={item.mediaName || `waqas-${item.type}`}
+                              className="min-w-[34px] min-h-[34px] rounded-lg border border-slate-200 dark:border-slate-700 flex items-center justify-center text-slate-600 dark:text-slate-300"
+                              title="Save copy"
+                            >
+                              <Download className="w-4 h-4" />
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                );
+              })()
             )}
           </div>
         )}
@@ -1656,36 +2004,41 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
         )}
       </div>
 
-      {/* Offline QR / Hotspot Pairing Modal */}
-      {showQrModal && transportRef.current && (
+      {/* Simple Mobile Offline QR / Pairing Code Modal */}
+      {transportRef.current && (
         <OfflineQrPairingModal
+          isOpen={showQrModal}
+          initialMode={qrModalMode}
+          activeInvite={activeInvite}
+          peers={peers}
           onClose={() => setShowQrModal(false)}
-          onCreateOffer={() => transportRef.current!.createOfflineOffer()}
-          onCompleteAnswer={async (answerTok) => {
-            const peer = await transportRef.current!.completeOfflineAnswer(answerTok);
-            setActiveConvId(`dm:${peer.peerId}`);
-            setSubTab('conversations');
+          onCreateInvite={() => transportRef.current!.createOfflineInvitation()}
+          onCancelInvite={(id) => transportRef.current!.cancelOfflineInvitation(id)}
+          onResolvePairingInput={(raw) => transportRef.current!.resolvePairingInput(raw)}
+          onAcceptPairing={async (preview) => {
+            const peer = await transportRef.current!.acceptPairingPreview(preview);
             await refreshHistory();
+            return peer;
           }}
-          onAcceptOffer={async (offerTok) => {
-            const res = await transportRef.current!.acceptOfflineOfferToken(offerTok);
-            setActiveConvId(`dm:${res.peer.peerId}`);
-            setSubTab('conversations');
-            await refreshHistory();
-            return { answerToken: res.answerToken };
-          }}
-          onRejectOffer={async (parsed: OfflinePairingTokenPayload) => {
+          onRejectPairing={async (preview) => {
+            await transportRef.current!.rejectPairingPreview(preview);
             await appendNearbyHistory({
-              id: `hist_${Date.now()}_${parsed.identity.peerId}`,
-              peerId: parsed.identity.peerId,
-              deviceName: parsed.identity.deviceName,
-              username: parsed.identity.username,
+              id: `hist_${Date.now()}_${preview.peer.peerId}`,
+              peerId: preview.peer.peerId,
+              deviceName: preview.peer.deviceName,
+              username: preview.peer.username,
               transport: 'webrtc-local-p2p',
               event: 'request-rejected',
-              note: 'Rejected offline QR pairing offer',
+              note: 'Rejected offline pairing request',
               timestamp: Date.now(),
             });
             await refreshHistory();
+          }}
+          onConnectedOpenChat={(peer) => {
+            setShowQrModal(false);
+            setActiveConvId(`dm:${peer.peerId}`);
+            setSubTab('conversations');
+            refreshHistory().catch(() => {});
           }}
         />
       )}

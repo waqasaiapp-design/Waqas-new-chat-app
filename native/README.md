@@ -32,3 +32,11 @@ npx cap add ios
 # Copy native/ios/WaqasNearbyPlugin.swift into ios/App/App/ and merge native/ios/Info.nearby.plist
 npx cap sync
 ```
+
+## 4. Zero-Internet Offline Hotspot Pairing in Android APK
+
+`native/android/WaqasNearbyPlugin.kt` now bundles:
+1. An embedded LAN HTTP signaling server (`ServerSocket` on Wi-Fi / Hotspot IPv4) implementing `/nearby-invite/{code}` and `/nearby-invite/{code}/accept` so two phones on the same Mobile Hotspot or Wi-Fi router exchange pairing offers and WebRTC/Nearby handshakes with **zero internet** and **zero cloud servers**.
+2. Android `NsdManager` mDNS service registration & discovery (`_waqaschat._tcp.`, service name `WAQAS-<pairingCode>`) so typing only the 6–8 digit pairing code locates the host phone on the same Wi-Fi / Hotspot automatically.
+3. Required permissions in `native/android/AndroidManifest.nearby.xml`: `CHANGE_WIFI_MULTICAST_STATE`, `ACCESS_NETWORK_STATE`, `NEARBY_WIFI_DEVICES` (Android 13+), Bluetooth permissions, and `INTERNET` (for local LAN sockets).
+

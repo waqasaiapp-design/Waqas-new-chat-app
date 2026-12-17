@@ -329,7 +329,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'uid', 'authorName', 'authorPhoto', 'type', 'text', 'bgColor', 'fontStyle',
           'mediaUrl', 'caption', 'privacy', 'privacyMode', 'excludedUids', 'includedUids',
-          'createdAt', 'expiresAtMs'
+          'visibleTo', 'createdAt', 'expiresAtMs'
         ]) &&
         isValidId(data.uid) &&
         isStringBounded(data.authorName, 1, 80) &&
@@ -344,6 +344,7 @@ service cloud.firestore {
         (!('privacyMode' in data) || data.privacyMode in ['contacts', 'except', 'only', 'everyone']) &&
         (!('excludedUids' in data) || isListOfStrings(data.excludedUids, 200)) &&
         (!('includedUids' in data) || isListOfStrings(data.includedUids, 200)) &&
+        (!('visibleTo' in data) || isListOfStrings(data.visibleTo, 500)) &&
         data.createdAt is timestamp &&
         data.expiresAtMs is number;
     }
@@ -411,6 +412,30 @@ service cloud.firestore {
         isStringBounded(data.reason, 2, 100) &&
         isStringBounded(data.details, 0, 1000) &&
         data.createdAt is timestamp;
+    }
+
+    function isBlockedBetweenStatusUsers(ownerUid) {
+      return exists(/databases/$(database)/documents/users/$(ownerUid)/blockedUsers/$(request.auth.uid)) ||
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)/blockedUsers/$(ownerUid));
+    }
+
+    function canReadStatusDoc(data) {
+      return data.uid == request.auth.uid || (
+        !isBlockedBetweenStatusUsers(data.uid) &&
+        (
+          (('privacyMode' in data) && data.privacyMode == 'everyone') ||
+          (!('privacyMode' in data) && data.privacy == 'everyone') ||
+          (('privacyMode' in data) && data.privacyMode == 'only' && ('includedUids' in data) && request.auth.uid in data.includedUids) ||
+          (
+            ((!('privacyMode' in data) && data.privacy == 'contacts') || (('privacyMode' in data) && data.privacyMode in ['contacts', 'except'])) &&
+            (!('excludedUids' in data) || !(request.auth.uid in data.excludedUids)) &&
+            (
+              (('visibleTo' in data) && request.auth.uid in data.visibleTo) ||
+              exists(/databases/$(database)/documents/users/$(data.uid)/allowedViewers/$(request.auth.uid))
+            )
+          )
+        )
+      );
     }
 
     // --- Collection Rules ---
@@ -836,16 +861,54 @@ service cloud.firestore {
       }
     }
 
-    // 24-hour Status Updates
+    // 24-hour Status Updates (scoped to owner, visibleTo audience, includedUids, or everyone)
     match /statuses/{statusId} {
-      allow get: if isVerifiedUser() && isValidId(statusId);
-      allow list: if isVerifiedUser() && (existing().uid == request.auth.uid || existing().expiresAtMs is number) && request.query.limit <= 100;
+      allow get: if isVerifiedUser() && isValidId(statusId) && resource != null && canReadStatusDoc(existing());
+      allow list: if isVerifiedUser() &&
+        request.query.limit <= 100 &&
+        (
+          existing().uid == request.auth.uid ||
+          (
+            ('visibleTo' in existing()) &&
+            request.auth.uid in existing().visibleTo &&
+            (!('excludedUids' in existing()) || !(request.auth.uid in existing().excludedUids))
+          ) ||
+          (
+            ('privacyMode' in existing()) &&
+            existing().privacyMode == 'only' &&
+            ('includedUids' in existing()) &&
+            request.auth.uid in existing().includedUids
+          ) ||
+          (
+            ('privacyMode' in existing()) &&
+            existing().privacyMode == 'everyone'
+          ) ||
+          (
+            existing().privacy == 'everyone' &&
+            (!('privacyMode' in existing()) || existing().privacyMode == 'everyone')
+          )
+        );
       allow create: if isVerifiedUser() &&
         isValidId(statusId) &&
         isValidStatus(incoming()) &&
         incoming().uid == request.auth.uid &&
         incoming().createdAt == request.time;
-      allow update: if false;
+      allow update: if isVerifiedUser() &&
+        isValidId(statusId) &&
+        existing().uid == request.auth.uid &&
+        isValidStatus(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().authorName == existing().authorName &&
+        incoming().authorPhoto == existing().authorPhoto &&
+        incoming().type == existing().type &&
+        incoming().text == existing().text &&
+        incoming().bgColor == existing().bgColor &&
+        incoming().mediaUrl == existing().mediaUrl &&
+        incoming().caption == existing().caption &&
+        incoming().privacy == existing().privacy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().expiresAtMs == existing().expiresAtMs &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['visibleTo', 'excludedUids', 'includedUids']);
       allow delete: if isVerifiedUser() && isValidId(statusId) && existing().uid == request.auth.uid;
 
       match /viewers/{viewerUid} {
@@ -857,6 +920,8 @@ service cloud.firestore {
           isValidId(statusId) &&
           isValidId(viewerUid) &&
           viewerUid == request.auth.uid &&
+          exists(/databases/$(database)/documents/statuses/$(statusId)) &&
+          canReadStatusDoc(get(/databases/$(database)/documents/statuses/$(statusId)).data) &&
           isValidStatusViewer(incoming()) &&
           incoming().viewerUid == request.auth.uid &&
           incoming().viewedAt == request.time;

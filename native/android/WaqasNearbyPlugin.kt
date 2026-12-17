@@ -6,7 +6,9 @@ import android.bluetooth.*
 import android.bluetooth.le.*
 import android.content.Context
 import android.content.pm.PackageManager
-import android.net.wifi.p2p.WifiP2pManager
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.ParcelUuid
 import androidx.core.content.ContextCompat
@@ -17,9 +19,22 @@ import com.getcapacitor.annotation.PermissionCallback
 import com.google.android.gms.nearby.Nearby
 import com.google.android.gms.nearby.connection.*
 import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.URL
 import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 @CapacitorPlugin(
     name = "WaqasNearby",
@@ -35,11 +50,21 @@ class WaqasNearbyPlugin : Plugin() {
 
     companion object {
         private const val SERVICE_ID = "com.waqaspos.waqaschat.nearby"
+        private const val NSD_SERVICE_TYPE = "_waqaschat._tcp."
         private val BLE_SERVICE_UUID = UUID.fromString("77617161-7363-6861-742d-6e6561720001")
         private val BLE_IDENTITY_CHAR_UUID = UUID.fromString("77617161-7363-6861-742d-6e6561720002")
         private val BLE_TX_CHAR_UUID = UUID.fromString("77617161-7363-6861-742d-6e6561720003")
         private val BLE_RX_CHAR_UUID = UUID.fromString("77617161-7363-6861-742d-6e6561720004")
     }
+
+    private data class ActiveOfflineInvitation(
+        val inviteId: String,
+        val pairingCode: String,
+        val hostIdentity: JSONObject,
+        val offerSdp: JSONObject,
+        val expiresAt: Long,
+        @Volatile var status: String = "waiting" // waiting | accepted | rejected | cancelled | used
+    )
 
     private lateinit var connectionsClient: ConnectionsClient
     private var bluetoothManager: BluetoothManager? = null
@@ -48,6 +73,18 @@ class WaqasNearbyPlugin : Plugin() {
     private var bleAdvertiser: BluetoothLeAdvertiser? = null
     private var gattServer: BluetoothGattServer? = null
     private var rxCharacteristic: BluetoothGattCharacteristic? = null
+
+    private var nsdManager: NsdManager? = null
+    private var wifiManager: WifiManager? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
+    private val ioExecutor = Executors.newCachedThreadPool()
+
+    private var localServerSocket: ServerSocket? = null
+    private var localServerPort: Int = 0
+    @Volatile private var localServerRunning = false
+    private var registeredNsdListener: NsdManager.RegistrationListener? = null
+    private val activeInvitations = ConcurrentHashMap<String, ActiveOfflineInvitation>()
+    private val codeToInviteId = ConcurrentHashMap<String, String>()
 
     private var localIdentityJson: String = "{}"
     private val discoveredEndpoints = ConcurrentHashMap<String, JSONObject>()
@@ -58,6 +95,8 @@ class WaqasNearbyPlugin : Plugin() {
         connectionsClient = Nearby.getConnectionsClient(context)
         bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
         bluetoothAdapter = bluetoothManager?.adapter
+        nsdManager = context.getSystemService(Context.NSD_SERVICE) as? NsdManager
+        wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
     }
 
     @PluginMethod
@@ -70,8 +109,441 @@ class WaqasNearbyPlugin : Plugin() {
             put("supportsWifiDirect", wifiP2pSupported)
             put("supportsMultipeer", false)
             put("supportsBleGatt", bleSupported)
+            put("supportsLocalLanSignaling", true)
         }
         call.resolve(ret)
+    }
+
+    // =========================================================================
+    // ZERO-INTERNET LOCAL WIFI / HOTSPOT SIGNALING + ANDROID NSD (mDNS)
+    // =========================================================================
+
+    private fun resolveDeviceLanIpv4(): String? {
+        try {
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return null
+            var fallbackIp: String? = null
+            while (interfaces.hasMoreElements()) {
+                val iface = interfaces.nextElement()
+                if (!iface.isUp || iface.isLoopback) continue
+                val addrs = iface.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        val hostAddress = addr.hostAddress ?: continue
+                        val name = iface.name.lowercase()
+                        if (name.contains("wlan") || name.contains("ap") || name.contains("softap") || hostAddress.startsWith("192.168.")) {
+                            return hostAddress
+                        }
+                        if (fallbackIp == null) fallbackIp = hostAddress
+                    }
+                }
+            }
+            return fallbackIp
+        } catch (_: Exception) {
+            return null
+        }
+    }
+
+    private fun ensureLocalSignalingServer(): Int {
+        val existing = localServerSocket
+        if (existing != null && !existing.isClosed && localServerRunning && localServerPort > 0) {
+            return localServerPort
+        }
+        val socket = ServerSocket(0)
+        localServerSocket = socket
+        localServerPort = socket.localPort
+        localServerRunning = true
+
+        ioExecutor.execute {
+            while (localServerRunning && !socket.isClosed) {
+                try {
+                    val client = socket.accept()
+                    ioExecutor.execute { handleLocalHttpClient(client) }
+                } catch (_: Exception) {
+                    if (!localServerRunning) break
+                }
+            }
+        }
+        return localServerPort
+    }
+
+    private fun handleLocalHttpClient(client: Socket) {
+        client.use { sock ->
+            sock.soTimeout = 5000
+            val input = BufferedInputStream(sock.getInputStream())
+            val reader = BufferedReader(InputStreamReader(input, StandardCharsets.UTF_8))
+            val requestLine = reader.readLine() ?: return
+            val tokens = requestLine.split(" ")
+            if (tokens.size < 2) return
+            val method = tokens[0].uppercase()
+            val path = tokens[1].substringBefore("?")
+
+            var contentLength = 0
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (line.isEmpty()) break
+                if (line.lowercase().startsWith("content-length:")) {
+                    contentLength = line.substringAfter(":").trim().toIntOrNull() ?: 0
+                }
+            }
+
+            if (method == "OPTIONS") {
+                sendHttpJson(sock, 204, "")
+                return
+            }
+
+            var bodyStr = ""
+            if (contentLength in 1..262144) {
+                val buf = CharArray(contentLength)
+                var readTotal = 0
+                while (readTotal < contentLength) {
+                    val n = reader.read(buf, readTotal, contentLength - readTotal)
+                    if (n <= 0) break
+                    readTotal += n
+                }
+                bodyStr = String(buf, 0, readTotal)
+            }
+
+            if (method == "GET" && path.startsWith("/nearby-invite/")) {
+                val key = path.removePrefix("/nearby-invite/").trim()
+                val inv = resolveActiveInvite(key)
+                if (inv == null) {
+                    sendHttpJson(sock, 404, JSONObject().apply {
+                        put("error", "Offer unavailable. Invalid pairing code or invitation not found.")
+                        put("code", "INVITE_NOT_FOUND")
+                    }.toString())
+                    return
+                }
+                if (inv.status == "cancelled") {
+                    sendHttpJson(sock, 410, JSONObject().apply {
+                        put("error", "This invitation was cancelled by the host.")
+                        put("code", "INVITE_CANCELLED")
+                    }.toString())
+                    return
+                }
+                if (System.currentTimeMillis() > inv.expiresAt) {
+                    sendHttpJson(sock, 410, JSONObject().apply {
+                        put("error", "This invitation has expired.")
+                        put("code", "INVITE_EXPIRED")
+                    }.toString())
+                    return
+                }
+                if (inv.status == "accepted" || inv.status == "used") {
+                    sendHttpJson(sock, 409, JSONObject().apply {
+                        put("error", "This pairing code has already been used.")
+                        put("code", "INVITE_ALREADY_USED")
+                    }.toString())
+                    return
+                }
+                sendHttpJson(sock, 200, JSONObject().apply {
+                    put("ok", true)
+                    put("inviteId", inv.inviteId)
+                    put("pairingCode", inv.pairingCode)
+                    put("expiresAt", inv.expiresAt)
+                    put("hostIdentity", inv.hostIdentity)
+                    put("offerSdp", inv.offerSdp)
+                }.toString())
+                return
+            }
+
+            if (method == "POST" && path.startsWith("/nearby-invite/") && path.endsWith("/accept")) {
+                val key = path.removePrefix("/nearby-invite/").removeSuffix("/accept").trim()
+                val inv = resolveActiveInvite(key)
+                if (inv == null || inv.status == "cancelled") {
+                    sendHttpJson(sock, 410, JSONObject().put("error", "Invitation unavailable or cancelled.").toString())
+                    return
+                }
+                if (System.currentTimeMillis() > inv.expiresAt) {
+                    sendHttpJson(sock, 410, JSONObject().put("error", "Invitation expired.").toString())
+                    return
+                }
+                synchronized(inv) {
+                    if (inv.status != "waiting") {
+                        sendHttpJson(sock, 409, JSONObject().put("error", "Invitation already used.").toString())
+                        return
+                    }
+                    inv.status = "accepted"
+                }
+                val body = JSONObject(bodyStr.ifBlank { "{}" })
+                notifyListeners("invitationAccepted", JSObject().apply {
+                    put("inviteId", inv.inviteId)
+                    put("pairingCode", inv.pairingCode)
+                    put("peerIdentity", JSObject(body.optJSONObject("peerIdentity")?.toString() ?: "{}"))
+                    put("answerSdp", JSObject(body.optJSONObject("answerSdp")?.toString() ?: "{}"))
+                })
+                inv.status = "used"
+                sendHttpJson(sock, 200, JSONObject().put("ok", true).put("status", "accepted").toString())
+                return
+            }
+
+            if (method == "POST" && path.startsWith("/nearby-invite/") && path.endsWith("/reject")) {
+                val key = path.removePrefix("/nearby-invite/").removeSuffix("/reject").trim()
+                val inv = resolveActiveInvite(key)
+                if (inv != null && inv.status == "waiting") {
+                    inv.status = "rejected"
+                    notifyListeners("invitationRejected", JSObject().put("inviteId", inv.inviteId))
+                }
+                sendHttpJson(sock, 200, JSONObject().put("ok", true).toString())
+                return
+            }
+
+            sendHttpJson(sock, 404, JSONObject().put("error", "Not found").toString())
+        }
+    }
+
+    private fun resolveActiveInvite(key: String): ActiveOfflineInvitation? {
+        val clean = key.replace(" ", "").replace("-", "").trim()
+        return activeInvitations[key] ?: codeToInviteId[clean]?.let { activeInvitations[it] }
+    }
+
+    private fun sendHttpJson(sock: Socket, status: Int, jsonBody: String) {
+        val statusText = when (status) {
+            200 -> "OK"
+            204 -> "No Content"
+            404 -> "Not Found"
+            409 -> "Conflict"
+            410 -> "Gone"
+            else -> "Bad Request"
+        }
+        val bodyBytes = jsonBody.toByteArray(StandardCharsets.UTF_8)
+        val headers = buildString {
+            append("HTTP/1.1 $status $statusText\r\n")
+            append("Access-Control-Allow-Origin: *\r\n")
+            append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
+            append("Access-Control-Allow-Headers: Content-Type\r\n")
+            append("Content-Type: application/json; charset=utf-8\r\n")
+            append("Content-Length: ${bodyBytes.size}\r\n")
+            append("Connection: close\r\n\r\n")
+        }
+        val out = sock.getOutputStream()
+        out.write(headers.toByteArray(StandardCharsets.US_ASCII))
+        if (bodyBytes.isNotEmpty()) out.write(bodyBytes)
+        out.flush()
+    }
+
+    private fun unregisterNsdInvitation() {
+        val listener = registeredNsdListener ?: return
+        try {
+            nsdManager?.unregisterService(listener)
+        } catch (_: Exception) {
+        }
+        registeredNsdListener = null
+    }
+
+    private fun registerNsdInvitation(pairingCode: String, port: Int) {
+        unregisterNsdInvitation()
+        val mgr = nsdManager ?: return
+        val info = NsdServiceInfo().apply {
+            serviceName = "WAQAS-$pairingCode"
+            serviceType = NSD_SERVICE_TYPE
+            setPort(port)
+        }
+        val listener = object : NsdManager.RegistrationListener {
+            override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {}
+            override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
+            override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) {}
+            override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
+        }
+        registeredNsdListener = listener
+        try {
+            mgr.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener)
+        } catch (_: Exception) {
+        }
+    }
+
+    @PluginMethod
+    fun createOfflineInvitation(call: PluginCall) {
+        val inviteId = call.getString("inviteId") ?: run {
+            call.reject("inviteId required")
+            return
+        }
+        val pairingCode = call.getString("pairingCode")?.replace(" ", "")?.trim() ?: run {
+            call.reject("pairingCode required")
+            return
+        }
+        val hostIdentity = call.getObject("hostIdentity") ?: JSObject()
+        val offerSdp = call.getObject("offerSdp") ?: run {
+            call.reject("offerSdp required")
+            return
+        }
+        val expiresAt = call.getLong("expiresAt") ?: (System.currentTimeMillis() + 300_000L)
+
+        ioExecutor.execute {
+            try {
+                val port = ensureLocalSignalingServer()
+                val inv = ActiveOfflineInvitation(
+                    inviteId = inviteId,
+                    pairingCode = pairingCode,
+                    hostIdentity = JSONObject(hostIdentity.toString()),
+                    offerSdp = JSONObject(offerSdp.toString()),
+                    expiresAt = expiresAt
+                )
+                activeInvitations[inviteId] = inv
+                codeToInviteId[pairingCode] = inviteId
+                registerNsdInvitation(pairingCode, port)
+
+                val ip = resolveDeviceLanIpv4()
+                val localHostUrl = if (ip != null) "http://$ip:$port" else null
+                call.resolve(JSObject().apply {
+                    put("ok", true)
+                    put("ip", ip)
+                    put("port", port)
+                    put("localHostUrl", localHostUrl)
+                })
+            } catch (e: Exception) {
+                call.reject("Failed to start local offline invitation host: ${e.localizedMessage}")
+            }
+        }
+    }
+
+    @PluginMethod
+    fun resolveOfflineInvitation(call: PluginCall) {
+        val pairingCode = call.getString("pairingCode")?.replace(" ", "")?.replace("-", "")?.trim() ?: ""
+        val inviteId = call.getString("inviteId")?.trim() ?: ""
+        val hostHint = call.getString("hostHint")?.trim() ?: ""
+
+        ioExecutor.execute {
+            try {
+                var targetOrigin = hostHint
+                if (targetOrigin.isBlank() && pairingCode.isNotBlank()) {
+                    targetOrigin = discoverNsdHostByPairingCode(pairingCode) ?: ""
+                }
+                if (targetOrigin.isBlank()) {
+                    call.reject("Could not locate host device on local Wi-Fi / Hotspot. Make sure both phones are on the same hotspot or Wi-Fi.")
+                    return@execute
+                }
+                val lookupKey = pairingCode.ifBlank { inviteId }
+                val url = URL("${targetOrigin.trimEnd('/')}/nearby-invite/$lookupKey")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 3500
+                    readTimeout = 3500
+                    requestMethod = "GET"
+                }
+                val status = conn.responseCode
+                val stream = if (status in 200..299) conn.inputStream else conn.errorStream
+                val raw = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() } ?: "{}"
+                val parsed = JSONObject(raw)
+                if (status !in 200..299) {
+                    call.reject(parsed.optString("error", "Offer unavailable ($status)."))
+                    return@execute
+                }
+                val result = JSObject(parsed.toString())
+                result.put("resolvedHostOrigin", targetOrigin)
+                call.resolve(result)
+            } catch (e: Exception) {
+                call.reject("Unable to reach host device over local Wi-Fi: ${e.localizedMessage}")
+            }
+        }
+    }
+
+    @PluginMethod
+    fun submitOfflineAnswer(call: PluginCall) {
+        val pairingCode = call.getString("pairingCode")?.replace(" ", "")?.replace("-", "")?.trim() ?: ""
+        val inviteId = call.getString("inviteId")?.trim() ?: ""
+        val hostHint = call.getString("hostHint")?.trim() ?: ""
+        val peerIdentity = call.getObject("peerIdentity") ?: JSObject()
+        val answerSdp = call.getObject("answerSdp") ?: run {
+            call.reject("answerSdp required")
+            return
+        }
+
+        ioExecutor.execute {
+            try {
+                var targetOrigin = hostHint
+                if (targetOrigin.isBlank() && pairingCode.isNotBlank()) {
+                    targetOrigin = discoverNsdHostByPairingCode(pairingCode) ?: ""
+                }
+                if (targetOrigin.isBlank()) {
+                    call.reject("Host device address unavailable over local Wi-Fi.")
+                    return@execute
+                }
+                val lookupKey = pairingCode.ifBlank { inviteId }
+                val url = URL("${targetOrigin.trimEnd('/')}/nearby-invite/$lookupKey/accept")
+                val payload = JSONObject().apply {
+                    put("peerIdentity", JSONObject(peerIdentity.toString()))
+                    put("answerSdp", JSONObject(answerSdp.toString()))
+                }.toString().toByteArray(StandardCharsets.UTF_8)
+
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 3500
+                    readTimeout = 3500
+                    requestMethod = "POST"
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                }
+                conn.outputStream.use { it.write(payload) }
+                val status = conn.responseCode
+                val stream = if (status in 200..299) conn.inputStream else conn.errorStream
+                val raw = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() } ?: "{}"
+                val parsed = JSONObject(raw)
+                if (status !in 200..299) {
+                    call.reject(parsed.optString("error", "Failed to accept connection ($status)."))
+                    return@execute
+                }
+                call.resolve(JSObject(parsed.toString()))
+            } catch (e: Exception) {
+                call.reject("Failed to deliver connection approval over local Wi-Fi: ${e.localizedMessage}")
+            }
+        }
+    }
+
+    @PluginMethod
+    fun cancelOfflineInvitation(call: PluginCall) {
+        val inviteId = call.getString("inviteId")?.trim() ?: ""
+        val pairingCode = call.getString("pairingCode")?.replace(" ", "")?.trim() ?: ""
+        val targetId = inviteId.ifBlank { codeToInviteId[pairingCode] ?: "" }
+        activeInvitations[targetId]?.let { inv ->
+            inv.status = "cancelled"
+            codeToInviteId.remove(inv.pairingCode)
+        }
+        unregisterNsdInvitation()
+        call.resolve(JSObject().put("ok", true))
+    }
+
+    private fun discoverNsdHostByPairingCode(pairingCode: String): String? {
+        val mgr = nsdManager ?: return null
+        val targetName = "WAQAS-$pairingCode"
+        val resolvedOrigin = AtomicReference<String?>(null)
+        val latch = CountDownLatch(1)
+
+        val lock = try {
+            wifiManager?.createMulticastLock("waqas_nsd_lock")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (_: Exception) {
+            null
+        }
+
+        val discoveryListener = object : NsdManager.DiscoveryListener {
+            override fun onDiscoveryStarted(regType: String) {}
+            override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                if (serviceInfo.serviceName.equals(targetName, ignoreCase = true)) {
+                    mgr.resolveService(serviceInfo, object : NsdManager.ResolveListener {
+                        override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {}
+                        override fun onServiceResolved(info: NsdServiceInfo) {
+                            val host = info.host?.hostAddress ?: return
+                            resolvedOrigin.set("http://$host:${info.port}")
+                            latch.countDown()
+                        }
+                    })
+                }
+            }
+            override fun onServiceLost(serviceInfo: NsdServiceInfo) {}
+            override fun onDiscoveryStopped(serviceType: String) {}
+            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) { latch.countDown() }
+            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
+        }
+
+        try {
+            mgr.discoverServices(NSD_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discoveryListener)
+            latch.await(4500, TimeUnit.MILLISECONDS)
+        } catch (_: Exception) {
+        } finally {
+            try { mgr.stopServiceDiscovery(discoveryListener) } catch (_: Exception) {}
+            try { lock?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
+        }
+        return resolvedOrigin.get()
     }
 
     private fun checkBtPermissionState(): String {
@@ -266,6 +738,13 @@ class WaqasNearbyPlugin : Plugin() {
     @PluginMethod
     fun reconnectPeer(call: PluginCall) {
         sendConnectionRequest(call)
+    }
+
+    override fun handleOnDestroy() {
+        unregisterNsdInvitation()
+        localServerRunning = false
+        try { localServerSocket?.close() } catch (_: Exception) {}
+        super.handleOnDestroy()
     }
 
     private val endpointDiscoveryCallback = object : EndpointDiscoveryCallback() {

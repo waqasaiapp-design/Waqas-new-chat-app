@@ -408,6 +408,13 @@ export const PhotoLightboxModal: React.FC<PhotoLightboxModalProps> = ({
             alt={currentPhoto.title}
             referrerPolicy="no-referrer"
             draggable={false}
+            onError={() =>
+              setLoadError({
+                needsReselect: true,
+                reason:
+                  'Could not render this image format or cached link in the browser. Relink the photo from device storage to view.',
+              })
+            }
             className="max-w-full max-h-full object-contain transition-transform duration-100"
             style={{
               transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,

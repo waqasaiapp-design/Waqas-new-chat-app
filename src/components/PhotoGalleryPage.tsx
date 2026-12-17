@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpDown,
+  Clock,
   Folder,
   FolderOpen,
   Heart,
@@ -10,6 +11,7 @@ import {
   RefreshCw,
   Search,
   ShieldCheck,
+  Upload,
   X,
 } from 'lucide-react';
 import { t } from '../i18n/translations';
@@ -37,6 +39,7 @@ import {
   toggleFavoritePhoto,
 } from '../lib/photoGalleryStore';
 import { PhotoLightboxModal } from './PhotoLightboxModal';
+import { UnifiedMediaSyncBanner } from './UnifiedMediaSyncBanner';
 
 interface PhotoGalleryPageProps {
   myProfile: UserProfile;
@@ -83,9 +86,11 @@ export const PhotoGalleryPage: React.FC<PhotoGalleryPageProps> = ({
   const [permissionState, setPermissionState] = useState<MediaPermissionState>('not-granted');
   const [grantedRoots, setGrantedRoots] = useState<GrantedMediaRootRecord[]>([]);
   const [supportsDirPicker, setSupportsDirPicker] = useState<boolean>(true);
+  const [hasNativeBridge, setHasNativeBridge] = useState<boolean>(false);
   const [syncProgress, setSyncProgress] = useState<MediaSyncProgress | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [bannerMsg, setBannerMsg] = useState<string>('');
+  const [brokenThumbIds, setBrokenThumbIds] = useState<Record<string, boolean>>({});
 
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
 
@@ -114,6 +119,7 @@ export const PhotoGalleryPage: React.FC<PhotoGalleryPageProps> = ({
         setPermissionState(access.permissionState);
         setGrantedRoots(access.roots);
         setSupportsDirPicker(access.supportsDirectoryPicker);
+        setHasNativeBridge(access.hasNativeAndroidBridge);
       } finally {
         setSyncProgress(null);
         setLoading(false);
@@ -203,9 +209,9 @@ export const PhotoGalleryPage: React.FC<PhotoGalleryPageProps> = ({
     setSyncProgress(null);
     await refreshGallery(false);
     showBanner(
-      `Imported ${res.addedPhotos} photo(s) into PHOTO GALLERY${
-        res.addedVideos > 0 ? ` and routed ${res.addedVideos} video(s) into VIDEO GALLERY` : ''
-      }.`
+      `Imported ${res.addedPhotos} photo(s)${
+        res.addedVideos > 0 ? `, ${res.addedVideos} video(s)` : ''
+      }${res.addedAudio > 0 ? `, ${res.addedAudio} song(s)` : ''} across your libraries.`
     );
   };
 
@@ -223,6 +229,9 @@ export const PhotoGalleryPage: React.FC<PhotoGalleryPageProps> = ({
     });
 
     return [...list].sort((a, b) => {
+      if (filterTab === 'recent') {
+        return (b.takenAtMs || b.addedAtMs) - (a.takenAtMs || a.addedAtMs);
+      }
       let cmp = 0;
       if (sortField === 'name') cmp = a.title.localeCompare(b.title);
       else if (sortField === 'size') cmp = a.sizeBytes - b.sizeBytes;
@@ -269,6 +278,7 @@ export const PhotoGalleryPage: React.FC<PhotoGalleryPageProps> = ({
 
   const filterTabs: Array<{ id: PhotoGalleryFilterTab; label: string; icon: React.ReactNode }> = [
     { id: 'all', label: t(language, 'photoAll'), icon: <ImageIcon className="w-4 h-4" /> },
+    { id: 'recent', label: t(language, 'photoRecent'), icon: <Clock className="w-4 h-4" /> },
     { id: 'folders', label: t(language, 'photoFolders'), icon: <Folder className="w-4 h-4" /> },
     { id: 'favorites', label: t(language, 'photoFavorites'), icon: <Heart className="w-4 h-4" /> },
     { id: 'received', label: t(language, 'photoReceived'), icon: <Inbox className="w-4 h-4" /> },
@@ -327,7 +337,7 @@ export const PhotoGalleryPage: React.FC<PhotoGalleryPageProps> = ({
                 <ShieldCheck className="w-4 h-4" />
                 <span>{t(language, 'reallowMediaAccess')}</span>
               </button>
-            ) : (
+            ) : supportsDirPicker ? (
               <button
                 type="button"
                 onClick={() => void handleGrantMediaAccess()}
@@ -342,7 +352,20 @@ export const PhotoGalleryPage: React.FC<PhotoGalleryPageProps> = ({
                   {permissionState === 'granted' ? 'Add Media Folder' : t(language, 'grantMediaAccess')}
                 </span>
               </button>
-            )}
+            ) : null}
+
+            <button
+              type="button"
+              onClick={() => multiFallbackRef.current?.click()}
+              className={`min-h-[44px] px-4 rounded-xl text-xs font-semibold flex items-center gap-2 ${
+                supportsDirPicker
+                  ? 'border border-emerald-200 dark:border-slate-700 hover:bg-emerald-50 dark:hover:bg-slate-800 text-emerald-800 dark:text-emerald-300'
+                  : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+              }`}
+            >
+              <Upload className="w-4 h-4" />
+              <span>Select Multiple Photos</span>
+            </button>
 
             <button
               type="button"
@@ -468,6 +491,15 @@ export const PhotoGalleryPage: React.FC<PhotoGalleryPageProps> = ({
           </div>
         )}
 
+        {!hasNativeBridge && (!supportsDirPicker || photos.length === 0) && (
+          <UnifiedMediaSyncBanner
+            language={language}
+            hasNativeBridge={hasNativeBridge}
+            supportsDirectoryPicker={supportsDirPicker}
+            onFilesPicked={(files) => void handleFallbackFiles(files, 'local-file')}
+          />
+        )}
+
         {grantedRoots.length > 0 && permissionState === 'granted' && (
           <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-600 dark:text-slate-400">
             <span>Auto-synced folders:</span>
@@ -521,11 +553,14 @@ export const PhotoGalleryPage: React.FC<PhotoGalleryPageProps> = ({
                   className="rounded-2xl bg-white dark:bg-[#111B21] border border-emerald-100 dark:border-slate-800 hover:border-emerald-400 overflow-hidden text-left transition-colors"
                 >
                   <div className="aspect-[4/3] bg-emerald-50 dark:bg-slate-900 overflow-hidden flex items-center justify-center">
-                    {grp.cover ? (
+                    {grp.cover && !brokenThumbIds[`fld_${grp.name}`] ? (
                       <img
                         src={grp.cover}
                         alt={grp.name}
                         referrerPolicy="no-referrer"
+                        onError={() =>
+                          setBrokenThumbIds((prev) => ({ ...prev, [`fld_${grp.name}`]: true }))
+                        }
                         className="w-full h-full object-cover"
                       />
                     ) : (
@@ -617,7 +652,8 @@ export const PhotoGalleryPage: React.FC<PhotoGalleryPageProps> = ({
 
                 <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-2 sm:gap-3">
                   {group.items.map(({ item, flatIndex }) => {
-                    const thumb = item.thumbnailDataUrl || item.remoteUrl || '';
+                    const thumb =
+                      !brokenThumbIds[item.id] ? item.thumbnailDataUrl || item.remoteUrl || '' : '';
                     return (
                       <div
                         key={item.id}
@@ -635,6 +671,9 @@ export const PhotoGalleryPage: React.FC<PhotoGalleryPageProps> = ({
                               alt={item.title}
                               referrerPolicy="no-referrer"
                               loading="lazy"
+                              onError={() =>
+                                setBrokenThumbIds((prev) => ({ ...prev, [item.id]: true }))
+                              }
                               className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform"
                             />
                           ) : (

@@ -21,6 +21,7 @@ export type NearbySubTab =
   | 'scan'
   | 'connected'
   | 'conversations'
+  | 'gallery'
   | 'history'
   | 'settings';
 
@@ -68,7 +69,44 @@ export interface NearbyConnectionRequest {
   pairingToken?: string;
 }
 
-export type NearbyMessageType = 'text' | 'image' | 'voice' | 'file';
+export type OfflinePairingInviteStatus =
+  | 'waiting'
+  | 'connecting'
+  | 'connected'
+  | 'expired'
+  | 'cancelled'
+  | 'error';
+
+export interface OfflinePairingInvite {
+  inviteId: string;
+  pairingCode: string;
+  compactQrPayload: string;
+  hostName: string;
+  hostOrigin?: string;
+  status: OfflinePairingInviteStatus;
+  createdAt: number;
+  expiresAt: number;
+  connectedPeer?: NearbyPeer;
+  errorMessage?: string;
+}
+
+export interface OfflinePairingPreview {
+  inviteId: string;
+  pairingCode: string;
+  peer: NearbyPeer;
+  expiresAt: number;
+  source: 'native-local' | 'lan-server' | 'broadcast-channel' | 'direct-offer';
+  hostHint?: string;
+  offerSdp?: RTCSessionDescriptionInit;
+}
+
+export type NearbyMessageType =
+  | 'text'
+  | 'image'
+  | 'video'
+  | 'audio'
+  | 'voice'
+  | 'file';
 
 export interface NearbyMessage {
   id: string;
@@ -85,7 +123,22 @@ export interface NearbyMessage {
   audioDuration?: number;
   timestamp: number;
   deliveryStatus: 'sending' | 'sent' | 'delivered' | 'failed';
+  errorReason?: string;
   transportUsed: NearbyTransportMethod;
+}
+
+export interface NearbyTransferProgress {
+  transferId: string;
+  messageId: string;
+  peerId: string;
+  mediaName: string;
+  msgType: Exclude<NearbyMessageType, 'text'>;
+  direction: 'send' | 'receive';
+  bytesTransferred: number;
+  totalBytes: number;
+  percent: number;
+  status: 'transferring' | 'completed' | 'failed';
+  updatedAt: number;
 }
 
 export interface NearbyGroup {

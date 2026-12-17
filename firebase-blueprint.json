@@ -249,6 +249,7 @@
         "privacyMode": { "type": "string", "enum": ["contacts", "except", "only", "everyone"] },
         "excludedUids": { "type": "array" },
         "includedUids": { "type": "array" },
+        "visibleTo": { "type": "array" },
         "createdAt": { "type": "string", "format": "date-time" },
         "expiresAtMs": { "type": "number" }
       },

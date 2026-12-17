@@ -1,5 +1,12 @@
 import { getDownloadURL, ref, uploadBytesResumable } from 'firebase/storage';
 import { auth, ensureFreshVerifiedToken, storage } from './firebase';
+import {
+  isVideoMediaFile,
+  resolveStatusMediaMime,
+  STATUS_ALLOWED_MIME_TYPES,
+} from './statusVisibility';
+
+export { isVideoMediaFile, resolveStatusMediaMime };
 
 export const AVATAR_ALLOWED_MIME_TYPES = new Set([
   'image/jpeg',
@@ -37,16 +44,6 @@ type ProgressCallback = (
   bytesTransferred?: number,
   totalBytes?: number
 ) => void;
-
-const STATUS_ALLOWED_MIME_TYPES = new Set([
-  'image/jpeg',
-  'image/png',
-  'image/webp',
-  'image/gif',
-  'video/mp4',
-  'video/webm',
-  'video/quicktime',
-]);
 
 function uploadSingleXhr(
   file: Blob,
@@ -425,12 +422,12 @@ export function uploadStatusMedia(
   expectedUid: string,
   onProgress?: ProgressCallback
 ): UploadTaskHandle {
-  const baseMime = (file.type || '').split(';')[0].trim().toLowerCase();
+  const baseMime = resolveStatusMediaMime(file);
   if (!STATUS_ALLOWED_MIME_TYPES.has(baseMime)) {
     return {
       promise: Promise.reject(
         new MediaStorageError(
-          `Status media must be an image or MP4/WebM/QuickTime video (received ${baseMime || 'unknown'}).`
+          `Status media must be a photo or video (MP4, MOV, WebM, 3GP, MKV, JPEG, PNG, WebP, HEIC). Received ${baseMime || 'unknown'}.`
         )
       ),
       cancel: () => {},
@@ -495,20 +492,21 @@ export function uploadStatusMedia(
       } catch (err: unknown) {
         if (canceled) throw new MediaStorageError('Upload canceled.');
         const code = (err as { code?: string })?.code || '';
-        if (
-          code === 'storage/unauthorized' ||
-          code === 'storage/canceled' ||
-          code === 'storage/quota-exceeded'
-        ) {
+        if (code === 'storage/canceled') {
           throw err;
         }
         console.warn('Firebase Storage status upload fell back to signed Express storage:', err);
       }
     }
 
-    const fallbackHandle = uploadMediaFile(file, file.name, onProgress, 'chat');
+    const typedBlob = file.type === baseMime ? file : file.slice(0, file.size, baseMime);
+    const fallbackHandle = uploadMediaFile(typedBlob, file.name, onProgress, 'chat');
     activeCancel = fallbackHandle.cancel;
-    return fallbackHandle.promise;
+    const uploaded = await fallbackHandle.promise;
+    return {
+      ...uploaded,
+      mediaMime: baseMime,
+    };
   })();
 
   return {

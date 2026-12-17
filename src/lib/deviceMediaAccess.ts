@@ -7,13 +7,27 @@ import {
   isLikelyImageFile,
   pruneMissingPhotosForRoot,
   syncExternalAppPhotos,
+  upsertNativeAndroidPhotos,
 } from './photoGalleryStore';
 import { isLikelyVideoFile } from './videoCodecUtils';
 import {
   importVideoFiles,
   pruneMissingVideosForRoot,
   syncExternalAppVideos,
+  upsertNativeAndroidVideos,
 } from './videoLibraryStore';
+import { isLikelyAudioFile } from './audioMetadataUtils';
+import {
+  importAudioFiles,
+  pruneMissingAudioForRoot,
+  syncExternalAppAudio,
+  upsertNativeAndroidAudio,
+} from './audioPlayerStore';
+import {
+  isNativeAndroidBridgeAvailable,
+  readNativeAndroidMediaSnapshot,
+  requestNativeAndroidPermissions,
+} from './nativeAndroidMediaBridge';
 
 const DB_NAME = 'waqas-media-access-db';
 const DB_VERSION = 1;
@@ -27,6 +41,7 @@ interface StoredRootHandleEntry {
   lastScannedAtMs: number;
   videoCount: number;
   photoCount: number;
+  audioCount?: number;
 }
 
 interface PickerWindow extends Window {
@@ -69,6 +84,12 @@ function openAccessDb(): Promise<IDBDatabase> {
   return dbPromise;
 }
 
+export interface GrantedRootHandleEntry extends StoredRootHandleEntry {}
+
+export async function listGrantedMediaRootHandles(): Promise<GrantedRootHandleEntry[]> {
+  return listStoredRootEntries();
+}
+
 async function listStoredRootEntries(): Promise<StoredRootHandleEntry[]> {
   try {
     const db = await openAccessDb();
@@ -106,14 +127,20 @@ export async function removeMediaRoot(rootId: string): Promise<void> {
 export function getBrowserMediaApiSupport(): {
   supportsDirectoryPicker: boolean;
   supportsOpenFilePicker: boolean;
+  hasNativeAndroidBridge: boolean;
 } {
   if (typeof window === 'undefined') {
-    return { supportsDirectoryPicker: false, supportsOpenFilePicker: false };
+    return {
+      supportsDirectoryPicker: false,
+      supportsOpenFilePicker: false,
+      hasNativeAndroidBridge: false,
+    };
   }
   const w = window as PickerWindow;
   return {
     supportsDirectoryPicker: typeof w.showDirectoryPicker === 'function',
     supportsOpenFilePicker: typeof w.showOpenFilePicker === 'function',
+    hasNativeAndroidBridge: isNativeAndroidBridgeAvailable(),
   };
 }
 
@@ -121,8 +148,9 @@ export async function getMediaAccessStatus(): Promise<{
   permissionState: MediaPermissionState;
   roots: GrantedMediaRootRecord[];
   supportsDirectoryPicker: boolean;
+  hasNativeAndroidBridge: boolean;
 }> {
-  const { supportsDirectoryPicker } = getBrowserMediaApiSupport();
+  const { supportsDirectoryPicker, hasNativeAndroidBridge } = getBrowserMediaApiSupport();
   const stored = await listStoredRootEntries();
   const roots: GrantedMediaRootRecord[] = stored.map((r) => ({
     id: r.id,
@@ -131,13 +159,33 @@ export async function getMediaAccessStatus(): Promise<{
     lastScannedAtMs: r.lastScannedAtMs,
     videoCount: r.videoCount,
     photoCount: r.photoCount,
+    audioCount: r.audioCount || 0,
   }));
+
+  if (hasNativeAndroidBridge) {
+    const snap = readNativeAndroidMediaSnapshot();
+    if (snap?.permissionGranted) {
+      return {
+        permissionState: 'granted',
+        roots,
+        supportsDirectoryPicker,
+        hasNativeAndroidBridge: true,
+      };
+    }
+    return {
+      permissionState: 'not-granted',
+      roots,
+      supportsDirectoryPicker,
+      hasNativeAndroidBridge: true,
+    };
+  }
 
   if (stored.length === 0) {
     return {
       permissionState: supportsDirectoryPicker ? 'not-granted' : 'unsupported',
       roots,
       supportsDirectoryPicker,
+      hasNativeAndroidBridge: false,
     };
   }
 
@@ -160,11 +208,12 @@ export async function getMediaAccessStatus(): Promise<{
     permissionState: hasGranted ? 'granted' : hasPrompt ? 'needs-reprompt' : 'not-granted',
     roots,
     supportsDirectoryPicker,
+    hasNativeAndroidBridge: false,
   };
 }
 
 export interface MediaSyncProgress {
-  phase: 'scanning' | 'videos' | 'photos' | 'done';
+  phase: 'scanning' | 'videos' | 'photos' | 'audio' | 'done';
   message: string;
   done: number;
   total: number;
@@ -173,8 +222,10 @@ export interface MediaSyncProgress {
 export interface MediaSyncSummary {
   newVideos: number;
   newPhotos: number;
+  newAudio: number;
   removedVideos: number;
   removedPhotos: number;
+  removedAudio: number;
   scannedRoots: number;
   permissionState: MediaPermissionState;
 }
@@ -184,9 +235,10 @@ async function walkDirectoryHandle(
   relPath: string,
   depth: number,
   videos: { files: File[]; folders: string[]; handles: FileSystemFileHandle[] },
-  photos: { files: File[]; folders: string[]; handles: FileSystemFileHandle[] }
+  photos: { files: File[]; folders: string[]; handles: FileSystemFileHandle[] },
+  audio: { files: File[]; folders: string[]; handles: FileSystemFileHandle[] }
 ): Promise<void> {
-  if (depth > 5) return;
+  if (depth > 6) return;
   const pDir = dir as PermissionCapableDirectoryHandle;
   if (!pDir.values) return;
 
@@ -206,6 +258,10 @@ async function walkDirectoryHandle(
           photos.files.push(file);
           photos.folders.push(relPath);
           photos.handles.push(fh);
+        } else if (isLikelyAudioFile(file.name, file.type)) {
+          audio.files.push(file);
+          audio.folders.push(relPath);
+          audio.handles.push(fh);
         }
       } catch {
         // Ignore unreadable single entry
@@ -216,7 +272,8 @@ async function walkDirectoryHandle(
         `${relPath}/${entry.name}`,
         depth + 1,
         videos,
-        photos
+        photos,
+        audio
       );
     }
   }
@@ -231,8 +288,10 @@ export async function syncAllAccessibleMedia(params: {
   activeSyncPromise = (async () => {
     let newVideos = 0;
     let newPhotos = 0;
+    let newAudio = 0;
     let removedVideos = 0;
     let removedPhotos = 0;
+    let removedAudio = 0;
     let scannedRoots = 0;
 
     params.onProgress?.({
@@ -242,12 +301,36 @@ export async function syncAllAccessibleMedia(params: {
       total: 0,
     });
 
-    const [extVideos, extPhotos] = await Promise.all([
+    const [extVideos, extPhotos, extAudio] = await Promise.all([
       syncExternalAppVideos(params.myUid).catch(() => 0),
       syncExternalAppPhotos(params.myUid).catch(() => 0),
+      syncExternalAppAudio(params.myUid).catch(() => 0),
     ]);
     newVideos += extVideos;
     newPhotos += extPhotos;
+    newAudio += extAudio;
+
+    // Sync Native Android MediaStore Bridge if WAQAS CHAT is running in APK / WebView host
+    if (isNativeAndroidBridgeAvailable()) {
+      const snap = readNativeAndroidMediaSnapshot();
+      if (snap?.permissionGranted) {
+        scannedRoots += 1;
+        params.onProgress?.({
+          phase: 'scanning',
+          message: 'Scanning Android MediaStore library...',
+          done: 0,
+          total: 0,
+        });
+        const [nv, np, na] = await Promise.all([
+          snap.videos ? upsertNativeAndroidVideos(snap.videos) : 0,
+          snap.photos ? upsertNativeAndroidPhotos(snap.photos) : 0,
+          snap.audio ? upsertNativeAndroidAudio(snap.audio) : 0,
+        ]);
+        newVideos += nv;
+        newPhotos += np;
+        newAudio += na;
+      }
+    }
 
     const storedRoots = await listStoredRootEntries();
     for (const root of storedRoots) {
@@ -280,8 +363,20 @@ export async function syncAllAccessibleMedia(params: {
         folders: [] as string[],
         handles: [] as FileSystemFileHandle[],
       };
+      const foundAudio = {
+        files: [] as File[],
+        folders: [] as string[],
+        handles: [] as FileSystemFileHandle[],
+      };
 
-      await walkDirectoryHandle(root.handle, root.name || 'Device Media', 0, foundVideos, foundPhotos);
+      await walkDirectoryHandle(
+        root.handle,
+        root.name || 'Device Media',
+        0,
+        foundVideos,
+        foundPhotos,
+        foundAudio
+      );
 
       if (foundVideos.files.length > 0) {
         const resV = await importVideoFiles({
@@ -325,11 +420,33 @@ export async function syncAllAccessibleMedia(params: {
         removedPhotos += await pruneMissingPhotosForRoot(root.id, new Set());
       }
 
+      if (foundAudio.files.length > 0) {
+        const resA = await importAudioFiles({
+          files: foundAudio.files,
+          folderNames: foundAudio.folders,
+          handles: foundAudio.handles,
+          origin: 'folder-handle',
+          rootFolderId: root.id,
+          onProgress: (done, total) =>
+            params.onProgress?.({
+              phase: 'audio',
+              message: `Indexing audio in ${root.name} (${done}/${total})...`,
+              done,
+              total,
+            }),
+        });
+        newAudio += resA.added.length;
+        removedAudio += await pruneMissingAudioForRoot(root.id, resA.activeIds);
+      } else {
+        removedAudio += await pruneMissingAudioForRoot(root.id, new Set());
+      }
+
       await saveStoredRootEntry({
         ...root,
         lastScannedAtMs: Date.now(),
         videoCount: foundVideos.files.length,
         photoCount: foundPhotos.files.length,
+        audioCount: foundAudio.files.length,
       }).catch(() => {});
     }
 
@@ -344,8 +461,10 @@ export async function syncAllAccessibleMedia(params: {
     return {
       newVideos,
       newPhotos,
+      newAudio,
       removedVideos,
       removedPhotos,
+      removedAudio,
       scannedRoots,
       permissionState: status.permissionState,
     };
@@ -364,6 +483,22 @@ export async function grantMediaFolderAccess(params: {
   summary?: MediaSyncSummary;
   folderName?: string;
 }> {
+  if (isNativeAndroidBridgeAvailable()) {
+    const ok = requestNativeAndroidPermissions();
+    if (ok) {
+      const summary = await syncAllAccessibleMedia({
+        myUid: params.myUid,
+        onProgress: params.onProgress,
+      });
+      return {
+        outcome: 'granted',
+        summary,
+        folderName: 'Android MediaStore',
+      };
+    }
+    return { outcome: 'canceled' };
+  }
+
   const pickerWin = window as PickerWindow;
   if (typeof pickerWin.showDirectoryPicker !== 'function') {
     return { outcome: 'unsupported' };
@@ -401,6 +536,7 @@ export async function grantMediaFolderAccess(params: {
       lastScannedAtMs: 0,
       videoCount: 0,
       photoCount: 0,
+      audioCount: 0,
     });
 
     const summary = await syncAllAccessibleMedia({
@@ -417,7 +553,6 @@ export async function grantMediaFolderAccess(params: {
     if (err instanceof DOMException && err.name === 'AbortError') {
       return { outcome: 'canceled' };
     }
-    // In some embedded iframes / browsers showDirectoryPicker throws SecurityError
     return { outcome: 'unsupported' };
   }
 }
@@ -426,6 +561,12 @@ export async function reauthorizeMediaRoots(params: {
   myUid?: string | null;
   onProgress?: (p: MediaSyncProgress) => void;
 }): Promise<{ grantedCount: number; summary: MediaSyncSummary }> {
+  if (isNativeAndroidBridgeAvailable()) {
+    const ok = requestNativeAndroidPermissions();
+    const summary = await syncAllAccessibleMedia(params);
+    return { grantedCount: ok ? 1 : 0, summary };
+  }
+
   const stored = await listStoredRootEntries();
   let grantedCount = 0;
   for (const r of stored) {
@@ -439,7 +580,7 @@ export async function reauthorizeMediaRoots(params: {
       }
       if (state === 'granted') grantedCount += 1;
     } catch {
-      // user declined this root
+      // user declined
     }
   }
   const summary = await syncAllAccessibleMedia(params);
@@ -447,16 +588,22 @@ export async function reauthorizeMediaRoots(params: {
 }
 
 /**
- * Fallback importer when a browser only exposes <input webkitdirectory> or multi-file picker:
- * Strictly separates videos into VIDEO GALLERY and images into PHOTO GALLERY.
+ * Fallback importer when a browser uses multi-file picker or <input webkitdirectory>:
+ * Strictly separates Videos -> VIDEO GALLERY, Photos -> PHOTO GALLERY, Audio -> AUDIO PLAYER.
  */
 export async function importMixedMediaFilesStrict(params: {
   files: File[];
   origin?: 'local-file' | 'folder-handle';
   onProgress?: (p: MediaSyncProgress) => void;
-}): Promise<{ addedVideos: number; addedPhotos: number; skippedCount: number }> {
+}): Promise<{
+  addedVideos: number;
+  addedPhotos: number;
+  addedAudio: number;
+  skippedCount: number;
+}> {
   const videoFiles: File[] = [];
   const photoFiles: File[] = [];
+  const audioFiles: File[] = [];
   let skippedCount = 0;
 
   for (const f of params.files) {
@@ -464,6 +611,8 @@ export async function importMixedMediaFilesStrict(params: {
       videoFiles.push(f);
     } else if (isLikelyImageFile(f.name, f.type)) {
       photoFiles.push(f);
+    } else if (isLikelyAudioFile(f.name, f.type)) {
+      audioFiles.push(f);
     } else {
       skippedCount += 1;
     }
@@ -471,6 +620,7 @@ export async function importMixedMediaFilesStrict(params: {
 
   let addedVideos = 0;
   let addedPhotos = 0;
+  let addedAudio = 0;
 
   if (videoFiles.length > 0) {
     const resV = await importVideoFiles({
@@ -502,5 +652,20 @@ export async function importMixedMediaFilesStrict(params: {
     addedPhotos = resP.added.length;
   }
 
-  return { addedVideos, addedPhotos, skippedCount };
+  if (audioFiles.length > 0) {
+    const resA = await importAudioFiles({
+      files: audioFiles,
+      origin: params.origin || 'local-file',
+      onProgress: (done, total) =>
+        params.onProgress?.({
+          phase: 'audio',
+          message: `Adding audio tracks to AUDIO PLAYER (${done}/${total})...`,
+          done,
+          total,
+        }),
+    });
+    addedAudio = resA.added.length;
+  }
+
+  return { addedVideos, addedPhotos, addedAudio, skippedCount };
 }

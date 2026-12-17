@@ -2,7 +2,8 @@ export type PhotoSourceOrigin =
   | 'local-file'
   | 'folder-handle'
   | 'waqas-share'
-  | 'chat-download';
+  | 'chat-download'
+  | 'android-mediastore';
 
 export interface PhotoLibraryItem {
   id: string;
@@ -25,9 +26,10 @@ export interface PhotoLibraryItem {
   sourceConvId?: string;
   nearbyMessageId?: string;
   rootFolderId?: string;
+  androidMediaId?: string;
 }
 
-export type PhotoGalleryFilterTab = 'all' | 'favorites' | 'folders' | 'received';
+export type PhotoGalleryFilterTab = 'all' | 'recent' | 'favorites' | 'folders' | 'received';
 export type PhotoSortField = 'date' | 'name' | 'size';
 export type PhotoSortOrder = 'asc' | 'desc';
 
@@ -38,6 +40,7 @@ export interface GrantedMediaRootRecord {
   lastScannedAtMs: number;
   videoCount: number;
   photoCount: number;
+  audioCount?: number;
 }
 
 export type MediaPermissionState =

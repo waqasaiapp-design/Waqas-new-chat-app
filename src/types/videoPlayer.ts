@@ -3,7 +3,8 @@ export type VideoSourceOrigin =
   | 'folder-handle'
   | 'waqas-share'
   | 'chat-download'
-  | 'converted';
+  | 'converted'
+  | 'android-mediastore';
 
 export type VideoContainerFormat =
   | 'mp4'
@@ -81,6 +82,7 @@ export interface VideoLibraryItem {
   nearbyMessageId?: string;
   rootFolderId?: string;
   fileModifiedAtMs?: number;
+  androidMediaId?: string;
 }
 
 export interface VideoPlaylist {

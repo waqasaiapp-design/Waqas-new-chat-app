@@ -19,7 +19,9 @@ export const WAQAS_MULTIPEER_SERVICE_TYPE = 'waqas-nearby';
 
 export const WEBRTC_CHUNK_SIZE = 12 * 1024;
 export const BLE_CHUNK_SIZE = 160;
-export const MAX_NEARBY_FILE_BYTES = 15 * 1024 * 1024; // 15MB safety cap for local P2P memory
+export const MAX_NEARBY_FILE_BYTES = 25 * 1024 * 1024; // 25MB safety cap for local P2P memory
+export const OFFLINE_INVITE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+export const MAX_COMPACT_QR_BYTES = 240; // Strictly keeps QR Version <= 7 (far below 2,953 byte QR limit)
 
 export type NearbyWirePacket =
   | {
@@ -110,6 +112,15 @@ export interface OfflinePairingTokenPayload {
   createdAt: number;
 }
 
+export interface CompactOfflineInvitePayload {
+  v: 2;
+  inviteId: string;
+  pairingCode: string;
+  hostName: string;
+  hostOrigin?: string;
+  expiresAt: number;
+}
+
 function utf8ToBase64(text: string): string {
   const bytes = new TextEncoder().encode(text);
   let binary = '';
@@ -126,6 +137,132 @@ function base64ToUtf8(b64: string): string {
     bytes[i] = binary.charCodeAt(i);
   }
   return new TextDecoder().decode(bytes);
+}
+
+function utf8ToBase64Url(text: string): string {
+  return utf8ToBase64(text).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function base64UrlToUtf8(b64u: string): string {
+  let padded = b64u.replace(/-/g, '+').replace(/_/g, '/');
+  while (padded.length % 4 !== 0) {
+    padded += '=';
+  }
+  return base64ToUtf8(padded);
+}
+
+export function generatePairingCode(digits = 8): string {
+  const safeDigits = Math.min(8, Math.max(6, digits));
+  const bytes = new Uint32Array(safeDigits);
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < safeDigits; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 10);
+    }
+  }
+  let code = '';
+  for (let i = 0; i < safeDigits; i += 1) {
+    // Avoid leading zero so pasted/read numbers never drop a leading zero
+    const digit = i === 0 ? (bytes[i] % 9) + 1 : bytes[i] % 10;
+    code += String(digit);
+  }
+  return code;
+}
+
+export function normalizePairingCode(raw: string): string {
+  return raw.replace(/[\s-]+/g, '').trim();
+}
+
+export function formatPairingCode(code: string): string {
+  const clean = normalizePairingCode(code);
+  if (clean.length === 8) {
+    return `${clean.slice(0, 4)} ${clean.slice(4)}`;
+  }
+  if (clean.length === 6) {
+    return `${clean.slice(0, 3)} ${clean.slice(3)}`;
+  }
+  return clean;
+}
+
+export function isValidPairingCode(raw: string): boolean {
+  return /^\d{6,8}$/.test(normalizePairingCode(raw));
+}
+
+/**
+ * Generates a guaranteed ultra-compact QR payload (`WN2:<base64url>`) that contains
+ * ONLY invitation reference metadata (never raw WebRTC SDP, public keys, or images).
+ * Byte size is strictly enforced <= 240 bytes so QR generation NEVER overflows.
+ */
+export function encodeCompactInviteToken(payload: CompactOfflineInvitePayload): string {
+  const shortName = (payload.hostName || 'WAQAS Device').trim().slice(0, 22);
+  const compactObj: {
+    v: 2;
+    i: string;
+    c: string;
+    n: string;
+    e: number;
+    h?: string;
+  } = {
+    v: 2,
+    i: payload.inviteId.slice(0, 16),
+    c: normalizePairingCode(payload.pairingCode),
+    n: shortName,
+    e: Math.floor(payload.expiresAt / 1000),
+  };
+
+  if (payload.hostOrigin && payload.hostOrigin.length <= 64) {
+    compactObj.h = payload.hostOrigin;
+  }
+
+  let token = `WN2:${utf8ToBase64Url(JSON.stringify(compactObj))}`;
+  if (token.length > MAX_COMPACT_QR_BYTES && compactObj.h) {
+    compactObj.n = shortName.slice(0, 12);
+    token = `WN2:${utf8ToBase64Url(JSON.stringify(compactObj))}`;
+  }
+  if (token.length > MAX_COMPACT_QR_BYTES) {
+    delete compactObj.h;
+    compactObj.n = shortName.slice(0, 12);
+    token = `WN2:${utf8ToBase64Url(JSON.stringify(compactObj))}`;
+  }
+  if (token.length > MAX_COMPACT_QR_BYTES) {
+    throw new Error('Compact invitation metadata exceeded maximum QR byte limit.');
+  }
+  return token;
+}
+
+export function decodeCompactInviteToken(rawToken: string): CompactOfflineInvitePayload {
+  const trimmed = rawToken.trim();
+  if (!trimmed.startsWith('WN2:')) {
+    throw new Error('Invalid compact invitation QR code.');
+  }
+  const parsed = JSON.parse(base64UrlToUtf8(trimmed.slice(4))) as {
+    v?: number;
+    i?: string;
+    c?: string;
+    n?: string;
+    e?: number;
+    h?: string;
+  };
+  if (
+    !parsed ||
+    parsed.v !== 2 ||
+    typeof parsed.i !== 'string' ||
+    !parsed.i ||
+    typeof parsed.c !== 'string' ||
+    !isValidPairingCode(parsed.c) ||
+    typeof parsed.e !== 'number'
+  ) {
+    throw new Error('Malformed WAQAS NEARBY pairing QR code.');
+  }
+  return {
+    v: 2,
+    inviteId: parsed.i,
+    pairingCode: normalizePairingCode(parsed.c),
+    hostName: typeof parsed.n === 'string' && parsed.n.trim() ? parsed.n.trim() : 'WAQAS Device',
+    hostOrigin: typeof parsed.h === 'string' && parsed.h.trim() ? parsed.h.trim() : undefined,
+    expiresAt: parsed.e * 1000,
+  };
 }
 
 export function encodeOfflinePairingToken(payload: OfflinePairingTokenPayload): string {
@@ -150,6 +287,29 @@ export function decodeOfflinePairingToken(rawToken: string): OfflinePairingToken
     throw new Error('Malformed WAQAS NEARBY pairing payload.');
   }
   return decoded;
+}
+
+export type DecodedPairingInput =
+  | { kind: 'invite-v2'; invite: CompactOfflineInvitePayload }
+  | { kind: 'pairing-code'; code: string }
+  | { kind: 'legacy-wnc1'; payload: OfflinePairingTokenPayload };
+
+export function decodeOfflinePairingInput(rawInput: string): DecodedPairingInput {
+  const trimmed = rawInput.trim();
+  if (!trimmed) {
+    throw new Error('Enter a pairing code or scan a QR code first.');
+  }
+  if (trimmed.startsWith('WN2:')) {
+    return { kind: 'invite-v2', invite: decodeCompactInviteToken(trimmed) };
+  }
+  if (trimmed.startsWith('WNC1:')) {
+    return { kind: 'legacy-wnc1', payload: decodeOfflinePairingToken(trimmed) };
+  }
+  const numeric = normalizePairingCode(trimmed);
+  if (isValidPairingCode(numeric)) {
+    return { kind: 'pairing-code', code: numeric };
+  }
+  throw new Error('Enter a valid 6 to 8 digit pairing code or scan a WAQAS pairing QR code.');
 }
 
 export function getTransportDisplayLabel(

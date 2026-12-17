@@ -44,6 +44,11 @@ import {
 } from './firebase';
 import { deleteUploadedMediaFile } from './mediaUpload';
 import { setSyncStatusPatch } from './offlineStore';
+import {
+  buildStatusAudience,
+  getEffectiveStatusPrivacyMode,
+  parseDirectPeerUid,
+} from './statusVisibility';
 
 function handleSnapshotError(err: unknown, op: OperationType, path: string): void {
   if (isConnectivityOrOfflineError(err)) {
@@ -563,6 +568,7 @@ export async function addOrUpdateContact(
       batch.delete(blockedRef);
     }
     await batch.commit();
+    syncMyActiveStatusesAudience(myUid).catch(() => {});
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
   }
@@ -604,6 +610,7 @@ export async function syncBlockedUsersFromContacts(
 
     if (pending > 0) {
       await batch.commit();
+      syncMyActiveStatusesAudience(myUid).catch(() => {});
     }
   } catch {
     // Non-critical background sync
@@ -711,6 +718,27 @@ export async function fetchAllowedContactViewerMap(
         result[targetUid] = snap.exists() && snap.data()?.allowed === true;
       } catch {
         result[targetUid] = false;
+      }
+    })
+  );
+  return result;
+}
+
+export async function fetchBlockedByAuthorsMap(
+  viewerUid: string,
+  authorUids: string[]
+): Promise<Record<string, boolean>> {
+  const unique = Array.from(new Set(authorUids.filter((u) => u && u !== viewerUid)));
+  const result: Record<string, boolean> = {};
+  if (unique.length === 0) return result;
+
+  await Promise.all(
+    unique.map(async (authorUid) => {
+      try {
+        const snap = await getDoc(doc(db, 'users', authorUid, 'blockedUsers', viewerUid));
+        result[authorUid] = snap.exists() && snap.data()?.blocked === true;
+      } catch {
+        result[authorUid] = false;
       }
     })
   );
@@ -894,7 +922,14 @@ export async function startDirectConversation(
       updatedAt: serverTimestamp(),
     });
 
+    batch.set(doc(db, 'users', myProfile.uid, 'allowedViewers', peerProfile.uid), {
+      viewerUid: peerProfile.uid,
+      allowed: true,
+      updatedAt: serverTimestamp(),
+    });
+
     await batch.commit();
+    syncMyActiveStatusesAudience(myProfile.uid).catch(() => {});
     return convId;
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `conversations/${convId}`);
@@ -1531,6 +1566,125 @@ export async function markConversationMessagesDelivered(
   }
 }
 
+async function collectMyStatusAudienceInputs(myUid: string): Promise<{
+  contactUids: string[];
+  allowedViewerUids: string[];
+  directPeerUids: string[];
+  blockedUids: string[];
+}> {
+  const [contactsRes, viewersRes, blockedRes, inboxRes] = await Promise.allSettled([
+    getDocs(query(collection(db, 'users', myUid, 'contacts'), limit(200))),
+    getDocs(query(collection(db, 'users', myUid, 'allowedViewers'), limit(200))),
+    getDocs(query(collection(db, 'users', myUid, 'blockedUsers'), limit(200))),
+    getDocs(query(collection(db, 'users', myUid, 'inbox'), limit(100))),
+  ]);
+
+  const contactUids: string[] = [];
+  const blockedSet = new Set<string>();
+
+  if (contactsRes.status === 'fulfilled') {
+    contactsRes.value.docs.forEach((d) => {
+      const rec = d.data() as ContactRecord;
+      const targetUid = rec.contactUid || d.id;
+      if (!targetUid || targetUid === myUid) return;
+      if (rec.blocked) {
+        blockedSet.add(targetUid);
+      } else {
+        contactUids.push(targetUid);
+      }
+    });
+  }
+
+  if (blockedRes.status === 'fulfilled') {
+    blockedRes.value.docs.forEach((d) => {
+      const data = d.data() as { blockedUid?: string; blocked?: boolean };
+      const uid = data.blockedUid || d.id;
+      if (uid && uid !== myUid && data.blocked !== false) {
+        blockedSet.add(uid);
+      }
+    });
+  }
+
+  const allowedViewerUids: string[] = [];
+  if (viewersRes.status === 'fulfilled') {
+    viewersRes.value.docs.forEach((d) => {
+      const data = d.data() as { viewerUid?: string; allowed?: boolean };
+      const uid = data.viewerUid || d.id;
+      if (uid && uid !== myUid && data.allowed === true && !blockedSet.has(uid)) {
+        allowedViewerUids.push(uid);
+      }
+    });
+  }
+
+  const directPeerUids: string[] = [];
+  if (inboxRes.status === 'fulfilled') {
+    inboxRes.value.docs.forEach((d) => {
+      const entry = d.data() as InboxEntry;
+      const peerUid = parseDirectPeerUid(entry, myUid);
+      if (peerUid && !blockedSet.has(peerUid)) {
+        directPeerUids.push(peerUid);
+      }
+    });
+  }
+
+  return {
+    contactUids,
+    allowedViewerUids,
+    directPeerUids,
+    blockedUids: Array.from(blockedSet),
+  };
+}
+
+function sameStringArray(a?: string[], b?: string[]): boolean {
+  const left = a || [];
+  const right = b || [];
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
+
+export async function syncMyActiveStatusesAudience(myUid: string): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || user.uid !== myUid) return;
+  try {
+    const [inputs, ownSnap] = await Promise.all([
+      collectMyStatusAudienceInputs(myUid),
+      getDocs(query(collection(db, 'statuses'), where('uid', '==', myUid), limit(50))),
+    ]);
+    const now = Date.now();
+    await Promise.all(
+      ownSnap.docs.map(async (d) => {
+        const st = { id: d.id, ...(d.data() as Omit<StatusUpdate, 'id'>) };
+        if (typeof st.expiresAtMs !== 'number' || st.expiresAtMs <= now) return;
+        const mode = getEffectiveStatusPrivacyMode(st);
+        const nextAudience = buildStatusAudience({
+          ownerUid: myUid,
+          privacyMode: mode,
+          ...inputs,
+          excludedUids: st.excludedUids,
+          includedUids: st.includedUids,
+        });
+        if (
+          sameStringArray(st.visibleTo, nextAudience.visibleTo) &&
+          sameStringArray(st.includedUids, nextAudience.includedUids) &&
+          sameStringArray(st.excludedUids, nextAudience.excludedUids)
+        ) {
+          return;
+        }
+        await updateDoc(d.ref, {
+          visibleTo: nextAudience.visibleTo,
+          includedUids: nextAudience.includedUids,
+          excludedUids: nextAudience.excludedUids,
+        }).catch(() => {});
+      })
+    );
+  } catch {
+    // Non-critical background audience sync
+  }
+}
+
 export async function publishStatusUpdate(params: {
   myProfile: UserProfile;
   type: 'text' | 'image' | 'video';
@@ -1542,57 +1696,151 @@ export async function publishStatusUpdate(params: {
   privacyMode: StatusPrivacyMode;
   excludedUids?: string[];
   includedUids?: string[];
-}): Promise<void> {
+}): Promise<string> {
+  const currentUser = auth.currentUser;
+  if (!currentUser || currentUser.uid !== params.myProfile.uid) {
+    throw new Error('Authentication session mismatch. Please sign in again to post a status.');
+  }
+  await ensureFreshVerifiedToken(currentUser);
+
+  const cleanMediaUrl = (params.mediaUrl || '').trim();
+  if (cleanMediaUrl.length > 1000) {
+    throw new Error('Status media URL exceeds the maximum length (1000 characters).');
+  }
+  if (params.type !== 'text' && !cleanMediaUrl) {
+    throw new Error('Uploaded status media URL is missing.');
+  }
+
+  const authorName =
+    (params.myProfile.fullName || params.myProfile.username || 'User').trim().slice(0, 80) || 'User';
+  const rawPhoto = typeof params.myProfile.photoUrl === 'string' ? params.myProfile.photoUrl.trim() : '';
+  const authorPhoto = rawPhoto.length <= 1000 ? rawPhoto : '';
+
+  const audienceInputs = await collectMyStatusAudienceInputs(currentUser.uid);
+  const audience = buildStatusAudience({
+    ownerUid: currentUser.uid,
+    privacyMode: params.privacyMode,
+    ...audienceInputs,
+    excludedUids: params.excludedUids,
+    includedUids: params.includedUids,
+  });
+
   const statusId = `st_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
   const path = `statuses/${statusId}`;
   const legacyPrivacy: 'contacts' | 'everyone' =
     params.privacyMode === 'everyone' ? 'everyone' : 'contacts';
+
+  const basePayload = {
+    uid: currentUser.uid,
+    authorName,
+    authorPhoto,
+    type: params.type,
+    text: params.text.slice(0, 700),
+    bgColor: (params.bgColor || '#15803D').slice(0, 32),
+    fontStyle: params.fontStyle || 'sans',
+    mediaUrl: cleanMediaUrl,
+    caption: params.caption.slice(0, 300),
+    privacy: legacyPrivacy,
+    privacyMode: params.privacyMode,
+    excludedUids: audience.excludedUids,
+    includedUids: audience.includedUids,
+    createdAt: serverTimestamp(),
+    expiresAtMs: Date.now() + 24 * 60 * 60 * 1000,
+  };
+
   try {
     await setDoc(doc(db, 'statuses', statusId), {
-      uid: params.myProfile.uid,
-      authorName: params.myProfile.fullName,
-      authorPhoto: params.myProfile.photoUrl || '',
-      type: params.type,
-      text: params.text.slice(0, 700),
-      bgColor: (params.bgColor || '#15803D').slice(0, 32),
-      fontStyle: params.fontStyle || 'sans',
-      mediaUrl: params.mediaUrl || '',
-      caption: params.caption.slice(0, 300),
-      privacy: legacyPrivacy,
-      privacyMode: params.privacyMode,
-      excludedUids: (params.excludedUids || []).slice(0, 200),
-      includedUids: (params.includedUids || []).slice(0, 200),
-      createdAt: serverTimestamp(),
-      expiresAtMs: Date.now() + 24 * 60 * 60 * 1000,
+      ...basePayload,
+      visibleTo: audience.visibleTo,
     });
+    return statusId;
   } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    const msg = err instanceof Error ? err.message.toLowerCase() : '';
+    const isPermDenied = code === 'permission-denied' || msg.includes('missing or insufficient permissions');
+    if (isPermDenied) {
+      // Fallback if pre-deploy Firestore rules reject the new `visibleTo` key
+      try {
+        await setDoc(doc(db, 'statuses', statusId), basePayload);
+        return statusId;
+      } catch (retryErr) {
+        handleFirestoreError(retryErr, OperationType.CREATE, path);
+      }
+    }
     handleFirestoreError(err, OperationType.CREATE, path);
   }
+}
+
+export async function fetchActiveStatusesSnapshot(myUid: string): Promise<StatusUpdate[]> {
+  if (!myUid) return [];
+  const queries = [
+    query(collection(db, 'statuses'), where('uid', '==', myUid), limit(50)),
+    query(collection(db, 'statuses'), where('visibleTo', 'array-contains', myUid), limit(100)),
+    query(collection(db, 'statuses'), where('includedUids', 'array-contains', myUid), limit(100)),
+    query(collection(db, 'statuses'), where('privacyMode', '==', 'everyone'), limit(100)),
+    query(collection(db, 'statuses'), where('privacy', '==', 'everyone'), limit(100)),
+    query(
+      collection(db, 'statuses'),
+      where('expiresAtMs', '>', Date.now() - 60_000),
+      orderBy('expiresAtMs', 'desc'),
+      limit(100)
+    ),
+  ];
+
+  const snaps = await Promise.allSettled(queries.map((q) => getDocs(q)));
+  const now = Date.now();
+  const merged = new Map<string, StatusUpdate>();
+
+  snaps.forEach((res) => {
+    if (res.status !== 'fulfilled') return;
+    res.value.docs.forEach((d) => {
+      const st = { id: d.id, ...(d.data() as Omit<StatusUpdate, 'id'>) };
+      if (typeof st.expiresAtMs === 'number' && st.expiresAtMs > now) {
+        merged.set(d.id, st);
+      }
+    });
+  });
+
+  return Array.from(merged.values()).sort((a, b) => b.expiresAtMs - a.expiresAtMs);
 }
 
 export function subscribeActiveStatuses(
   myUid: string,
   cb: (statuses: StatusUpdate[]) => void
 ): () => void {
-  const ownMap = new Map<string, StatusUpdate>();
-  const activeMap = new Map<string, StatusUpdate>();
+  const bucketMaps = {
+    own: new Map<string, StatusUpdate>(),
+    visibleTo: new Map<string, StatusUpdate>(),
+    included: new Map<string, StatusUpdate>(),
+    everyoneMode: new Map<string, StatusUpdate>(),
+    everyoneLegacy: new Map<string, StatusUpdate>(),
+    legacyCompat: new Map<string, StatusUpdate>(),
+  };
+  const readyBuckets = new Set<keyof typeof bucketMaps>();
   const prunedIds = new Set<string>();
 
   const emitCombined = () => {
+    if (readyBuckets.size === 0) return;
     const now = Date.now();
     const merged = new Map<string, StatusUpdate>();
 
-    for (const [id, st] of activeMap.entries()) {
-      if (typeof st.expiresAtMs === 'number' && st.expiresAtMs > now) {
-        merged.set(id, st);
-      }
-    }
-    for (const [id, st] of ownMap.entries()) {
-      if (typeof st.expiresAtMs === 'number' && st.expiresAtMs > now) {
-        merged.set(id, st);
-      } else if (st.uid === myUid && !prunedIds.has(id)) {
-        prunedIds.add(id);
-        deleteDoc(doc(db, 'statuses', id)).catch(() => {});
+    const allBuckets: Array<[keyof typeof bucketMaps, Map<string, StatusUpdate>]> = [
+      ['visibleTo', bucketMaps.visibleTo],
+      ['included', bucketMaps.included],
+      ['everyoneMode', bucketMaps.everyoneMode],
+      ['everyoneLegacy', bucketMaps.everyoneLegacy],
+      ['legacyCompat', bucketMaps.legacyCompat],
+      ['own', bucketMaps.own],
+    ];
+
+    for (const [key, map] of allBuckets) {
+      for (const [id, st] of map.entries()) {
+        if (typeof st.expiresAtMs === 'number' && st.expiresAtMs > now) {
+          merged.set(id, st);
+        } else if (key === 'own' && st.uid === myUid && !prunedIds.has(id)) {
+          prunedIds.add(id);
+          deleteDoc(doc(db, 'statuses', id)).catch(() => {});
+        }
       }
     }
 
@@ -1600,48 +1848,73 @@ export function subscribeActiveStatuses(
     cb(fresh);
   };
 
-  // Own statuses query (never displaced by peer statuses at query limit)
-  const ownQ = query(
-    collection(db, 'statuses'),
-    where('uid', '==', myUid),
-    limit(50)
-  );
+  const attachBucket = (
+    key: keyof typeof bucketMaps,
+    qRef: ReturnType<typeof query>,
+    unsubscribeOnPermissionDenied = false
+  ): (() => void) => {
+    let unsub: (() => void) | null = null;
+    unsub = onSnapshot(
+      qRef,
+      (snap) => {
+        const map = bucketMaps[key];
+        map.clear();
+        snap.docs.forEach((d) => {
+          map.set(d.id, { id: d.id, ...(d.data() as Omit<StatusUpdate, 'id'>) });
+        });
+        readyBuckets.add(key);
+        emitCombined();
+      },
+      (err) => {
+        const code = (err as { code?: string })?.code || '';
+        if (unsubscribeOnPermissionDenied && code === 'permission-denied') {
+          bucketMaps[key].clear();
+          unsub?.();
+          return;
+        }
+        if (isConnectivityOrOfflineError(err)) {
+          handleSnapshotError(err, OperationType.LIST, 'statuses');
+          return;
+        }
+        // Avoid crashing all other scoped listeners if one bucket hits a transient error
+        console.warn(`Status listener [${key}] warning:`, err);
+      }
+    );
+    return () => unsub?.();
+  };
 
-  // Active global/peer statuses query (single-field expiresAtMs index — never returns expired items)
-  const activeQ = query(
-    collection(db, 'statuses'),
-    where('expiresAtMs', '>', Date.now() - 60_000),
-    orderBy('expiresAtMs', 'desc'),
-    limit(100)
-  );
-
-  const unsubOwn = onSnapshot(
-    ownQ,
-    (snap) => {
-      ownMap.clear();
-      snap.docs.forEach((d) => {
-        ownMap.set(d.id, { id: d.id, ...(d.data() as Omit<StatusUpdate, 'id'>) });
-      });
-      emitCombined();
-    },
-    (err) => handleSnapshotError(err, OperationType.LIST, 'statuses')
-  );
-
-  const unsubActive = onSnapshot(
-    activeQ,
-    (snap) => {
-      activeMap.clear();
-      snap.docs.forEach((d) => {
-        activeMap.set(d.id, { id: d.id, ...(d.data() as Omit<StatusUpdate, 'id'>) });
-      });
-      emitCombined();
-    },
-    (err) => handleSnapshotError(err, OperationType.LIST, 'statuses')
-  );
+  const unsubs = [
+    attachBucket('own', query(collection(db, 'statuses'), where('uid', '==', myUid), limit(50))),
+    attachBucket(
+      'visibleTo',
+      query(collection(db, 'statuses'), where('visibleTo', 'array-contains', myUid), limit(100))
+    ),
+    attachBucket(
+      'included',
+      query(collection(db, 'statuses'), where('includedUids', 'array-contains', myUid), limit(100))
+    ),
+    attachBucket(
+      'everyoneMode',
+      query(collection(db, 'statuses'), where('privacyMode', '==', 'everyone'), limit(100))
+    ),
+    attachBucket(
+      'everyoneLegacy',
+      query(collection(db, 'statuses'), where('privacy', '==', 'everyone'), limit(100))
+    ),
+    attachBucket(
+      'legacyCompat',
+      query(
+        collection(db, 'statuses'),
+        where('expiresAtMs', '>', Date.now() - 60_000),
+        orderBy('expiresAtMs', 'desc'),
+        limit(100)
+      ),
+      true
+    ),
+  ];
 
   return () => {
-    unsubOwn();
-    unsubActive();
+    unsubs.forEach((u) => u());
   };
 }
 

@@ -1,6 +1,10 @@
 import { loadCachedInbox, loadCachedMessages } from './offlineStore';
 import { listNearbyMessages } from './nearbyStore';
 import {
+  AndroidBridgeVideoItem,
+  deleteViaNativeAndroidBridge,
+} from './nativeAndroidMediaBridge';
+import {
   classifyVideoQualityTier,
   getExtensionFromName,
   inspectVideoFormat,
@@ -209,6 +213,26 @@ export function hasSessionVideoFile(id: string): boolean {
   return sessionFileRegistry.has(id);
 }
 
+function drawVideoFrameToDataUrl(video: HTMLVideoElement): string {
+  try {
+    const width = video.videoWidth || 0;
+    const height = video.videoHeight || 0;
+    if (width <= 0 || height <= 0) return '';
+    const maxW = 360;
+    const scale = Math.min(1, maxW / width);
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(width * scale));
+    canvas.height = Math.max(1, Math.round(height * scale));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return '';
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const url = canvas.toDataURL('image/jpeg', 0.78);
+    return url && url.length > 100 ? url : '';
+  } catch {
+    return '';
+  }
+}
+
 export async function probeVideoMetadataAndThumbnail(
   source: File | Blob | string
 ): Promise<{
@@ -224,7 +248,7 @@ export async function probeVideoMetadataAndThumbnail(
   const isObjUrl = typeof source !== 'string';
   const srcUrl = isObjUrl ? URL.createObjectURL(source) : source;
   const video = document.createElement('video');
-  video.preload = 'metadata';
+  video.preload = 'auto';
   video.muted = true;
   video.playsInline = true;
   if (!isObjUrl && srcUrl.startsWith('http')) {
@@ -233,6 +257,8 @@ export async function probeVideoMetadataAndThumbnail(
 
   return new Promise((resolve) => {
     let settled = false;
+    let bestThumb = '';
+
     const finish = (res: {
       durationSec: number;
       width: number;
@@ -247,7 +273,10 @@ export async function probeVideoMetadataAndThumbnail(
       if (isObjUrl) {
         URL.revokeObjectURL(srcUrl);
       }
-      resolve(res);
+      resolve({
+        ...res,
+        thumbnailDataUrl: res.thumbnailDataUrl || bestThumb,
+      });
     };
 
     const timer = window.setTimeout(() => {
@@ -255,23 +284,30 @@ export async function probeVideoMetadataAndThumbnail(
         durationSec: Number.isFinite(video.duration) ? video.duration : 0,
         width: video.videoWidth || 0,
         height: video.videoHeight || 0,
-        thumbnailDataUrl: '',
+        thumbnailDataUrl: bestThumb,
       });
-    }, 4500);
+    }, 7500);
+
+    video.onloadeddata = () => {
+      // Grab initial decoded frame right away as safety net in case seeked stalls on mobile codecs
+      const initial = drawVideoFrameToDataUrl(video);
+      if (initial) bestThumb = initial;
+    };
 
     video.onloadedmetadata = () => {
       const durationSec = Number.isFinite(video.duration) ? video.duration : 0;
       const width = video.videoWidth || 0;
       const height = video.videoHeight || 0;
       if (width === 0 || height === 0) {
-        finish({ durationSec, width, height, thumbnailDataUrl: '' });
+        finish({ durationSec, width, height, thumbnailDataUrl: bestThumb });
         return;
       }
-      const targetSeek = durationSec > 1 ? Math.min(2, durationSec * 0.15) : 0.1;
+      const targetSeek = durationSec > 1.2 ? Math.min(1.5, durationSec * 0.15) : 0.1;
       try {
         video.currentTime = targetSeek;
       } catch {
-        finish({ durationSec, width, height, thumbnailDataUrl: '' });
+        const fallback = drawVideoFrameToDataUrl(video);
+        finish({ durationSec, width, height, thumbnailDataUrl: fallback || bestThumb });
       }
     };
 
@@ -279,28 +315,18 @@ export async function probeVideoMetadataAndThumbnail(
       const durationSec = Number.isFinite(video.duration) ? video.duration : 0;
       const width = video.videoWidth || 0;
       const height = video.videoHeight || 0;
-      let thumbnailDataUrl = '';
-      try {
-        if (width > 0 && height > 0) {
-          const maxW = 320;
-          const scale = Math.min(1, maxW / width);
-          const canvas = document.createElement('canvas');
-          canvas.width = Math.max(1, Math.round(width * scale));
-          canvas.height = Math.max(1, Math.round(height * scale));
-          const ctx = canvas.getContext('2d');
-          if (ctx) {
-            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-            thumbnailDataUrl = canvas.toDataURL('image/jpeg', 0.76);
-          }
-        }
-      } catch {
-        thumbnailDataUrl = '';
-      }
-      finish({ durationSec, width, height, thumbnailDataUrl });
+      const seekThumb = drawVideoFrameToDataUrl(video);
+      if (seekThumb) bestThumb = seekThumb;
+      finish({ durationSec, width, height, thumbnailDataUrl: bestThumb });
     };
 
     video.onerror = () => {
-      finish({ durationSec: 0, width: 0, height: 0, thumbnailDataUrl: '' });
+      finish({
+        durationSec: Number.isFinite(video.duration) ? video.duration : 0,
+        width: video.videoWidth || 0,
+        height: video.videoHeight || 0,
+        thumbnailDataUrl: bestThumb,
+      });
     };
 
     video.src = srcUrl;
@@ -341,7 +367,7 @@ export async function importVideoFiles(params: {
       (item) =>
         item.fileName === file.name &&
         item.sizeBytes === file.size &&
-        item.folderName === folderName &&
+        (item.folderName === folderName || !params.rootFolderId) &&
         item.origin !== 'converted'
     );
 
@@ -356,9 +382,10 @@ export async function importVideoFiles(params: {
       await saveVideoFileHandle(id, handle).catch(() => {});
     }
 
-    // Store small converted/offline files (<150MB) if no FileSystemFileHandle exists and origin is converted
+    // Store converted outputs (<=150MB) or manually picked local videos without folder handles (<=35MB)
+    const maxBlobLimit = params.origin === 'converted' ? 150 * 1024 * 1024 : 35 * 1024 * 1024;
     const shouldPersistBlob =
-      params.origin === 'converted' && !handle && file.size > 0 && file.size <= 150 * 1024 * 1024;
+      !handle && file.size > 0 && file.size <= maxBlobLimit && !duplicate?.hasStoredBlob;
     if (shouldPersistBlob) {
       await saveVideoBlob(id, file).catch(() => {});
     }
@@ -367,6 +394,7 @@ export async function importVideoFiles(params: {
       duplicate &&
         duplicate.durationSec > 0 &&
         duplicate.thumbnailDataUrl &&
+        duplicate.thumbnailDataUrl.length > 100 &&
         duplicate.origin !== 'converted'
     );
 
@@ -444,6 +472,64 @@ export async function importVideoFiles(params: {
   }
 
   return { added, skippedCount, activeIds };
+}
+
+export async function upsertNativeAndroidVideos(items: AndroidBridgeVideoItem[]): Promise<number> {
+  const existing = await listLibraryVideos();
+  let newlyAdded = 0;
+  const activeAndroidIds = new Set<string>();
+
+  for (const raw of items) {
+    activeAndroidIds.add(raw.id);
+    const id = `and_vid_${raw.id}`;
+    const prev = existing.find((v) => v.id === id || v.androidMediaId === raw.id);
+    const ext = getExtensionFromName(raw.fileName) || 'mp4';
+    const entry: VideoLibraryItem = {
+      id,
+      title: raw.title || prev?.title || raw.fileName.replace(/\.[^.]+$/, '') || 'Video',
+      fileName: raw.fileName,
+      folderName: raw.folderName || 'Device Videos',
+      origin: 'android-mediastore',
+      sizeBytes: raw.sizeBytes || prev?.sizeBytes || 0,
+      durationSec: raw.durationSec || prev?.durationSec || 0,
+      width: raw.width || prev?.width || 0,
+      height: raw.height || prev?.height || 0,
+      qualityLabel: classifyVideoQualityTier(
+        raw.width || prev?.width || 0,
+        raw.height || prev?.height || 0
+      ),
+      mimeType: raw.mimeType || 'video/mp4',
+      extension: ext,
+      container: normalizeContainerFromExtOrMime(ext, raw.mimeType || ''),
+      detectedVideoCodec: prev?.detectedVideoCodec || 'Hardware / MediaStore',
+      detectedAudioCodec: prev?.detectedAudioCodec || 'AAC / Android',
+      compatibilityStatus: 'supported',
+      compatibilityReason: 'Discovered directly from Android MediaStore.',
+      thumbnailDataUrl: raw.thumbnailDataUrl || prev?.thumbnailDataUrl || '',
+      addedAtMs: prev?.addedAtMs || raw.modifiedAtMs || Date.now(),
+      fileModifiedAtMs: raw.modifiedAtMs || prev?.fileModifiedAtMs || Date.now(),
+      lastPlayedAtMs: prev?.lastPlayedAtMs || null,
+      lastPositionSec: prev?.lastPositionSec || 0,
+      playCount: prev?.playCount || 0,
+      isFavorite: prev?.isFavorite || false,
+      remoteUrl: raw.playUri,
+      androidMediaId: raw.id,
+    };
+    await saveLibraryVideo(entry);
+    if (!prev) newlyAdded += 1;
+  }
+
+  for (const prev of existing) {
+    if (
+      prev.origin === 'android-mediastore' &&
+      prev.androidMediaId &&
+      !activeAndroidIds.has(prev.androidMediaId)
+    ) {
+      await deleteVideoItem(prev.id).catch(() => {});
+    }
+  }
+
+  return newlyAdded;
 }
 
 export async function pruneMissingVideosForRoot(
@@ -564,6 +650,15 @@ export async function syncExternalAppVideos(myUid?: string | null): Promise<numb
         mimeType: mime,
       });
 
+      const probe = msg.mediaDataUrl.startsWith('data:video/')
+        ? await probeVideoMetadataAndThumbnail(msg.mediaDataUrl).catch(() => ({
+            durationSec: 0,
+            width: 0,
+            height: 0,
+            thumbnailDataUrl: '',
+          }))
+        : { durationSec: 0, width: 0, height: 0, thumbnailDataUrl: '' };
+
       const entry: VideoLibraryItem = {
         id,
         title: name.replace(/\.[^.]+$/, '') || 'WAQAS Share Video',
@@ -571,10 +666,10 @@ export async function syncExternalAppVideos(myUid?: string | null): Promise<numb
         folderName: 'WAQAS SHARE',
         origin: 'waqas-share',
         sizeBytes: msg.mediaSize || 0,
-        durationSec: 0,
-        width: 0,
-        height: 0,
-        qualityLabel: 'Unknown',
+        durationSec: probe.durationSec,
+        width: probe.width,
+        height: probe.height,
+        qualityLabel: classifyVideoQualityTier(probe.width, probe.height),
         mimeType: mime || 'video/mp4',
         extension: ext,
         container,
@@ -582,8 +677,9 @@ export async function syncExternalAppVideos(myUid?: string | null): Promise<numb
         detectedAudioCodec: inspection.detectedAudioCodec,
         compatibilityStatus: inspection.status,
         compatibilityReason: inspection.reason,
-        thumbnailDataUrl: '',
+        thumbnailDataUrl: probe.thumbnailDataUrl,
         addedAtMs: msg.timestamp || Date.now(),
+        fileModifiedAtMs: msg.timestamp || Date.now(),
         lastPlayedAtMs: null,
         lastPositionSec: 0,
         playCount: 0,
@@ -761,9 +857,13 @@ export async function resolvePlayableVideoSource(
     }
   }
 
-  // 5. Remote/data URL (chat video or data URL)
+  // 5. Remote/data URL (chat video, data URL, or Android MediaStore URI)
   if (item.remoteUrl) {
-    if (item.remoteUrl.startsWith('data:') || item.remoteUrl.startsWith('blob:')) {
+    if (
+      item.remoteUrl.startsWith('data:') ||
+      item.remoteUrl.startsWith('blob:') ||
+      item.origin === 'android-mediastore'
+    ) {
       return {
         ok: true,
         url: item.remoteUrl,
@@ -915,6 +1015,12 @@ export async function renameVideoItem(
 }
 
 export async function deleteVideoItem(videoId: string): Promise<void> {
+  const existing = await listLibraryVideos();
+  const target = existing.find((v) => v.id === videoId);
+  if (target?.androidMediaId) {
+    deleteViaNativeAndroidBridge('video', target.androidMediaId);
+  }
+
   sessionFileRegistry.delete(videoId);
   const db = await openVideoDb();
   await new Promise<void>((resolve, reject) => {

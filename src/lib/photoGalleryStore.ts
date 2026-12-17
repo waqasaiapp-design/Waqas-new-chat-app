@@ -1,5 +1,9 @@
 import { listNearbyMessages } from './nearbyStore';
 import { loadCachedInbox, loadCachedMessages } from './offlineStore';
+import {
+  AndroidBridgePhotoItem,
+  deleteViaNativeAndroidBridge,
+} from './nativeAndroidMediaBridge';
 import { getExtensionFromName } from './videoCodecUtils';
 import { PhotoLibraryItem } from '../types/photoGallery';
 
@@ -18,7 +22,7 @@ export const ACCEPTED_IMAGE_EXTENSIONS = [
 export const IMAGE_PICKER_ACCEPT =
   'image/*,.jpg,.jpeg,.png,.webp,.gif,.heic,.heif,.avif,.bmp';
 
-export const MEDIA_PICKER_ACCEPT = `${IMAGE_PICKER_ACCEPT},video/*,.mp4,.mkv,.avi,.mov,.webm,.3gp,.m4v,.ts,.mts,.m2ts,.ogv,.flv,.wmv`;
+export const MEDIA_PICKER_ACCEPT = `${IMAGE_PICKER_ACCEPT},video/*,.mp4,.mkv,.avi,.mov,.webm,.3gp,.m4v,.ts,.mts,.m2ts,.ogv,.flv,.wmv,audio/*,.mp3,.m4a,.aac,.wav,.ogg,.opus,.flac,.wma`;
 
 const DB_NAME = 'waqas-photo-gallery-db';
 const DB_VERSION = 1;
@@ -151,6 +155,36 @@ export async function probeImageMetadataAndThumbnail(
     return { width: 0, height: 0, thumbnailDataUrl: '' };
   }
 
+  // Fast path: createImageBitmap respects EXIF orientation and avoids DOM Image memory churn
+  if (typeof source !== 'string' && typeof createImageBitmap === 'function') {
+    try {
+      const bitmap = await createImageBitmap(source, {
+        imageOrientation: 'from-image',
+      }).catch(() => createImageBitmap(source));
+      const w = bitmap.width || 0;
+      const h = bitmap.height || 0;
+      let thumbnailDataUrl = '';
+      if (w > 0 && h > 0) {
+        const maxDim = 420;
+        const scale = Math.min(1, maxDim / Math.max(w, h));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(w * scale));
+        canvas.height = Math.max(1, Math.round(h * scale));
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+          thumbnailDataUrl = canvas.toDataURL('image/jpeg', 0.8);
+        }
+      }
+      bitmap.close();
+      if (w > 0 && thumbnailDataUrl) {
+        return { width: w, height: h, thumbnailDataUrl };
+      }
+    } catch {
+      // Fall through to HTMLImageElement decoder
+    }
+  }
+
   const isObjUrl = typeof source !== 'string';
   const srcUrl = isObjUrl ? URL.createObjectURL(source) : source;
 
@@ -174,7 +208,7 @@ export async function probeImageMetadataAndThumbnail(
 
       const timer = window.setTimeout(() => {
         finish({ width: 0, height: 0, thumbnailDataUrl: '' });
-      }, 3500);
+      }, 4500);
 
       img.onload = () => {
         const w = img.naturalWidth || 0;
@@ -182,7 +216,7 @@ export async function probeImageMetadataAndThumbnail(
         let thumbnailDataUrl = '';
         try {
           if (w > 0 && h > 0) {
-            const maxDim = 360;
+            const maxDim = 420;
             const scale = Math.min(1, maxDim / Math.max(w, h));
             const canvas = document.createElement('canvas');
             canvas.width = Math.max(1, Math.round(w * scale));
@@ -190,7 +224,7 @@ export async function probeImageMetadataAndThumbnail(
             const ctx = canvas.getContext('2d');
             if (ctx) {
               ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-              thumbnailDataUrl = canvas.toDataURL('image/jpeg', 0.78);
+              thumbnailDataUrl = canvas.toDataURL('image/jpeg', 0.8);
             }
           }
         } catch {
@@ -245,7 +279,7 @@ export async function importPhotoFiles(params: {
       (item) =>
         item.fileName === file.name &&
         item.sizeBytes === file.size &&
-        item.folderName === folderName
+        (item.folderName === folderName || !params.rootFolderId)
     );
 
     const id =
@@ -259,8 +293,21 @@ export async function importPhotoFiles(params: {
       await savePhotoFileHandle(id, handle).catch(() => {});
     }
 
+    // Persist local photos (<=25MB) when browser does not expose persistent FileSystemFileHandle (e.g. Android)
+    let savedBlob = Boolean(duplicate?.hasStoredBlob);
+    if (!handle && file.size > 0 && file.size <= 25 * 1024 * 1024 && !savedBlob) {
+      await savePhotoBlob(id, file)
+        .then(() => {
+          savedBlob = true;
+        })
+        .catch(() => {});
+    }
+
     const canReuseMeta = Boolean(
-      duplicate && duplicate.width > 0 && duplicate.thumbnailDataUrl
+      duplicate &&
+        duplicate.width > 0 &&
+        duplicate.thumbnailDataUrl &&
+        duplicate.thumbnailDataUrl.length > 100
     );
     const probe = canReuseMeta
       ? {
@@ -293,7 +340,7 @@ export async function importPhotoFiles(params: {
       addedAtMs: duplicate?.addedAtMs || Date.now(),
       isFavorite: duplicate?.isFavorite || false,
       hasStoredHandle: Boolean(handle) || duplicate?.hasStoredHandle,
-      hasStoredBlob: duplicate?.hasStoredBlob,
+      hasStoredBlob: savedBlob,
       rootFolderId: params.rootFolderId || duplicate?.rootFolderId,
     };
 
@@ -305,6 +352,50 @@ export async function importPhotoFiles(params: {
   }
 
   return { added, skippedCount, activeIds };
+}
+
+export async function upsertNativeAndroidPhotos(items: AndroidBridgePhotoItem[]): Promise<number> {
+  const existing = await listLibraryPhotos();
+  let newlyAdded = 0;
+  const activeAndroidIds = new Set<string>();
+
+  for (const raw of items) {
+    activeAndroidIds.add(raw.id);
+    const id = `and_pho_${raw.id}`;
+    const prev = existing.find((p) => p.id === id || p.androidMediaId === raw.id);
+    const entry: PhotoLibraryItem = {
+      id,
+      title: raw.title || prev?.title || raw.fileName.replace(/\.[^.]+$/, '') || 'Photo',
+      fileName: raw.fileName,
+      folderName: raw.folderName || 'Device Photos',
+      origin: 'android-mediastore',
+      sizeBytes: raw.sizeBytes || prev?.sizeBytes || 0,
+      width: raw.width || prev?.width || 0,
+      height: raw.height || prev?.height || 0,
+      mimeType: raw.mimeType || 'image/jpeg',
+      extension: getExtensionFromName(raw.fileName) || 'jpg',
+      thumbnailDataUrl: raw.thumbnailDataUrl || prev?.thumbnailDataUrl || '',
+      takenAtMs: raw.takenAtMs || prev?.takenAtMs || Date.now(),
+      addedAtMs: prev?.addedAtMs || raw.takenAtMs || Date.now(),
+      isFavorite: prev?.isFavorite || false,
+      remoteUrl: raw.photoUri,
+      androidMediaId: raw.id,
+    };
+    await saveLibraryPhoto(entry);
+    if (!prev) newlyAdded += 1;
+  }
+
+  for (const prev of existing) {
+    if (
+      prev.origin === 'android-mediastore' &&
+      prev.androidMediaId &&
+      !activeAndroidIds.has(prev.androidMediaId)
+    ) {
+      await deletePhotoItem(prev).catch(() => {});
+    }
+  }
+
+  return newlyAdded;
 }
 
 export async function pruneMissingPhotosForRoot(
@@ -543,7 +634,11 @@ export async function resolvePlayablePhotoSource(
   }
 
   if (item.remoteUrl) {
-    if (item.remoteUrl.startsWith('data:') || item.remoteUrl.startsWith('blob:')) {
+    if (
+      item.remoteUrl.startsWith('data:') ||
+      item.remoteUrl.startsWith('blob:') ||
+      item.origin === 'android-mediastore'
+    ) {
       return {
         ok: true,
         url: item.remoteUrl,
@@ -589,24 +684,31 @@ export async function deletePhotoItem(
   let deletedFromDisk = false;
   let message = 'Photo removed from PHOTO GALLERY.';
 
-  const handle = await getPhotoFileHandle(item.id);
-  if (handle) {
-    const removable = handle as FileSystemFileHandle & {
-      remove?: () => Promise<void>;
-      requestPermission?: (desc: { mode: 'read' | 'readwrite' }) => Promise<PermissionState>;
-    };
-    if (typeof removable.remove === 'function') {
-      try {
-        if (removable.requestPermission) {
-          const perm = await removable.requestPermission({ mode: 'readwrite' });
-          if (perm !== 'granted') throw new Error('Write permission denied');
+  if (item.androidMediaId) {
+    deletedFromDisk = deleteViaNativeAndroidBridge('photo', item.androidMediaId);
+    if (deletedFromDisk) {
+      message = `Requested Android MediaStore delete for "${item.fileName}".`;
+    }
+  } else {
+    const handle = await getPhotoFileHandle(item.id);
+    if (handle) {
+      const removable = handle as FileSystemFileHandle & {
+        remove?: () => Promise<void>;
+        requestPermission?: (desc: { mode: 'read' | 'readwrite' }) => Promise<PermissionState>;
+      };
+      if (typeof removable.remove === 'function') {
+        try {
+          if (removable.requestPermission) {
+            const perm = await removable.requestPermission({ mode: 'readwrite' });
+            if (perm !== 'granted') throw new Error('Write permission denied');
+          }
+          await removable.remove();
+          deletedFromDisk = true;
+          message = `Deleted "${item.fileName}" from device storage and PHOTO GALLERY.`;
+        } catch {
+          message =
+            'Removed from PHOTO GALLERY (browser/OS restricted direct deletion from device storage).';
         }
-        await removable.remove();
-        deletedFromDisk = true;
-        message = `Deleted "${item.fileName}" from device storage and PHOTO GALLERY.`;
-      } catch {
-        message =
-          'Removed from PHOTO GALLERY (browser/OS restricted direct deletion from device storage).';
       }
     }
   }

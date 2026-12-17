@@ -137,7 +137,8 @@ export async function saveNearbyMessage(message: NearbyMessage): Promise<void> {
 
 export async function updateNearbyMessageStatus(
   messageId: string,
-  deliveryStatus: NearbyMessage['deliveryStatus']
+  deliveryStatus: NearbyMessage['deliveryStatus'],
+  errorReason?: string
 ): Promise<void> {
   const db = await openNearbyDb();
   return new Promise((resolve, reject) => {
@@ -150,11 +151,25 @@ export async function updateNearbyMessageStatus(
         resolve();
         return;
       }
-      const putReq = store.put({ ...existing, deliveryStatus });
+      const putReq = store.put({
+        ...existing,
+        deliveryStatus,
+        errorReason: deliveryStatus === 'failed' ? errorReason : undefined,
+      });
       putReq.onsuccess = () => resolve();
       putReq.onerror = () => reject(putReq.error);
     };
     getReq.onerror = () => reject(getReq.error);
+  });
+}
+
+export async function getNearbyMessageById(messageId: string): Promise<NearbyMessage | null> {
+  const db = await openNearbyDb();
+  return new Promise((resolve) => {
+    const tx = db.transaction(STORE_MESSAGES, 'readonly');
+    const req = tx.objectStore(STORE_MESSAGES).get(messageId);
+    req.onsuccess = () => resolve((req.result as NearbyMessage) || null);
+    req.onerror = () => resolve(null);
   });
 }
 
@@ -172,6 +187,13 @@ export async function listNearbyMessages(conversationId?: string): Promise<Nearb
     };
     req.onerror = () => resolve([]);
   });
+}
+
+export async function listNearbyMediaMessages(): Promise<NearbyMessage[]> {
+  const all = await listNearbyMessages();
+  return all
+    .filter((m) => m.type !== 'text' && Boolean(m.mediaDataUrl))
+    .sort((a, b) => b.timestamp - a.timestamp);
 }
 
 export async function deleteNearbyConversationMessages(conversationId: string): Promise<void> {

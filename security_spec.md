@@ -8,6 +8,7 @@
 5. **Sender Integrity**: Messages and calls must record `senderId == request.auth.uid` / `callerId == request.auth.uid`.
 6. **Terminal Call Locking**: Once a call transitions to `ended`, `missed`, or `rejected`, no further mutations are allowed.
 7. **Server-Enforced Timestamps**: `createdAt`, `updatedAt`, `joinedAt`, `viewedAt`, and `startedAt` must equal `request.time`.
+8. **Status Privacy & Mutual Block Gate**: `/statuses/{statusId}` reads and `/statuses/{statusId}/viewers/{viewerUid}` receipts are restricted to the status owner or allowed non-blocked audience members matching `privacyMode` (`everyone`, `contacts`, `except`, `only`) and `visibleTo`/`allowedViewers`/`includedUids`.
 
 ## 2. Adversarial "Dirty Dozen" Payloads (All Expected: PERMISSION_DENIED)
 1. **Unverified Email Write**: Creating `/users/{uid}` when `request.auth.token.email_verified == false` and provider is `password`.

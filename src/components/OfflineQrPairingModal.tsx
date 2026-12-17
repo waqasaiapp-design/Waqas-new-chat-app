@@ -1,47 +1,82 @@
 import React, { useEffect, useRef, useState } from 'react';
-import jsQR from 'jsqr';
 import QRCode from 'qrcode';
+import jsQR from 'jsqr';
 import {
   Camera,
   Check,
+  CheckCircle2,
   Copy,
+  KeyRound,
+  Loader2,
+  MessageSquare,
   QrCode,
   RefreshCw,
+  Share2,
   ShieldCheck,
+  Smartphone,
+  Wifi,
   X,
+  XCircle,
 } from 'lucide-react';
-import { decodeOfflinePairingToken, OfflinePairingTokenPayload } from '../lib/nearbyProtocol';
+import {
+  formatPairingCode,
+  isValidPairingCode,
+  normalizePairingCode,
+} from '../lib/nearbyProtocol';
+import {
+  NearbyPeer,
+  OfflinePairingInvite,
+  OfflinePairingPreview,
+} from '../types/nearby';
 
 interface OfflineQrPairingModalProps {
+  isOpen: boolean;
+  initialMode?: 'invite' | 'join';
+  activeInvite: OfflinePairingInvite | null;
+  peers: NearbyPeer[];
+  onCreateInvite: () => Promise<OfflinePairingInvite>;
+  onCancelInvite: (inviteId?: string) => Promise<void>;
+  onResolvePairingInput: (rawInput: string) => Promise<OfflinePairingPreview>;
+  onAcceptPairing: (preview: OfflinePairingPreview) => Promise<NearbyPeer>;
+  onRejectPairing: (preview: OfflinePairingPreview) => Promise<void>;
+  onConnectedOpenChat: (peer: NearbyPeer) => void;
   onClose: () => void;
-  onCreateOffer: () => Promise<{ requestId: string; offerToken: string }>;
-  onCompleteAnswer: (answerToken: string) => Promise<void>;
-  onAcceptOffer: (offerToken: string) => Promise<{ answerToken: string }>;
-  onRejectOffer: (parsed: OfflinePairingTokenPayload) => Promise<void>;
+}
+
+function formatCountdown(remainingMs: number): string {
+  const secs = Math.max(0, Math.ceil(remainingMs / 1000));
+  const m = Math.floor(secs / 60);
+  const s = secs % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
 export const OfflineQrPairingModal: React.FC<OfflineQrPairingModalProps> = ({
+  isOpen,
+  initialMode = 'invite',
+  activeInvite,
+  peers,
+  onCreateInvite,
+  onCancelInvite,
+  onResolvePairingInput,
+  onAcceptPairing,
+  onRejectPairing,
+  onConnectedOpenChat,
   onClose,
-  onCreateOffer,
-  onCompleteAnswer,
-  onAcceptOffer,
-  onRejectOffer,
 }) => {
-  const [mode, setMode] = useState<'host' | 'join'>('host');
-  const [offerToken, setOfferToken] = useState('');
-  const [offerQrUrl, setOfferQrUrl] = useState('');
-  const [answerInput, setAnswerInput] = useState('');
+  const [tab, setTab] = useState<'invite' | 'join'>(initialMode);
+  const [qrDataUrl, setQrDataUrl] = useState('');
+  const [generatingInvite, setGeneratingInvite] = useState(false);
+  const [inviteError, setInviteError] = useState<string | null>(null);
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [remainingMs, setRemainingMs] = useState(0);
 
-  const [incomingOfferRaw, setIncomingOfferRaw] = useState('');
-  const [parsedIncomingOffer, setParsedIncomingOffer] =
-    useState<OfflinePairingTokenPayload | null>(null);
-  const [generatedAnswerToken, setGeneratedAnswerToken] = useState('');
-  const [generatedAnswerQrUrl, setGeneratedAnswerQrUrl] = useState('');
-
-  const [scanningTarget, setScanningTarget] = useState<'offer' | 'answer' | null>(null);
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [errorMsg, setErrorMsg] = useState('');
+  // Join (Phone B) state
+  const [codeInput, setCodeInput] = useState('');
+  const [cameraActive, setCameraActive] = useState(false);
+  const [joinBusy, setJoinBusy] = useState(false);
+  const [joinError, setJoinError] = useState<string | null>(null);
+  const [preview, setPreview] = useState<OfflinePairingPreview | null>(null);
+  const [acceptedPeer, setAcceptedPeer] = useState<NearbyPeer | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -57,194 +92,253 @@ export const OfflineQrPairingModal: React.FC<OfflineQrPairingModalProps> = ({
       streamRef.current.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
     }
-    setScanningTarget(null);
+    setCameraActive(false);
   };
 
   useEffect(() => {
-    return () => {
+    if (!isOpen) {
       stopCamera();
-    };
-  }, []);
-
-  const generateOffer = async () => {
-    setErrorMsg('');
-    setBusy(true);
-    try {
-      const { offerToken: tok } = await onCreateOffer();
-      setOfferToken(tok);
-      const qr = await QRCode.toDataURL(tok, {
-        width: 240,
-        margin: 2,
-        errorCorrectionLevel: 'L',
-        color: { dark: '#064e3b', light: '#ffffff' },
-      });
-      setOfferQrUrl(qr);
-    } catch (err) {
-      setErrorMsg(
-        err instanceof Error ? err.message : 'Could not prepare offline pairing QR.'
-      );
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  useEffect(() => {
-    if (mode === 'host' && !offerToken) {
-      generateOffer();
-    }
-  }, [mode]);
-
-  const startCameraScan = async (target: 'offer' | 'answer') => {
-    setErrorMsg('');
-    stopCamera();
-    if (!navigator.mediaDevices?.getUserMedia) {
-      setErrorMsg(
-        'Camera access is unavailable in this browser. Copy and paste the WNC1: pairing token manually instead.'
-      );
+      setInviteError(null);
+      setJoinError(null);
+      setPreview(null);
+      setAcceptedPeer(null);
       return;
     }
+    setTab(initialMode);
+  }, [isOpen, initialMode]);
 
+  // Auto-generate clean invite when opening in Invite tab without an active waiting invite
+  const handleGenerateInvite = async () => {
+    setGeneratingInvite(true);
+    setInviteError(null);
+    setCopiedCode(false);
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'environment' },
-        audio: false,
+      const invite = await onCreateInvite();
+      const url = await QRCode.toDataURL(invite.compactQrPayload, {
+        width: 240,
+        margin: 2,
+        errorCorrectionLevel: 'M',
+        color: { dark: '#0f172a', light: '#ffffff' },
       });
-      streamRef.current = stream;
-      setScanningTarget(target);
-
-      const attachAndScan = () => {
-        const video = videoRef.current;
-        const canvas = canvasRef.current;
-        if (!video || !canvas) {
-          rafRef.current = requestAnimationFrame(attachAndScan);
-          return;
-        }
-        if (video.srcObject !== stream) {
-          video.srcObject = stream;
-          video.play().catch(() => {});
-        }
-        if (video.readyState === video.HAVE_ENOUGH_DATA) {
-          canvas.width = video.videoWidth;
-          canvas.height = video.videoHeight;
-          const ctx = canvas.getContext('2d');
-          if (ctx) {
-            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-            const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-            const code = jsQR(imgData.data, imgData.width, imgData.height);
-            if (code?.data && code.data.startsWith('WNC1:')) {
-              stopCamera();
-              if (target === 'offer') {
-                handleInspectOffer(code.data);
-              } else {
-                setAnswerInput(code.data);
-                handleFinishAnswer(code.data);
-              }
-              return;
-            }
-          }
-        }
-        rafRef.current = requestAnimationFrame(attachAndScan);
-      };
-
-      rafRef.current = requestAnimationFrame(attachAndScan);
-    } catch (err: unknown) {
-      const name = (err as { name?: string })?.name || '';
-      if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
-        setErrorMsg(
-          'Camera permission denied. Allow camera access in browser settings or paste the WNC1: token manually.'
-        );
-      } else {
-        setErrorMsg(
-          err instanceof Error
-            ? err.message
-            : 'Could not open camera for QR scanning.'
-        );
-      }
-      stopCamera();
+      setQrDataUrl(url);
+      setRemainingMs(Math.max(0, invite.expiresAt - Date.now()));
+    } catch (err) {
+      setQrDataUrl('');
+      setInviteError(
+        err instanceof Error
+          ? err.message
+          : 'Could not generate pairing code. Tap Refresh Code to retry.'
+      );
+    } finally {
+      setGeneratingInvite(false);
     }
   };
 
-  const handleInspectOffer = (raw: string) => {
-    setErrorMsg('');
-    try {
-      const parsed = decodeOfflinePairingToken(raw);
-      if (parsed.kind !== 'offer') {
-        setErrorMsg('That token is an Answer token, not an Offer.');
-        return;
-      }
-      setIncomingOfferRaw(raw.trim());
-      setParsedIncomingOffer(parsed);
-    } catch (err) {
-      setErrorMsg(
-        err instanceof Error ? err.message : 'Invalid pairing token.'
-      );
+  useEffect(() => {
+    if (!isOpen || tab !== 'invite') return;
+    if (
+      !activeInvite ||
+      activeInvite.status === 'cancelled' ||
+      activeInvite.status === 'expired'
+    ) {
+      handleGenerateInvite();
+      return;
     }
+    // Render QR cleanly for current active invite
+    QRCode.toDataURL(activeInvite.compactQrPayload, {
+      width: 240,
+      margin: 2,
+      errorCorrectionLevel: 'M',
+      color: { dark: '#0f172a', light: '#ffffff' },
+    })
+      .then((url) => setQrDataUrl(url))
+      .catch(() => {});
+  }, [isOpen, tab]);
+
+  // Keep live QR & countdown updated whenever activeInvite changes
+  useEffect(() => {
+    if (!isOpen || !activeInvite) return;
+    setRemainingMs(Math.max(0, activeInvite.expiresAt - Date.now()));
+
+    if (activeInvite.compactQrPayload) {
+      QRCode.toDataURL(activeInvite.compactQrPayload, {
+        width: 240,
+        margin: 2,
+        errorCorrectionLevel: 'M',
+        color: { dark: '#0f172a', light: '#ffffff' },
+      })
+        .then((url) => setQrDataUrl(url))
+        .catch(() => {});
+    }
+
+    const interval = window.setInterval(() => {
+      setRemainingMs(Math.max(0, activeInvite.expiresAt - Date.now()));
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, [isOpen, activeInvite]);
+
+  // Watch peers list for acceptedPeer transition to 'connected'
+  const liveAcceptedPeer = acceptedPeer
+    ? peers.find((p) => p.peerId === acceptedPeer.peerId) || acceptedPeer
+    : null;
+
+  useEffect(() => () => stopCamera(), []);
+
+  if (!isOpen) return null;
+
+  const canResolveInput = (() => {
+    const trimmed = codeInput.trim();
+    if (!trimmed) return false;
+    if (trimmed.startsWith('WN2:') || trimmed.startsWith('WNC1:')) return true;
+    return isValidPairingCode(trimmed);
+  })();
+
+  const handleCopyCode = async () => {
+    if (!activeInvite?.pairingCode) return;
+    const formatted = formatPairingCode(activeInvite.pairingCode);
+    try {
+      await navigator.clipboard.writeText(formatted);
+      setCopiedCode(true);
+      window.setTimeout(() => setCopiedCode(false), 1800);
+    } catch {
+      setInviteError('Clipboard permission unavailable.');
+    }
+  };
+
+  const handleShareCode = async () => {
+    if (!activeInvite?.pairingCode) return;
+    const formatted = formatPairingCode(activeInvite.pairingCode);
+    const shareText = `WAQAS CHAT Offline Pairing Code: ${formatted}`;
+    if (typeof navigator.share === 'function') {
+      try {
+        await navigator.share({
+          title: 'WAQAS NEARBY Pairing Code',
+          text: shareText,
+        });
+        return;
+      } catch (err) {
+        if ((err as { name?: string })?.name === 'AbortError') return;
+      }
+    }
+    await handleCopyCode();
+  };
+
+  const handleCancelActiveInvite = async () => {
+    if (!activeInvite) return;
+    await onCancelInvite(activeInvite.inviteId);
+    setQrDataUrl('');
+  };
+
+  const resolveInputString = async (rawValue: string) => {
+    setJoinBusy(true);
+    setJoinError(null);
+    setPreview(null);
+    setAcceptedPeer(null);
+    try {
+      const resolved = await onResolvePairingInput(rawValue);
+      setPreview(resolved);
+    } catch (err) {
+      setJoinError(
+        err instanceof Error
+          ? err.message
+          : 'Could not find device with that code. Check Wi-Fi / Hotspot and retry.'
+      );
+    } finally {
+      setJoinBusy(false);
+    }
+  };
+
+  const startCameraScan = async () => {
+    stopCamera();
+    setJoinError(null);
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setJoinError('Camera is unavailable here. Enter the 6–8 digit pairing code below.');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' } },
+      });
+      streamRef.current = stream;
+      setCameraActive(true);
+      window.setTimeout(() => {
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          videoRef.current.play().catch(() => {});
+          scanNextFrame();
+        }
+      }, 60);
+    } catch {
+      setJoinError('Camera permission denied. Allow camera access or enter the pairing code below.');
+    }
+  };
+
+  const scanNextFrame = () => {
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+    if (!video || !canvas || !streamRef.current) return;
+    if (video.readyState === video.HAVE_ENOUGH_DATA) {
+      canvas.width = video.videoWidth || 320;
+      canvas.height = video.videoHeight || 240;
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const decoded = jsQR(img.data, img.width, img.height);
+        if (decoded?.data) {
+          const text = decoded.data.trim();
+          if (text.startsWith('WN2:') || isValidPairingCode(text) || text.startsWith('WNC1:')) {
+            stopCamera();
+            setCodeInput(text.startsWith('WN2:') ? text : formatPairingCode(text));
+            void resolveInputString(text);
+            return;
+          }
+        }
+      }
+    }
+    rafRef.current = requestAnimationFrame(scanNextFrame);
   };
 
   const handleAccept = async () => {
-    if (!incomingOfferRaw) return;
-    setErrorMsg('');
-    setBusy(true);
+    if (!preview) return;
+    setJoinBusy(true);
+    setJoinError(null);
     try {
-      const { answerToken } = await onAcceptOffer(incomingOfferRaw);
-      setGeneratedAnswerToken(answerToken);
-      const qr = await QRCode.toDataURL(answerToken, {
-        width: 240,
-        margin: 2,
-        errorCorrectionLevel: 'L',
-        color: { dark: '#064e3b', light: '#ffffff' },
-      });
-      setGeneratedAnswerQrUrl(qr);
+      const peer = await onAcceptPairing(preview);
+      setAcceptedPeer(peer);
+      setPreview(null);
     } catch (err) {
-      setErrorMsg(
-        err instanceof Error ? err.message : 'Could not accept pairing request.'
+      setJoinError(
+        err instanceof Error ? err.message : 'Connection failed. Tap Retry Connection.'
       );
     } finally {
-      setBusy(false);
+      setJoinBusy(false);
     }
   };
 
   const handleReject = async () => {
-    if (!parsedIncomingOffer) return;
-    await onRejectOffer(parsedIncomingOffer);
-    setParsedIncomingOffer(null);
-    setIncomingOfferRaw('');
+    if (!preview) return;
+    await onRejectPairing(preview).catch(() => {});
+    setPreview(null);
+    setCodeInput('');
   };
 
-  const handleFinishAnswer = async (rawOverride?: string) => {
-    const raw = (rawOverride ?? answerInput).trim();
-    if (!raw) return;
-    setErrorMsg('');
-    setBusy(true);
-    try {
-      await onCompleteAnswer(raw);
-      onClose();
-    } catch (err) {
-      setErrorMsg(
-        err instanceof Error ? err.message : 'Could not complete pairing.'
-      );
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const copyToken = async (key: string, val: string) => {
-    await navigator.clipboard.writeText(val).catch(() => {});
-    setCopiedKey(key);
-    window.setTimeout(() => setCopiedKey(null), 1500);
-  };
+  const hostConnectedPeer =
+    activeInvite?.status === 'connected' ? activeInvite.connectedPeer : null;
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111B21] text-slate-900 dark:text-slate-100 shadow-2xl p-6 space-y-5">
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <h2 className="font-display text-lg font-bold">
-              Offline Local Wi-Fi / Hotspot Pairing
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              Connect Android, iPhone, or desktop peers directly over a shared hotspot or local Wi-Fi without mobile data or internet servers.
-            </p>
+    <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-2 sm:p-4 overflow-y-auto overflow-x-hidden">
+      <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-2xl overflow-hidden max-h-[94dvh] flex flex-col">
+        {/* Header */}
+        <div className="px-4 py-3.5 bg-emerald-600 text-white flex items-center justify-between shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Wifi className="w-5 h-5 shrink-0" />
+            <div className="min-w-0">
+              <h3 className="font-bold text-sm truncate">Offline Device Pairing</h3>
+              <p className="text-[11px] text-emerald-100 truncate">
+                Local Wi-Fi / Mobile Hotspot • Zero Internet
+              </p>
+            </div>
           </div>
           <button
             type="button"
@@ -252,255 +346,460 @@ export const OfflineQrPairingModal: React.FC<OfflineQrPairingModalProps> = ({
               stopCamera();
               onClose();
             }}
-            className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center hover:bg-slate-100 dark:hover:bg-slate-800"
-            aria-label="Close"
+            aria-label="Close pairing dialog"
+            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl hover:bg-white/15 transition-colors"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        {/* Mode Selector */}
-        <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-emerald-50/70 dark:bg-[#0B141A]">
+        {/* Simple Two-Mode Switcher */}
+        <div className="px-4 pt-3 pb-2 border-b border-slate-200 dark:border-slate-800 grid grid-cols-2 gap-2 shrink-0">
           <button
             type="button"
             onClick={() => {
               stopCamera();
-              setMode('host');
+              setTab('invite');
             }}
-            className={`min-h-[40px] rounded-lg text-xs font-semibold whitespace-nowrap transition-colors ${
-              mode === 'host'
-                ? 'bg-white dark:bg-emerald-700 text-emerald-700 dark:text-white shadow-sm'
-                : 'text-slate-600 dark:text-slate-400'
+            className={`min-h-[44px] px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors ${
+              tab === 'invite'
+                ? 'bg-emerald-600 text-white shadow-sm'
+                : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200'
             }`}
           >
-            1. Invite Nearby Peer
+            <QrCode className="w-4 h-4 shrink-0" />
+            <span>Invite Device</span>
           </button>
           <button
             type="button"
-            onClick={() => {
-              stopCamera();
-              setMode('join');
-            }}
-            className={`min-h-[40px] rounded-lg text-xs font-semibold whitespace-nowrap transition-colors ${
-              mode === 'join'
-                ? 'bg-white dark:bg-emerald-700 text-emerald-700 dark:text-white shadow-sm'
-                : 'text-slate-600 dark:text-slate-400'
+            onClick={() => setTab('join')}
+            className={`min-h-[44px] px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors ${
+              tab === 'join'
+                ? 'bg-emerald-600 text-white shadow-sm'
+                : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200'
             }`}
           >
-            2. Scan / Accept Peer
+            <Camera className="w-4 h-4 shrink-0" />
+            <span>Scan / Enter Code</span>
           </button>
         </div>
 
-        {errorMsg && (
-          <div className="p-3 rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 text-xs text-rose-700 dark:text-rose-300">
-            {errorMsg}
-          </div>
-        )}
-
-        {scanningTarget && (
-          <div className="space-y-2 rounded-xl border border-emerald-200 dark:border-emerald-900 p-3 bg-emerald-50/30 dark:bg-[#0B141A]">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold">Point camera at WAQAS NEARBY QR code</span>
-              <button
-                type="button"
-                onClick={stopCamera}
-                className="text-xs text-rose-600 font-medium"
-              >
-                Stop Camera
-              </button>
-            </div>
-            <video
-              ref={videoRef}
-              playsInline
-              muted
-              className="w-full h-56 object-cover rounded-xl bg-black"
-            />
-            <canvas ref={canvasRef} className="hidden" />
-          </div>
-        )}
-
-        {mode === 'host' && (
-          <div className="space-y-4">
-            <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-emerald-50/30 dark:bg-[#0B141A] flex flex-col items-center gap-3">
-              {offerQrUrl ? (
-                <img
-                  src={offerQrUrl}
-                  alt="Offline P2P Offer QR Code"
-                  className="w-52 h-52 rounded-xl bg-white p-2 border border-emerald-100"
-                />
-              ) : (
-                <div className="w-52 h-52 rounded-xl bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-xs text-slate-500">
-                  {busy ? 'Generating local Offer...' : 'Offer unavailable'}
+        {/* Scrollable Content */}
+        <div className="p-4 overflow-y-auto space-y-4">
+          {/* ===================== TAB 1: PHONE A — INVITE ===================== */}
+          {tab === 'invite' && (
+            <div className="space-y-4">
+              {hostConnectedPeer ? (
+                <div className="p-4 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-center space-y-3">
+                  <div className="w-12 h-12 rounded-2xl bg-emerald-600 text-white flex items-center justify-center mx-auto">
+                    <CheckCircle2 className="w-6 h-6" />
+                  </div>
+                  <div>
+                    <p className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                      Connected to {hostConnectedPeer.displayName}
+                    </p>
+                    <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
+                      {hostConnectedPeer.deviceName} is now paired offline.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      stopCamera();
+                      onConnectedOpenChat(hostConnectedPeer);
+                    }}
+                    className="w-full min-h-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold flex items-center justify-center gap-2"
+                  >
+                    <MessageSquare className="w-4 h-4" />
+                    <span>Open Offline Chat</span>
+                  </button>
                 </div>
+              ) : (
+                <>
+                  <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                    Connect both phones to the same Wi-Fi or Mobile Hotspot. Ask your friend to tap{' '}
+                    <span className="font-semibold text-slate-900 dark:text-white">
+                      Scan / Enter Code
+                    </span>{' '}
+                    and scan this QR code or type the 8-digit pairing code.
+                  </p>
+
+                  {inviteError && (
+                    <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-200 flex items-start gap-2">
+                      <XCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <div className="space-y-1.5 flex-1">
+                        <p>{inviteError}</p>
+                        <button
+                          type="button"
+                          onClick={handleGenerateInvite}
+                          className="font-bold underline"
+                        >
+                          Try Again
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* QR Card */}
+                  <div className="flex flex-col items-center p-4 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
+                    {generatingInvite ? (
+                      <div className="w-[216px] h-[216px] rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 flex flex-col items-center justify-center gap-2 text-slate-500 text-xs">
+                        <Loader2 className="w-6 h-6 animate-spin text-emerald-600" />
+                        <span>Preparing pairing code...</span>
+                      </div>
+                    ) : activeInvite?.status === 'cancelled' ||
+                      activeInvite?.status === 'expired' ? (
+                      <div className="w-[216px] h-[216px] rounded-xl bg-white dark:bg-slate-900 border border-dashed border-slate-300 dark:border-slate-600 flex flex-col items-center justify-center gap-2.5 p-4 text-center">
+                        <XCircle className="w-7 h-7 text-amber-500" />
+                        <p className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                          {activeInvite.status === 'expired'
+                            ? 'Pairing code expired'
+                            : 'Invitation cancelled'}
+                        </p>
+                        <button
+                          type="button"
+                          onClick={handleGenerateInvite}
+                          className="min-h-[40px] px-4 rounded-xl bg-emerald-600 text-white text-xs font-bold flex items-center gap-1.5"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          <span>New Pairing Code</span>
+                        </button>
+                      </div>
+                    ) : qrDataUrl ? (
+                      <div className="p-2.5 bg-white rounded-xl border border-slate-200 shadow-xs">
+                        <img
+                          src={qrDataUrl}
+                          alt="WAQAS Offline Pairing QR Code"
+                          className="w-[200px] h-[200px] block"
+                        />
+                      </div>
+                    ) : (
+                      <div className="w-[216px] h-[216px] rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 flex flex-col items-center justify-center gap-2 p-4 text-center">
+                        <p className="text-xs text-slate-500">Could not render QR code.</p>
+                        <button
+                          type="button"
+                          onClick={handleGenerateInvite}
+                          className="min-h-[40px] px-3 rounded-xl bg-emerald-600 text-white text-xs font-bold"
+                        >
+                          Retry
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Short 8-Digit Pairing Code */}
+                    {activeInvite &&
+                      activeInvite.status !== 'cancelled' &&
+                      activeInvite.status !== 'expired' && (
+                        <div className="w-full mt-4 pt-3 border-t border-slate-200 dark:border-slate-700 text-center space-y-1.5">
+                          <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                            My Pairing Code
+                          </p>
+                          <p
+                            data-testid="pairing-code-value"
+                            className="text-2xl sm:text-3xl font-extrabold font-mono tracking-[0.18em] text-slate-900 dark:text-white select-all tabular-nums"
+                          >
+                            {formatPairingCode(activeInvite.pairingCode)}
+                          </p>
+                          <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                            {activeInvite.status === 'connecting' ? (
+                              <span className="text-emerald-600 dark:text-emerald-400 font-semibold inline-flex items-center gap-1.5">
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                Connecting to friend&apos;s device...
+                              </span>
+                            ) : (
+                              <>
+                                Waiting for device • Expires in{' '}
+                                <span className="font-semibold text-slate-700 dark:text-slate-200">
+                                  {formatCountdown(remainingMs)}
+                                </span>
+                              </>
+                            )}
+                          </p>
+                        </div>
+                      )}
+                  </div>
+
+                  {/* Host Action Buttons */}
+                  {activeInvite &&
+                    activeInvite.status !== 'cancelled' &&
+                    activeInvite.status !== 'expired' && (
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={handleCopyCode}
+                          disabled={generatingInvite}
+                          className="min-h-[44px] px-3 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50"
+                        >
+                          {copiedCode ? (
+                            <>
+                              <Check className="w-4 h-4 text-emerald-600" />
+                              <span>Copied</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-4 h-4" />
+                              <span>Copy Code</span>
+                            </>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleShareCode}
+                          disabled={generatingInvite}
+                          className="min-h-[44px] px-3 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50"
+                        >
+                          <Share2 className="w-4 h-4" />
+                          <span>Share Code</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleGenerateInvite}
+                          disabled={generatingInvite}
+                          className="min-h-[44px] px-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50"
+                        >
+                          <RefreshCw className="w-4 h-4" />
+                          <span>Refresh Code</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleCancelActiveInvite}
+                          disabled={generatingInvite}
+                          className="min-h-[44px] px-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 text-xs font-semibold flex items-center justify-center gap-1.5 disabled:opacity-50"
+                        >
+                          <XCircle className="w-4 h-4" />
+                          <span>Cancel Invitation</span>
+                        </button>
+                      </div>
+                    )}
+                </>
               )}
-              <div className="flex flex-wrap items-center justify-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => copyToken('offer', offerToken)}
-                  disabled={!offerToken}
-                  className="min-h-[40px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
-                >
-                  {copiedKey === 'offer' ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                  <span>{copiedKey === 'offer' ? 'Copied Token' : 'Copy Offer Token'}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={generateOffer}
-                  disabled={busy}
-                  className="min-h-[40px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  <span>New Offer</span>
-                </button>
-              </div>
             </div>
+          )}
 
-            <div className="space-y-2">
-              <label className="block text-xs font-semibold">
-                Scan or paste Peer Answer to open encrypted P2P channel
-              </label>
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  value={answerInput}
-                  onChange={(e) => setAnswerInput(e.target.value)}
-                  placeholder="Paste WNC1: answer token..."
-                  className="flex-1 px-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B141A] text-xs font-mono"
-                />
-                <button
-                  type="button"
-                  onClick={() => startCameraScan('answer')}
-                  className="min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
-                >
-                  <Camera className="w-4 h-4 text-emerald-600" />
-                  <span>Scan Answer</span>
-                </button>
-              </div>
-              <button
-                type="button"
-                disabled={busy || !answerInput.trim()}
-                onClick={() => handleFinishAnswer()}
-                className="w-full min-h-[44px] py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-semibold"
-              >
-                Complete P2P Connection
-              </button>
-            </div>
-          </div>
-        )}
+          {/* ===================== TAB 2: PHONE B — SCAN / ENTER CODE ===================== */}
+          {tab === 'join' && (
+            <div className="space-y-4">
+              {liveAcceptedPeer ? (
+                <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-center space-y-3">
+                  {liveAcceptedPeer.state === 'connected' ? (
+                    <>
+                      <div className="w-12 h-12 rounded-2xl bg-emerald-600 text-white flex items-center justify-center mx-auto">
+                        <CheckCircle2 className="w-6 h-6" />
+                      </div>
+                      <div>
+                        <p className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                          Connected to {liveAcceptedPeer.displayName}
+                        </p>
+                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                          Ready to chat and share media without internet.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          stopCamera();
+                          onConnectedOpenChat(liveAcceptedPeer);
+                        }}
+                        className="w-full min-h-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold flex items-center justify-center gap-2"
+                      >
+                        <MessageSquare className="w-4 h-4" />
+                        <span>Open Offline Chat</span>
+                      </button>
+                    </>
+                  ) : liveAcceptedPeer.state === 'disconnected' ? (
+                    <>
+                      <div className="w-12 h-12 rounded-2xl bg-amber-500 text-white flex items-center justify-center mx-auto">
+                        <XCircle className="w-6 h-6" />
+                      </div>
+                      <div>
+                        <p className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                          Could not finish direct connection
+                        </p>
+                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                          Ensure both phones are on the same Wi-Fi or Hotspot and retry.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAcceptedPeer(null);
+                          setPreview(null);
+                        }}
+                        className="w-full min-h-[44px] rounded-xl bg-emerald-600 text-white text-sm font-bold flex items-center justify-center gap-2"
+                      >
+                        <RefreshCw className="w-4 h-4" />
+                        <span>Retry Connection</span>
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <Loader2 className="w-8 h-8 animate-spin text-emerald-600 mx-auto" />
+                      <div>
+                        <p className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                          Connecting to {liveAcceptedPeer.displayName}...
+                        </p>
+                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                          Establishing encrypted local link on Wi-Fi / Hotspot
+                        </p>
+                      </div>
+                    </>
+                  )}
+                </div>
+              ) : preview ? (
+                /* Step 2: Review Peer Device Name before Accepting */
+                <div className="p-4 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 space-y-4">
+                  <div className="flex items-center gap-3">
+                    <div className="w-12 h-12 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                      <Smartphone className="w-6 h-6" />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-semibold text-emerald-700 dark:text-emerald-300">
+                        Device Found Nearby
+                      </p>
+                      <h4 className="text-base font-bold text-slate-900 dark:text-white truncate">
+                        {preview.peer.displayName}
+                      </h4>
+                      <p className="text-xs text-slate-600 dark:text-slate-300 truncate">
+                        {preview.peer.deviceName} (@{preview.peer.username})
+                      </p>
+                    </div>
+                  </div>
 
-        {mode === 'join' && !parsedIncomingOffer && (
-          <div className="space-y-4">
-            <button
-              type="button"
-              onClick={() => startCameraScan('offer')}
-              className="w-full min-h-[48px] py-3 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center justify-center gap-2"
-            >
-              <QrCode className="w-4 h-4" />
-              <span>Scan Peer Offer QR Code</span>
-            </button>
+                  <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700">
+                    <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span>End-to-end encrypted offline P2P session</span>
+                  </div>
 
-            <div className="space-y-2">
-              <label className="block text-xs font-semibold">
-                Or paste Offer Token (`WNC1:...`)
-              </label>
-              <textarea
-                rows={3}
-                value={incomingOfferRaw}
-                onChange={(e) => setIncomingOfferRaw(e.target.value)}
-                placeholder="Paste WNC1: offer token from the other phone..."
-                className="w-full px-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B141A] text-xs font-mono"
-              />
-              <button
-                type="button"
-                disabled={!incomingOfferRaw.trim()}
-                onClick={() => handleInspectOffer(incomingOfferRaw)}
-                className="w-full min-h-[44px] py-2.5 px-4 rounded-xl border border-emerald-600 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 disabled:opacity-50 text-xs font-semibold"
-              >
-                Review Connection Request
-              </button>
-            </div>
-          </div>
-        )}
+                  {joinError && (
+                    <p className="text-xs text-rose-600 dark:text-rose-400 font-medium">
+                      {joinError}
+                    </p>
+                  )}
 
-        {mode === 'join' && parsedIncomingOffer && !generatedAnswerToken && (
-          <div className="p-4 rounded-xl border border-emerald-200 dark:border-emerald-900 bg-emerald-50/40 dark:bg-[#0B141A] space-y-4">
-            <div className="flex items-center gap-3">
-              <div className="w-11 h-11 rounded-full bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 font-bold flex items-center justify-center overflow-hidden shrink-0">
-                {parsedIncomingOffer.identity.photoUrl ? (
-                  <img
-                    src={parsedIncomingOffer.identity.photoUrl}
-                    alt={parsedIncomingOffer.identity.displayName}
-                    referrerPolicy="no-referrer"
-                    className="w-full h-full object-cover"
-                  />
-                ) : (
-                  parsedIncomingOffer.identity.displayName.slice(0, 1).toUpperCase()
-                )}
-              </div>
-              <div className="min-w-0">
-                <p className="text-sm font-bold truncate">
-                  {parsedIncomingOffer.identity.displayName}
-                </p>
-                <p className="text-xs text-slate-500 truncate">
-                  @{parsedIncomingOffer.identity.username} · {parsedIncomingOffer.identity.platform} · Local P2P
-                </p>
-              </div>
-            </div>
-            <div className="flex items-center gap-2 text-xs text-emerald-700 dark:text-emerald-400">
-              <ShieldCheck className="w-4 h-4 shrink-0" />
-              <span>ECDH P-256 + AES-GCM-256 end-to-end encryption will be activated upon approval.</span>
-            </div>
-            <div className="flex gap-2">
-              <button
-                type="button"
-                onClick={handleReject}
-                className="flex-1 min-h-[44px] py-2.5 px-4 rounded-xl border border-rose-200 dark:border-rose-900 text-rose-600 text-xs font-semibold"
-              >
-                Reject
-              </button>
-              <button
-                type="button"
-                onClick={handleAccept}
-                disabled={busy}
-                className="flex-1 min-h-[44px] py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
-              >
-                {busy ? 'Generating Answer...' : 'Accept & Connect'}
-              </button>
-            </div>
-          </div>
-        )}
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <button
+                      type="button"
+                      onClick={handleReject}
+                      disabled={joinBusy}
+                      className="min-h-[44px] rounded-xl bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-100 text-xs font-bold"
+                    >
+                      Decline
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleAccept}
+                      disabled={joinBusy}
+                      className="min-h-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center justify-center gap-1.5"
+                    >
+                      {joinBusy ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Check className="w-4 h-4" />
+                      )}
+                      <span>Accept Connection</span>
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                /* Step 1: Scan QR or Enter 6–8 Digit Code */
+                <>
+                  <div className="space-y-2.5">
+                    {!cameraActive ? (
+                      <button
+                        type="button"
+                        onClick={startCameraScan}
+                        className="w-full min-h-[48px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-bold flex items-center justify-center gap-2 shadow-sm"
+                      >
+                        <Camera className="w-4 h-4" />
+                        <span>Scan Friend&apos;s QR Code</span>
+                      </button>
+                    ) : (
+                      <div className="space-y-2">
+                        <div className="relative rounded-xl overflow-hidden bg-black aspect-[4/3]">
+                          <video
+                            ref={videoRef}
+                            className="w-full h-full object-cover"
+                            playsInline
+                            muted
+                          />
+                          <div className="absolute inset-0 pointer-events-none flex items-center justify-center">
+                            <div className="w-44 h-44 border-2 border-emerald-400 rounded-xl" />
+                          </div>
+                        </div>
+                        <canvas ref={canvasRef} className="hidden" />
+                        <button
+                          type="button"
+                          onClick={stopCamera}
+                          className="w-full min-h-[44px] rounded-xl bg-slate-200 dark:bg-slate-800 text-slate-800 dark:text-slate-100 text-xs font-bold"
+                        >
+                          Stop Camera
+                        </button>
+                      </div>
+                    )}
+                  </div>
 
-        {mode === 'join' && generatedAnswerToken && (
-          <div className="p-4 rounded-xl border border-emerald-200 dark:border-emerald-900 bg-emerald-50/40 dark:bg-[#0B141A] space-y-3 text-center">
-            <p className="text-xs font-semibold">
-              Show this Answer QR (or copy token) to the inviting peer to start chatting
-            </p>
-            {generatedAnswerQrUrl && (
-              <img
-                src={generatedAnswerQrUrl}
-                alt="Offline P2P Answer QR Code"
-                className="w-52 h-52 mx-auto rounded-xl bg-white p-2 border border-emerald-100"
-              />
-            )}
-            <div className="flex justify-center gap-2">
-              <button
-                type="button"
-                onClick={() => copyToken('answer', generatedAnswerToken)}
-                className="min-h-[40px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold flex items-center gap-1.5"
-              >
-                {copiedKey === 'answer' ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{copiedKey === 'answer' ? 'Copied Answer' : 'Copy Answer Token'}</span>
-              </button>
-              <button
-                type="button"
-                onClick={onClose}
-                className="min-h-[40px] px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-semibold"
-              >
-                Done
-              </button>
+                  <div className="flex items-center gap-2 text-xs text-slate-400">
+                    <div className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
+                    <span>or enter pairing code</span>
+                    <div className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
+                  </div>
+
+                  <div className="space-y-2.5">
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                      6–8 Digit Pairing Code
+                    </label>
+                    <div className="relative">
+                      <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        value={codeInput}
+                        onChange={(e) => {
+                          setJoinError(null);
+                          const val = e.target.value;
+                          if (val.trim().startsWith('WN2:') || val.trim().startsWith('WNC1:')) {
+                            setCodeInput(val);
+                          } else {
+                            // Keep digits and clean spacing cleanly up to 8 digits
+                            const digits = normalizePairingCode(val).replace(/[^\d]/g, '').slice(0, 8);
+                            setCodeInput(
+                              digits.length > 4 ? `${digits.slice(0, 4)} ${digits.slice(4)}` : digits
+                            );
+                          }
+                        }}
+                        placeholder="e.g. 4829 1507"
+                        className="w-full min-h-[48px] pl-10 pr-3 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-base font-mono font-bold tracking-widest text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                      />
+                    </div>
+
+                    {joinError && (
+                      <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-200 flex items-start gap-2">
+                        <XCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                        <span>{joinError}</span>
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={joinBusy || !canResolveInput}
+                      onClick={() => resolveInputString(codeInput)}
+                      className="w-full min-h-[46px] rounded-xl bg-slate-900 dark:bg-emerald-600 hover:opacity-95 text-white text-sm font-bold flex items-center justify-center gap-2 disabled:opacity-45"
+                    >
+                      {joinBusy ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>Checking Code...</span>
+                        </>
+                      ) : (
+                        <span>Find Device &amp; Connect</span>
+                      )}
+                    </button>
+                  </div>
+                </>
+              )}
             </div>
-          </div>
-        )}
+          )}
+        </div>
       </div>
     </div>
   );

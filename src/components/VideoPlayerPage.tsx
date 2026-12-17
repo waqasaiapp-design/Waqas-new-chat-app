@@ -23,6 +23,7 @@ import {
   ShieldCheck,
   Sparkles,
   Trash2,
+  Upload,
   Wifi,
   X,
 } from 'lucide-react';
@@ -70,6 +71,7 @@ import {
 } from '../lib/videoLibraryStore';
 import { VideoPlayerSettingsPanel } from './VideoPlayerSettingsPanel';
 import { WaqasVideoPlaybackModal } from './WaqasVideoPlaybackModal';
+import { UnifiedMediaSyncBanner } from './UnifiedMediaSyncBanner';
 
 interface VideoPlayerPageProps {
   myProfile: UserProfile;
@@ -122,6 +124,7 @@ export const VideoPlayerPage: React.FC<VideoPlayerPageProps> = ({
   const [permissionState, setPermissionState] = useState<MediaPermissionState>('not-granted');
   const [grantedRoots, setGrantedRoots] = useState<GrantedMediaRootRecord[]>([]);
   const [supportsDirPicker, setSupportsDirPicker] = useState<boolean>(true);
+  const [hasNativeBridge, setHasNativeBridge] = useState<boolean>(false);
 
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [sortField, setSortField] = useState<VideoSortField>('date');
@@ -129,6 +132,7 @@ export const VideoPlayerPage: React.FC<VideoPlayerPageProps> = ({
   const [selectedFolder, setSelectedFolder] = useState<string | null>(null);
   const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null);
   const [bannerMsg, setBannerMsg] = useState<string>('');
+  const [brokenThumbIds, setBrokenThumbIds] = useState<Record<string, boolean>>({});
 
   // Playback modal state
   const [activePlayback, setActivePlayback] = useState<{
@@ -177,6 +181,7 @@ export const VideoPlayerPage: React.FC<VideoPlayerPageProps> = ({
         setPermissionState(access.permissionState);
         setGrantedRoots(access.roots);
         setSupportsDirPicker(access.supportsDirectoryPicker);
+        setHasNativeBridge(access.hasNativeAndroidBridge);
       } finally {
         setSyncProgress(null);
         setLoading(false);
@@ -251,9 +256,9 @@ export const VideoPlayerPage: React.FC<VideoPlayerPageProps> = ({
     setSyncProgress(null);
     await reloadAll(false);
     showBanner(
-      `Discovered ${res.addedVideos} video(s) in VIDEO GALLERY${
-        res.addedPhotos > 0 ? ` and routed ${res.addedPhotos} photo(s) to PHOTO GALLERY` : ''
-      }.`
+      `Imported ${res.addedVideos} video(s)${
+        res.addedPhotos > 0 ? `, ${res.addedPhotos} photo(s)` : ''
+      }${res.addedAudio > 0 ? `, ${res.addedAudio} song(s)` : ''} across your libraries.`
     );
   };
 
@@ -516,10 +521,11 @@ export const VideoPlayerPage: React.FC<VideoPlayerPageProps> = ({
           onClick={() => setActivePlayback({ video: item, queue })}
           className="relative aspect-video w-full bg-emerald-950/90 overflow-hidden text-left"
         >
-          {item.thumbnailDataUrl ? (
+          {item.thumbnailDataUrl && !brokenThumbIds[item.id] ? (
             <img
               src={item.thumbnailDataUrl}
               alt={item.title}
+              onError={() => setBrokenThumbIds((prev) => ({ ...prev, [item.id]: true }))}
               className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform"
             />
           ) : (
@@ -581,6 +587,7 @@ export const VideoPlayerPage: React.FC<VideoPlayerPageProps> = ({
             <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate tabular-nums">
               {item.qualityLabel !== 'Unknown' ? item.qualityLabel : item.container.toUpperCase()}
               {` · ${formatSize(item.sizeBytes)}`}
+              {` · ${new Date(item.fileModifiedAtMs || item.addedAtMs).toLocaleDateString()}`}
               {` · ${item.folderName}`}
             </p>
           </div>
@@ -708,7 +715,7 @@ export const VideoPlayerPage: React.FC<VideoPlayerPageProps> = ({
                 <ShieldCheck className="w-4 h-4" />
                 <span>{t(language, 'reallowMediaAccess')}</span>
               </button>
-            ) : (
+            ) : supportsDirPicker ? (
               <button
                 type="button"
                 onClick={() => void handleGrantMediaAccess()}
@@ -725,7 +732,21 @@ export const VideoPlayerPage: React.FC<VideoPlayerPageProps> = ({
                     : t(language, 'grantMediaAccess')}
                 </span>
               </button>
-            )}
+            ) : null}
+
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className={`min-h-[44px] px-4 rounded-xl text-xs font-semibold flex items-center gap-2 ${
+                supportsDirPicker
+                  ? 'border border-emerald-200 dark:border-slate-700 hover:bg-emerald-50 dark:hover:bg-slate-800 text-emerald-800 dark:text-emerald-300'
+                  : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+              }`}
+            >
+              <Upload className="w-4 h-4" />
+              <span>Select Multiple Videos</span>
+            </button>
+
             <button
               type="button"
               onClick={() => void reloadAll(true)}
@@ -859,6 +880,15 @@ export const VideoPlayerPage: React.FC<VideoPlayerPageProps> = ({
           </div>
         )}
 
+        {!hasNativeBridge && (!supportsDirPicker || videos.length === 0) && section !== 'settings' && (
+          <UnifiedMediaSyncBanner
+            language={language}
+            hasNativeBridge={hasNativeBridge}
+            supportsDirectoryPicker={supportsDirPicker}
+            onFilesPicked={(files) => void handleFallbackFiles(files, 'local-file')}
+          />
+        )}
+
         {grantedRoots.length > 0 && permissionState === 'granted' && section !== 'settings' && (
           <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-600 dark:text-slate-400">
             <span>Auto-synced folders:</span>
@@ -922,10 +952,13 @@ export const VideoPlayerPage: React.FC<VideoPlayerPageProps> = ({
                   >
                     <div className="flex items-center gap-3 min-w-0">
                       <div className="w-24 aspect-video rounded-xl bg-emerald-950 overflow-hidden shrink-0 flex items-center justify-center">
-                        {entry.thumbnailDataUrl ? (
+                        {entry.thumbnailDataUrl && !brokenThumbIds[`h_${entry.id}`] ? (
                           <img
                             src={entry.thumbnailDataUrl}
                             alt={entry.title}
+                            onError={() =>
+                              setBrokenThumbIds((prev) => ({ ...prev, [`h_${entry.id}`]: true }))
+                            }
                             className="w-full h-full object-cover"
                           />
                         ) : (

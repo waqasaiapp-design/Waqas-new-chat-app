@@ -5,6 +5,7 @@ import {
   Archive,
   ArrowLeft,
   Film,
+  Headphones,
   Image as ImageIcon,
   Link2,
   Lock,
@@ -15,12 +16,14 @@ import {
   Radio,
   Search,
   Settings,
+  Share2,
   ShieldAlert,
   Unlock,
   Users,
   Wifi,
   X,
 } from 'lucide-react';
+import { AudioPlayerPage } from './components/AudioPlayerPage';
 import { AuthView } from './components/AuthView';
 import { ActiveCallSession, CallOverlay } from './components/CallOverlay';
 import { CallsPanel } from './components/CallsPanel';
@@ -45,6 +48,7 @@ import { PhotoGalleryPage } from './components/PhotoGalleryPage';
 import { SettingsPanel, SettingsSection } from './components/SettingsPanel';
 import { UpdatesPanel } from './components/UpdatesPanel';
 import { VideoPlayerPage } from './components/VideoPlayerPage';
+import { WaqasSharePanel } from './components/WaqasSharePanel';
 import { t } from './i18n/translations';
 import {
   addOrUpdateContact,
@@ -62,12 +66,14 @@ import {
   subscribeUserProfile,
   syncAllowedViewersFromContacts,
   syncBlockedUsersFromContacts,
+  syncMyActiveStatusesAudience,
   updateCallRecordStatus,
   updateInboxFlags,
   updatePrivatePreferences,
   updateUserPresenceTimestamp,
   updateUserProfile,
 } from './lib/chatService';
+import { parseDirectPeerUid } from './lib/statusVisibility';
 import { ensureIdentityKeyPair } from './lib/crypto';
 import { getCurrentDeviceMeta, MAX_LINKED_DEVICES } from './lib/deviceService';
 import {
@@ -917,22 +923,25 @@ export default function App() {
   ]);
 
   const directPeerUids = useMemo(() => {
+    if (!myProfile?.uid) return [];
     const set = new Set<string>();
     inbox.forEach((entry) => {
-      if (entry.type === 'direct' && entry.peerUid) {
-        set.add(entry.peerUid);
+      const peerUid = parseDirectPeerUid(entry, myProfile.uid);
+      if (peerUid) {
+        set.add(peerUid);
       }
     });
     return Array.from(set).sort();
-  }, [inbox]);
+  }, [inbox, myProfile?.uid]);
 
   const directPeerKey = directPeerUids.join(',');
 
-  // Sync allowedViewers for both saved contacts AND active non-blocked direct-chat friends
+  // Sync allowedViewers & active status visibleTo audience for saved contacts and direct-chat friends
   useEffect(() => {
     if (!myProfile?.uid) return;
     if (contacts.length === 0 && directPeerUids.length === 0) return;
     syncAllowedViewersFromContacts(myProfile.uid, contacts, directPeerUids).catch(() => {});
+    syncMyActiveStatusesAudience(myProfile.uid).catch(() => {});
   }, [myProfile?.uid, contacts, directPeerKey]);
 
   // Live onSnapshot subscriptions for active direct chat peers (up to 100)
@@ -1229,11 +1238,13 @@ export default function App() {
     },
     { id: 'online', label: t(language, 'onlineTab'), icon: <Activity className="w-5 h-5" /> },
     { id: 'nearby', label: t(language, 'nearby'), icon: <Wifi className="w-5 h-5" /> },
+    { id: 'share', label: t(language, 'shareNav'), icon: <Share2 className="w-5 h-5" /> },
     { id: 'updates', label: t(language, 'updates'), icon: <Radio className="w-5 h-5" /> },
     { id: 'calls', label: t(language, 'calls'), icon: <Phone className="w-5 h-5" /> },
     { id: 'contacts', label: t(language, 'contacts'), icon: <Users className="w-5 h-5" /> },
     { id: 'videos', label: t(language, 'videoPlayerNav'), icon: <Film className="w-5 h-5" /> },
     { id: 'photos', label: t(language, 'photoGalleryNav'), icon: <ImageIcon className="w-5 h-5" /> },
+    { id: 'audio', label: t(language, 'audioPlayerNav'), icon: <Headphones className="w-5 h-5" /> },
     { id: 'settings', label: t(language, 'settings'), icon: <Settings className="w-5 h-5" /> },
   ];
 
@@ -1687,6 +1698,16 @@ export default function App() {
             <NearbyChatPanel myProfile={myProfile} language={language} />
           )}
 
+          {activeTab === 'share' && (
+            <WaqasSharePanel
+              myProfile={myProfile}
+              language={language}
+              onOpenPhotoGallery={() => setActiveTab('photos')}
+              onOpenVideoPlayer={() => setActiveTab('videos')}
+              onOpenAudioPlayer={() => setActiveTab('audio')}
+            />
+          )}
+
           {activeTab === 'updates' && (
             <UpdatesPanel
               myProfile={myProfile}
@@ -1737,6 +1758,14 @@ export default function App() {
 
           {activeTab === 'photos' && (
             <PhotoGalleryPage
+              myProfile={myProfile}
+              language={language}
+              onOpenNearbyShare={() => setActiveTab('nearby')}
+            />
+          )}
+
+          {activeTab === 'audio' && (
+            <AudioPlayerPage
               myProfile={myProfile}
               language={language}
               onOpenNearbyShare={() => setActiveTab('nearby')}

@@ -1,6 +1,6 @@
 export type Language = 'en' | 'ur';
 export type ThemeMode = 'light' | 'dark';
-export type MainTab = 'chats' | 'online' | 'nearby' | 'updates' | 'calls' | 'contacts' | 'videos' | 'photos' | 'settings';
+export type MainTab = 'chats' | 'online' | 'nearby' | 'share' | 'updates' | 'calls' | 'contacts' | 'videos' | 'photos' | 'audio' | 'settings';
 export type PrivacyScope = 'everyone' | 'contacts' | 'nobody';
 export type StatusPrivacyMode = 'contacts' | 'except' | 'only' | 'everyone';
 export type PresenceConnectionState =
@@ -179,6 +179,7 @@ export interface StatusUpdate {
   privacyMode?: StatusPrivacyMode;
   excludedUids?: string[];
   includedUids?: string[];
+  visibleTo?: string[];
   createdAt: unknown;
   expiresAtMs: number;
 }

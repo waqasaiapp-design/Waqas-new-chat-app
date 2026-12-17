@@ -8,6 +8,7 @@ import { getMessaging } from 'firebase-admin/messaging';
 import fs from 'fs';
 import http from 'http';
 import multer from 'multer';
+import os from 'os';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { WebSocket, WebSocketServer } from 'ws';
@@ -343,14 +344,21 @@ const AVATAR_MIME_TYPES = new Set([
 
 const ALLOWED_MIME_TYPES = new Set([
   'image/jpeg',
+  'image/jpg',
   'image/png',
   'image/webp',
   'image/gif',
+  'image/heic',
+  'image/heif',
   'video/mp4',
+  'video/mp4v-es',
+  'video/x-m4v',
   'video/webm',
   'video/quicktime',
   'video/x-matroska',
   'video/3gpp',
+  'video/3gpp2',
+  'video/mpeg',
   'video/x-msvideo',
   'audio/webm',
   'audio/ogg',
@@ -534,6 +542,115 @@ function pruneExpiredPairingSessions(): void {
       devicePairingSessions.delete(id);
     }
   }
+}
+
+interface NearbyOfflineInviteRecord {
+  inviteId: string;
+  pairingCode: string;
+  hostSecret: string;
+  hostIdentity: Record<string, unknown>;
+  offerSdp: { type: string; sdp: string };
+  answerSdp?: { type: string; sdp: string };
+  responderIdentity?: Record<string, unknown>;
+  status: 'waiting' | 'accepted' | 'rejected' | 'cancelled' | 'used';
+  createdAt: number;
+  expiresAt: number;
+}
+
+const NEARBY_OFFLINE_MAX_TTL_MS = 10 * 60 * 1000;
+const nearbyOfflineInvites = new Map<string, NearbyOfflineInviteRecord>();
+const nearbyPairingCodeIndex = new Map<string, string>(); // pairingCode -> inviteId
+
+function pruneNearbyOfflineInvites(): void {
+  const now = Date.now();
+  for (const [id, rec] of nearbyOfflineInvites.entries()) {
+    // Retain briefly for clear "expired" / "cancelled" errors up to 15 min
+    if (rec.expiresAt + 15 * 60 * 1000 < now) {
+      nearbyOfflineInvites.delete(id);
+      if (nearbyPairingCodeIndex.get(rec.pairingCode) === id) {
+        nearbyPairingCodeIndex.delete(rec.pairingCode);
+      }
+    }
+  }
+}
+
+function normalizeNearbyCode(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/[\s-]+/g, '').trim();
+}
+
+const SHARE_TMP_DIR = path.resolve(UPLOADS_DIR, '.share-tmp');
+if (!fs.existsSync(SHARE_TMP_DIR)) {
+  fs.mkdirSync(SHARE_TMP_DIR, { recursive: true });
+}
+const SHARE_ONLINE_TTL_MS = 20 * 60 * 1000;
+
+interface OnlineShareFileMeta {
+  fileIndex: number;
+  itemId: string;
+  fileName: string;
+  kind: string;
+  subcategory: string;
+  folderName: string;
+  sizeBytes: number;
+  mimeType: string;
+  sha256: string;
+  packageName?: string;
+  totalChunks: number;
+  uploadedChunks: number[];
+  uploadCompleted: boolean;
+}
+
+interface OnlineShareSessionRecord {
+  sessionId: string;
+  pairingCode: string;
+  senderUid: string;
+  senderName: string;
+  senderDevice: string;
+  receiverUid?: string;
+  receiverName?: string;
+  status: 'waiting-peer' | 'accepted' | 'rejected' | 'cancelled' | 'completed';
+  totalFiles: number;
+  totalBytes: number;
+  files: OnlineShareFileMeta[];
+  createdAtMs: number;
+  expiresAtMs: number;
+}
+
+const onlineShareSessions = new Map<string, OnlineShareSessionRecord>();
+const onlineShareCodeIndex = new Map<string, string>();
+
+function pruneOnlineShareSessions(): void {
+  const now = Date.now();
+  for (const [id, rec] of onlineShareSessions.entries()) {
+    if (rec.expiresAtMs < now || rec.status === 'cancelled' || rec.status === 'rejected') {
+      if (rec.expiresAtMs + 60 * 1000 < now) {
+        onlineShareSessions.delete(id);
+        if (onlineShareCodeIndex.get(rec.pairingCode) === id) {
+          onlineShareCodeIndex.delete(rec.pairingCode);
+        }
+        try {
+          fs.rmSync(path.resolve(SHARE_TMP_DIR, id), { recursive: true, force: true });
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+}
+
+function getLocalLanUrls(port: number): string[] {
+  const urls: string[] = [];
+  const interfaces = os.networkInterfaces();
+  for (const addrs of Object.values(interfaces)) {
+    if (!addrs) continue;
+    for (const addr of addrs) {
+      if (addr.family === 'IPv4' && !addr.internal) {
+        urls.push(`http://${addr.address}:${port}`);
+      }
+    }
+  }
+  return Array.from(new Set(urls)).slice(0, 4);
 }
 
 function timingSafeMatch(aStr: string, bStr: string): boolean {
@@ -1489,6 +1606,626 @@ async function startServer(): Promise<void> {
       }
     }
     res.json({ ok: true, revokedDeviceId: deviceId, disconnectedSockets: closedCount });
+  });
+
+  // =========================================================================
+  // WAQAS NEARBY OFFLINE PAIRING — Zero-Internet Local Wi-Fi / Hotspot LAN API
+  // Stores ephemeral SDP handshake pointers in RAM only (no Firebase / internet).
+  // =========================================================================
+  app.use('/api/nearby/invite', (_req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    if (_req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
+  app.post('/api/nearby/invite', (req, res) => {
+    pruneNearbyOfflineInvites();
+    const body = req.body || {};
+    const rawInviteId = typeof body.inviteId === 'string' ? body.inviteId.trim() : '';
+    const pairingCode = normalizeNearbyCode(body.pairingCode);
+    const hostIdentity =
+      body.hostIdentity && typeof body.hostIdentity === 'object' ? body.hostIdentity : null;
+    const offerSdp =
+      body.offerSdp &&
+      typeof body.offerSdp === 'object' &&
+      typeof body.offerSdp.type === 'string' &&
+      typeof body.offerSdp.sdp === 'string'
+        ? { type: body.offerSdp.type, sdp: body.offerSdp.sdp }
+        : null;
+
+    if (!rawInviteId || !/^[a-zA-Z0-9_-]{6,32}$/.test(rawInviteId)) {
+      res.status(400).json({ error: 'Invalid offline invitation ID.' });
+      return;
+    }
+    if (!/^\d{6,8}$/.test(pairingCode)) {
+      res.status(400).json({ error: 'Pairing code must be 6 to 8 digits.' });
+      return;
+    }
+    if (!hostIdentity || !offerSdp) {
+      res.status(400).json({ error: 'Offer details and host identity are required.' });
+      return;
+    }
+
+    const now = Date.now();
+    const requestedExpiresAt =
+      typeof body.expiresAt === 'number' && Number.isFinite(body.expiresAt)
+        ? body.expiresAt
+        : now + 5 * 60 * 1000;
+    const expiresAt = Math.min(now + NEARBY_OFFLINE_MAX_TTL_MS, Math.max(now + 15000, requestedExpiresAt));
+
+    const existingForCode = nearbyPairingCodeIndex.get(pairingCode);
+    if (existingForCode && existingForCode !== rawInviteId) {
+      const existingRec = nearbyOfflineInvites.get(existingForCode);
+      if (existingRec && existingRec.status === 'waiting' && existingRec.expiresAt > now) {
+        res.status(409).json({
+          error: 'Pairing code is already active. Generate a new code.',
+          code: 'DUPLICATE_PAIRING_CODE',
+        });
+        return;
+      }
+    }
+
+    const hostSecret = crypto.randomBytes(16).toString('hex');
+    const record: NearbyOfflineInviteRecord = {
+      inviteId: rawInviteId,
+      pairingCode,
+      hostSecret,
+      hostIdentity,
+      offerSdp,
+      status: 'waiting',
+      createdAt: now,
+      expiresAt,
+    };
+    nearbyOfflineInvites.set(rawInviteId, record);
+    nearbyPairingCodeIndex.set(pairingCode, rawInviteId);
+
+    res.status(201).json({
+      ok: true,
+      inviteId: rawInviteId,
+      pairingCode,
+      hostSecret,
+      expiresAt,
+      lanUrls: getLocalLanUrls(PORT),
+    });
+  });
+
+  app.get('/api/nearby/invite/resolve', (req, res) => {
+    pruneNearbyOfflineInvites();
+    const code = normalizeNearbyCode(req.query.code);
+    const inviteIdQuery = typeof req.query.inviteId === 'string' ? req.query.inviteId.trim() : '';
+
+    let resolvedId = inviteIdQuery;
+    if (!resolvedId && code) {
+      resolvedId = nearbyPairingCodeIndex.get(code) || '';
+    }
+    const rec = resolvedId ? nearbyOfflineInvites.get(resolvedId) : undefined;
+    if (!rec) {
+      res.status(404).json({
+        error: 'Offer unavailable. Invalid pairing code or invitation not found.',
+        code: 'INVITE_NOT_FOUND',
+      });
+      return;
+    }
+    if (code && rec.pairingCode !== code) {
+      res.status(404).json({
+        error: 'Offer unavailable. Pairing code does not match this invitation.',
+        code: 'INVITE_MISMATCH',
+      });
+      return;
+    }
+    if (rec.status === 'cancelled') {
+      res.status(410).json({
+        error: 'This invitation was cancelled by the host.',
+        code: 'INVITE_CANCELLED',
+      });
+      return;
+    }
+    if (Date.now() > rec.expiresAt) {
+      res.status(410).json({
+        error: 'This invitation has expired. Ask your friend to tap Refresh Code.',
+        code: 'INVITE_EXPIRED',
+      });
+      return;
+    }
+    if (rec.status === 'accepted' || rec.status === 'used') {
+      res.status(409).json({
+        error: 'This pairing code has already been used.',
+        code: 'INVITE_ALREADY_USED',
+      });
+      return;
+    }
+    if (rec.status === 'rejected') {
+      res.status(410).json({
+        error: 'This invitation was declined.',
+        code: 'INVITE_REJECTED',
+      });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      inviteId: rec.inviteId,
+      pairingCode: rec.pairingCode,
+      expiresAt: rec.expiresAt,
+      hostIdentity: rec.hostIdentity,
+      offerSdp: rec.offerSdp,
+    });
+  });
+
+  app.post('/api/nearby/invite/accept', (req, res) => {
+    pruneNearbyOfflineInvites();
+    const body = req.body || {};
+    const inviteIdBody = typeof body.inviteId === 'string' ? body.inviteId.trim() : '';
+    const code = normalizeNearbyCode(body.pairingCode);
+    const peerIdentity =
+      body.peerIdentity && typeof body.peerIdentity === 'object' ? body.peerIdentity : null;
+    const answerSdp =
+      body.answerSdp &&
+      typeof body.answerSdp === 'object' &&
+      typeof body.answerSdp.type === 'string' &&
+      typeof body.answerSdp.sdp === 'string'
+        ? { type: body.answerSdp.type, sdp: body.answerSdp.sdp }
+        : null;
+
+    if (!peerIdentity || !answerSdp) {
+      res.status(400).json({ error: 'Peer identity and answer details are required.' });
+      return;
+    }
+
+    const resolvedId = inviteIdBody || (code ? nearbyPairingCodeIndex.get(code) || '' : '');
+    const rec = resolvedId ? nearbyOfflineInvites.get(resolvedId) : undefined;
+    if (!rec) {
+      res.status(404).json({
+        error: 'Offer unavailable. Invitation not found or already closed.',
+        code: 'INVITE_NOT_FOUND',
+      });
+      return;
+    }
+    if (rec.status === 'cancelled') {
+      res.status(410).json({
+        error: 'This invitation was cancelled.',
+        code: 'INVITE_CANCELLED',
+      });
+      return;
+    }
+    if (Date.now() > rec.expiresAt) {
+      res.status(410).json({
+        error: 'This invitation has expired.',
+        code: 'INVITE_EXPIRED',
+      });
+      return;
+    }
+    if (rec.status !== 'waiting') {
+      res.status(409).json({
+        error: 'This pairing invitation has already been accepted or used.',
+        code: 'INVITE_ALREADY_USED',
+      });
+      return;
+    }
+
+    rec.status = 'accepted';
+    rec.responderIdentity = peerIdentity;
+    rec.answerSdp = answerSdp;
+
+    res.json({
+      ok: true,
+      status: 'accepted',
+      inviteId: rec.inviteId,
+    });
+  });
+
+  app.post('/api/nearby/invite/reject', (req, res) => {
+    pruneNearbyOfflineInvites();
+    const body = req.body || {};
+    const inviteIdBody = typeof body.inviteId === 'string' ? body.inviteId.trim() : '';
+    const code = normalizeNearbyCode(body.pairingCode);
+    const resolvedId = inviteIdBody || (code ? nearbyPairingCodeIndex.get(code) || '' : '');
+    const rec = resolvedId ? nearbyOfflineInvites.get(resolvedId) : undefined;
+    if (!rec) {
+      res.status(404).json({ error: 'Invitation not found.' });
+      return;
+    }
+    if (rec.status === 'waiting') {
+      rec.status = 'rejected';
+    }
+    res.json({ ok: true, status: rec.status });
+  });
+
+  app.get('/api/nearby/invite/poll/:inviteId', (req, res) => {
+    pruneNearbyOfflineInvites();
+    const inviteId = String(req.params.inviteId || '').trim();
+    const hostSecret = typeof req.query.hostSecret === 'string' ? req.query.hostSecret.trim() : '';
+    const rec = nearbyOfflineInvites.get(inviteId);
+    if (!rec || !timingSafeMatch(rec.hostSecret, hostSecret)) {
+      res.status(404).json({ status: 'expired', error: 'Invitation not found.' });
+      return;
+    }
+    if (rec.status === 'cancelled') {
+      res.json({ status: 'cancelled' });
+      return;
+    }
+    if (rec.status === 'rejected') {
+      res.json({ status: 'rejected' });
+      return;
+    }
+    if (Date.now() > rec.expiresAt && rec.status === 'waiting') {
+      res.json({ status: 'expired', expiresAt: rec.expiresAt });
+      return;
+    }
+    if (rec.status === 'accepted' && rec.answerSdp && rec.responderIdentity) {
+      const payload = {
+        status: 'accepted',
+        expiresAt: rec.expiresAt,
+        responderIdentity: rec.responderIdentity,
+        answerSdp: rec.answerSdp,
+      };
+      // Enforce single-use strictly
+      rec.status = 'used';
+      res.json(payload);
+      return;
+    }
+    res.json({
+      status: rec.status,
+      expiresAt: rec.expiresAt,
+    });
+  });
+
+  app.post('/api/nearby/invite/cancel', (req, res) => {
+    pruneNearbyOfflineInvites();
+    const body = req.body || {};
+    const inviteId = typeof body.inviteId === 'string' ? body.inviteId.trim() : '';
+    const pairingCode = normalizeNearbyCode(body.pairingCode);
+    const hostSecret = typeof body.hostSecret === 'string' ? body.hostSecret.trim() : '';
+
+    const resolvedId = inviteId || (pairingCode ? nearbyPairingCodeIndex.get(pairingCode) || '' : '');
+    const rec = resolvedId ? nearbyOfflineInvites.get(resolvedId) : undefined;
+    if (!rec) {
+      res.json({ ok: true, status: 'cancelled' });
+      return;
+    }
+    if (hostSecret && !timingSafeMatch(rec.hostSecret, hostSecret)) {
+      res.status(403).json({ error: 'Invalid invitation secret.' });
+      return;
+    }
+    rec.status = 'cancelled';
+    if (nearbyPairingCodeIndex.get(rec.pairingCode) === rec.inviteId) {
+      nearbyPairingCodeIndex.delete(rec.pairingCode);
+    }
+    res.json({ ok: true, status: 'cancelled' });
+  });
+
+  // =========================================================================
+  // WAQAS SHARE — Authenticated Online Chunked Relay Endpoints
+  // Strictly requires Firebase Auth token; clearly distinct from Offline LAN.
+  // =========================================================================
+  app.post('/api/share/online/session', uploadLimiter, requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    pruneOnlineShareSessions();
+    const body = req.body || {};
+    const pairingCode = normalizeNearbyCode(body.pairingCode);
+    const senderName = typeof body.senderName === 'string' && body.senderName.trim()
+      ? body.senderName.trim().slice(0, 64)
+      : 'WAQAS User';
+    const senderDevice = typeof body.senderDevice === 'string' && body.senderDevice.trim()
+      ? body.senderDevice.trim().slice(0, 64)
+      : 'WAQAS Device';
+    const rawFiles = Array.isArray(body.files) ? body.files : [];
+
+    if (!/^\d{6,8}$/.test(pairingCode)) {
+      res.status(400).json({ error: 'Pairing code must be 6 to 8 digits.' });
+      return;
+    }
+    if (rawFiles.length === 0 || rawFiles.length > 5000) {
+      res.status(400).json({ error: 'Between 1 and 5000 files are required.' });
+      return;
+    }
+
+    const sessionId = `shr_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+    let totalBytes = 0;
+    const files: OnlineShareFileMeta[] = [];
+
+    for (let i = 0; i < rawFiles.length; i += 1) {
+      const f = rawFiles[i] as Record<string, unknown>;
+      const sizeBytes = typeof f.sizeBytes === 'number' && Number.isFinite(f.sizeBytes) && f.sizeBytes >= 0
+        ? Math.min(f.sizeBytes, MAX_MEDIA_UPLOAD_BYTES)
+        : 0;
+      totalBytes += sizeBytes;
+      files.push({
+        fileIndex: i,
+        itemId: typeof f.itemId === 'string' ? f.itemId.slice(0, 120) : `item_${i}`,
+        fileName: typeof f.fileName === 'string' && f.fileName.trim() ? f.fileName.trim().slice(0, 255) : `file_${i}`,
+        kind: typeof f.kind === 'string' ? f.kind.slice(0, 32) : 'other',
+        subcategory: typeof f.subcategory === 'string' ? f.subcategory.slice(0, 48) : 'other-files',
+        folderName: typeof f.folderName === 'string' ? f.folderName.slice(0, 80) : 'Shared',
+        sizeBytes,
+        mimeType: typeof f.mimeType === 'string' ? f.mimeType.slice(0, 120) : 'application/octet-stream',
+        sha256: typeof f.sha256 === 'string' ? f.sha256.slice(0, 128) : '',
+        packageName: typeof f.packageName === 'string' ? f.packageName.slice(0, 160) : undefined,
+        totalChunks: 0,
+        uploadedChunks: [],
+        uploadCompleted: false,
+      });
+    }
+
+    const now = Date.now();
+    const expiresAtMs = now + SHARE_ONLINE_TTL_MS;
+    const rec: OnlineShareSessionRecord = {
+      sessionId,
+      pairingCode,
+      senderUid: req.authUid!,
+      senderName,
+      senderDevice,
+      status: 'waiting-peer',
+      totalFiles: files.length,
+      totalBytes,
+      files,
+      createdAtMs: now,
+      expiresAtMs,
+    };
+
+    const sessionDir = path.resolve(SHARE_TMP_DIR, sessionId);
+    fs.mkdirSync(sessionDir, { recursive: true });
+    onlineShareSessions.set(sessionId, rec);
+    onlineShareCodeIndex.set(pairingCode, sessionId);
+
+    const compactMeta = {
+      v: 1,
+      s: sessionId,
+      c: pairingCode,
+      n: senderName.slice(0, 20),
+      e: Math.floor(expiresAtMs / 1000),
+    };
+    const qrToken = `WSO1:${Buffer.from(JSON.stringify(compactMeta), 'utf8').toString('base64url')}`;
+
+    res.status(201).json({
+      ok: true,
+      sessionId,
+      pairingCode,
+      qrToken,
+      expiresAtMs,
+      totalFiles: files.length,
+      totalBytes,
+    });
+  });
+
+  app.get('/api/share/online/resolve', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    pruneOnlineShareSessions();
+    const code = normalizeNearbyCode(req.query.code);
+    const sidQuery = typeof req.query.sessionId === 'string' ? req.query.sessionId.trim() : '';
+    const sessionId = sidQuery || (code ? onlineShareCodeIndex.get(code) || '' : '');
+    const rec = sessionId ? onlineShareSessions.get(sessionId) : undefined;
+
+    if (!rec) {
+      res.status(404).json({ error: 'Online WAQAS SHARE session not found or expired.' });
+      return;
+    }
+    if (code && rec.pairingCode !== code) {
+      res.status(404).json({ error: 'Share pairing code mismatch.' });
+      return;
+    }
+    if (rec.status === 'cancelled' || rec.status === 'rejected') {
+      res.status(410).json({ error: `This share session was ${rec.status}.` });
+      return;
+    }
+    if (Date.now() > rec.expiresAtMs) {
+      res.status(410).json({ error: 'This online share session has expired.' });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      sessionId: rec.sessionId,
+      pairingCode: rec.pairingCode,
+      senderName: rec.senderName,
+      senderDevice: rec.senderDevice,
+      totalFiles: rec.totalFiles,
+      totalBytes: rec.totalBytes,
+      expiresAtMs: rec.expiresAtMs,
+      status: rec.status,
+      files: rec.files.map((f) => ({
+        fileIndex: f.fileIndex,
+        itemId: f.itemId,
+        fileName: f.fileName,
+        kind: f.kind,
+        subcategory: f.subcategory,
+        folderName: f.folderName,
+        sizeBytes: f.sizeBytes,
+        mimeType: f.mimeType,
+        sha256: f.sha256,
+        packageName: f.packageName,
+      })),
+    });
+  });
+
+  app.post('/api/share/online/decision', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    pruneOnlineShareSessions();
+    const body = req.body || {};
+    const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
+    const decision = body.decision === 'accept' ? 'accept' : body.decision === 'reject' ? 'reject' : '';
+    const receiverName = typeof body.receiverName === 'string' && body.receiverName.trim()
+      ? body.receiverName.trim().slice(0, 64)
+      : 'Receiver';
+
+    const rec = sessionId ? onlineShareSessions.get(sessionId) : undefined;
+    if (!rec) {
+      res.status(404).json({ error: 'Online share session not found.' });
+      return;
+    }
+    if (!decision) {
+      res.status(400).json({ error: 'Decision must be accept or reject.' });
+      return;
+    }
+    if (Date.now() > rec.expiresAtMs) {
+      res.status(410).json({ error: 'Share session expired.' });
+      return;
+    }
+    if (rec.status !== 'waiting-peer' && rec.receiverUid !== req.authUid) {
+      res.status(409).json({ error: 'Share session was already claimed by another receiver.' });
+      return;
+    }
+
+    rec.receiverUid = req.authUid!;
+    rec.receiverName = receiverName;
+    rec.status = decision === 'accept' ? 'accepted' : 'rejected';
+
+    if (decision === 'reject') {
+      try {
+        fs.rmSync(path.resolve(SHARE_TMP_DIR, rec.sessionId), { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+    }
+
+    res.json({ ok: true, status: rec.status, sessionId: rec.sessionId });
+  });
+
+  app.put(
+    '/api/share/online/file/:sessionId/:fileIndex/chunk/:chunkIndex',
+    chunkUploadLimiter,
+    requireFirebaseAuth,
+    express.raw({ type: '*/*', limit: '2mb' }),
+    (req: AuthenticatedRequest, res: Response) => {
+      const sessionId = String(req.params.sessionId || '').trim();
+      const fileIndex = Number(req.params.fileIndex);
+      const chunkIndex = Number(req.params.chunkIndex);
+      const rec = onlineShareSessions.get(sessionId);
+      if (!rec) {
+        res.status(404).json({ error: 'Share session not found.' });
+        return;
+      }
+      if (rec.senderUid !== req.authUid) {
+        res.status(403).json({ error: 'Only the sender can upload chunks for this session.' });
+        return;
+      }
+      if (rec.status === 'cancelled' || rec.status === 'rejected') {
+        res.status(410).json({ error: `Session ${rec.status}.` });
+        return;
+      }
+      const fileMeta = rec.files[fileIndex];
+      if (!fileMeta || !Number.isInteger(chunkIndex) || chunkIndex < 0) {
+        res.status(400).json({ error: 'Invalid file or chunk index.' });
+        return;
+      }
+      if (!Buffer.isBuffer(req.body) || req.body.length > 2 * 1024 * 1024) {
+        res.status(400).json({ error: 'Invalid chunk buffer.' });
+        return;
+      }
+      const sessionDir = path.resolve(SHARE_TMP_DIR, sessionId);
+      if (!fs.existsSync(sessionDir)) {
+        fs.mkdirSync(sessionDir, { recursive: true });
+      }
+      const partPath = path.join(sessionDir, `f${fileIndex}_c${chunkIndex}`);
+      fs.writeFileSync(partPath, req.body);
+      if (!fileMeta.uploadedChunks.includes(chunkIndex)) {
+        fileMeta.uploadedChunks.push(chunkIndex);
+      }
+      res.json({ ok: true, fileIndex, chunkIndex, bytes: req.body.length });
+    }
+  );
+
+  app.post('/api/share/online/file/:sessionId/:fileIndex/done', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const sessionId = String(req.params.sessionId || '').trim();
+    const fileIndex = Number(req.params.fileIndex);
+    const rec = onlineShareSessions.get(sessionId);
+    if (!rec) {
+      res.status(404).json({ error: 'Share session not found.' });
+      return;
+    }
+    if (rec.senderUid !== req.authUid) {
+      res.status(403).json({ error: 'Forbidden.' });
+      return;
+    }
+    const fileMeta = rec.files[fileIndex];
+    if (!fileMeta) {
+      res.status(400).json({ error: 'Invalid file index.' });
+      return;
+    }
+    const body = req.body || {};
+    if (typeof body.totalChunks === 'number' && Number.isInteger(body.totalChunks) && body.totalChunks >= 1) {
+      fileMeta.totalChunks = body.totalChunks;
+    }
+    if (typeof body.sha256 === 'string' && body.sha256.trim()) {
+      fileMeta.sha256 = body.sha256.trim();
+    }
+    fileMeta.uploadCompleted = true;
+    res.json({ ok: true, fileIndex, sha256: fileMeta.sha256, totalChunks: fileMeta.totalChunks });
+  });
+
+  app.get('/api/share/online/file/:sessionId/:fileIndex/chunk/:chunkIndex', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const sessionId = String(req.params.sessionId || '').trim();
+    const fileIndex = Number(req.params.fileIndex);
+    const chunkIndex = Number(req.params.chunkIndex);
+    const rec = onlineShareSessions.get(sessionId);
+    if (!rec) {
+      res.status(404).json({ error: 'Share session not found.' });
+      return;
+    }
+    if (rec.senderUid !== req.authUid && rec.receiverUid !== req.authUid) {
+      res.status(403).json({ error: 'Forbidden.' });
+      return;
+    }
+    const partPath = path.resolve(SHARE_TMP_DIR, sessionId, `f${fileIndex}_c${chunkIndex}`);
+    if (!fs.existsSync(partPath)) {
+      res.status(404).json({ error: 'Chunk not uploaded yet.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.send(fs.readFileSync(partPath));
+  });
+
+  app.get('/api/share/online/status/:sessionId', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    pruneOnlineShareSessions();
+    const sessionId = String(req.params.sessionId || '').trim();
+    const rec = onlineShareSessions.get(sessionId);
+    if (!rec) {
+      res.status(404).json({ status: 'expired', error: 'Share session not found or expired.' });
+      return;
+    }
+    if (rec.senderUid !== req.authUid && rec.receiverUid !== req.authUid && rec.status !== 'waiting-peer') {
+      res.status(403).json({ error: 'Forbidden.' });
+      return;
+    }
+    res.json({
+      ok: true,
+      sessionId: rec.sessionId,
+      status: rec.status,
+      receiverName: rec.receiverName,
+      expiresAtMs: rec.expiresAtMs,
+      files: rec.files.map((f) => ({
+        fileIndex: f.fileIndex,
+        totalChunks: f.totalChunks,
+        uploadedCount: f.uploadedChunks.length,
+        uploadCompleted: f.uploadCompleted,
+        sha256: f.sha256,
+      })),
+    });
+  });
+
+  app.post('/api/share/online/cancel', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId.trim() : '';
+    const rec = sessionId ? onlineShareSessions.get(sessionId) : undefined;
+    if (!rec) {
+      res.json({ ok: true, status: 'cancelled' });
+      return;
+    }
+    if (rec.senderUid !== req.authUid && rec.receiverUid !== req.authUid) {
+      res.status(403).json({ error: 'Forbidden.' });
+      return;
+    }
+    rec.status = 'cancelled';
+    if (onlineShareCodeIndex.get(rec.pairingCode) === rec.sessionId) {
+      onlineShareCodeIndex.delete(rec.pairingCode);
+    }
+    try {
+      fs.rmSync(path.resolve(SHARE_TMP_DIR, rec.sessionId), { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+    res.json({ ok: true, status: 'cancelled' });
   });
 
   const server = http.createServer(app);

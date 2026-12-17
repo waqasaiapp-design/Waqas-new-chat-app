@@ -8,16 +8,24 @@ import {
   NearbyPlatformCapabilities,
   NearbyPublicIdentity,
   NearbySettings,
+  NearbyTransferProgress,
   NearbyTransportMethod,
+  OfflinePairingInvite,
+  OfflinePairingPreview,
 } from '../types/nearby';
 import {
   BLE_CHUNK_SIZE,
   buildMediaTransferPackets,
+  decodeOfflinePairingInput,
   decodeOfflinePairingToken,
+  encodeCompactInviteToken,
   encodeOfflinePairingToken,
+  generatePairingCode,
   getApproxRangeForTransport,
   getTransportDisplayLabel,
   NearbyWirePacket,
+  normalizePairingCode,
+  OFFLINE_INVITE_TTL_MS,
   reassembleMediaPayload,
   sealNearbyText,
   unsealNearbyText,
@@ -29,6 +37,7 @@ import {
 } from './nearbyProtocol';
 import {
   appendNearbyHistory,
+  getNearbyMessageById,
   saveNearbyMessage,
   saveNearbyPeer,
   updateNearbyMessageStatus,
@@ -41,6 +50,7 @@ export interface WaqasNearbyNativeBridge {
     supportsWifiDirect?: boolean;
     supportsMultipeer?: boolean;
     supportsBleGatt?: boolean;
+    supportsLocalLanSignaling?: boolean;
   }>;
   checkPermissions(): Promise<{
     bluetooth: NearbyPermissionState;
@@ -70,6 +80,37 @@ export interface WaqasNearbyNativeBridge {
   sendPayload(options: { peerId: string; payload: string }): Promise<void>;
   disconnectPeer(options: { peerId: string }): Promise<void>;
   reconnectPeer(options: { peerId: string; identity: NearbyPublicIdentity }): Promise<void>;
+  createOfflineInvitation?(options: {
+    inviteId: string;
+    pairingCode: string;
+    hostIdentity: NearbyPublicIdentity;
+    offerSdp: RTCSessionDescriptionInit;
+    expiresAt: number;
+  }): Promise<{ ok: boolean; ip?: string; port?: number; localHostUrl?: string | null }>;
+  resolveOfflineInvitation?(options: {
+    pairingCode?: string;
+    inviteId?: string;
+    hostHint?: string;
+  }): Promise<{
+    ok: boolean;
+    inviteId: string;
+    pairingCode: string;
+    expiresAt: number;
+    hostIdentity: NearbyPublicIdentity;
+    offerSdp: RTCSessionDescriptionInit;
+    resolvedHostOrigin?: string;
+  }>;
+  submitOfflineAnswer?(options: {
+    pairingCode?: string;
+    inviteId?: string;
+    hostHint?: string;
+    peerIdentity: NearbyPublicIdentity;
+    answerSdp: RTCSessionDescriptionInit;
+  }): Promise<{ ok: boolean; status: string }>;
+  cancelOfflineInvitation?(options: {
+    inviteId?: string;
+    pairingCode?: string;
+  }): Promise<{ ok: boolean }>;
   addListener?(
     eventName: string,
     listener: (data: Record<string, unknown>) => void
@@ -108,6 +149,30 @@ interface IncomingTransferBuffer {
   header: Extract<NearbyWirePacket, { kind: 'media-start' }>;
   chunks: string[];
   receivedCount: number;
+  lastProgressEmitAt: number;
+}
+
+interface ActiveInviteController {
+  invite: OfflinePairingInvite;
+  offerSdp: RTCSessionDescriptionInit;
+  hostSecret?: string;
+  pollTimer?: number;
+  expiryTimer?: number;
+}
+
+interface BroadcastPairingMessage {
+  channel: 'waqas-nearby-pairing-v2';
+  type: 'resolve-request' | 'resolve-response' | 'accept-request' | 'accept-ack' | 'reject-request';
+  nonce: string;
+  inviteId?: string;
+  pairingCode?: string;
+  ok?: boolean;
+  error?: string;
+  hostIdentity?: NearbyPublicIdentity;
+  offerSdp?: RTCSessionDescriptionInit;
+  expiresAt?: number;
+  peerIdentity?: NearbyPublicIdentity;
+  answerSdp?: RTCSessionDescriptionInit;
 }
 
 export interface NearbyTransportEvents {
@@ -116,11 +181,18 @@ export interface NearbyTransportEvents {
   onMessageReceived?: (msg: NearbyMessage) => void;
   onMessageStatusChanged?: (
     messageId: string,
-    status: NearbyMessage['deliveryStatus']
+    status: NearbyMessage['deliveryStatus'],
+    errorReason?: string
   ) => void;
+  onTransferProgress?: (progress: NearbyTransferProgress) => void;
+  onInviteUpdated?: (invite: OfflinePairingInvite | null) => void;
   onStatusBanner?: (banner: { type: 'info' | 'error' | 'warn'; text: string }) => void;
   onCapabilitiesUpdated?: (caps: NearbyPlatformCapabilities) => void;
 }
+
+const PAIRING_BROADCAST_CHANNEL = 'waqas-nearby-pairing-v2';
+const HIGH_WATER_MARK = 256 * 1024;
+const LOW_WATER_MARK = 64 * 1024;
 
 function getNativeBridge(): WaqasNearbyNativeBridge | null {
   return (
@@ -206,7 +278,7 @@ export async function detectNearbyCapabilities(): Promise<NearbyPlatformCapabili
         platformLabel:
           info.platform === 'ios'
             ? 'Native iOS (Multipeer + CoreBluetooth)'
-            : 'Native Android (Nearby Connections + BLE + Wi-Fi Direct)',
+            : 'Native Android (Nearby Connections + Wi-Fi Direct + Local Hotspot)',
         supportsNativeNearbyConnections: Boolean(info.supportsNearbyConnections),
         supportsNativeWifiDirect: Boolean(info.supportsWifiDirect),
         supportsNativeMultipeer: Boolean(info.supportsMultipeer),
@@ -241,8 +313,8 @@ export async function detectNearbyCapabilities(): Promise<NearbyPlatformCapabili
   return {
     runtime: isChromium ? 'browser-chromium' : 'browser-standard',
     platformLabel: btAvailable
-      ? 'Web Browser (Web Bluetooth BLE Client + Offline Local WebRTC P2P)'
-      : 'Web Browser (Offline Local WebRTC P2P via Hotspot / Wi-Fi)',
+      ? 'Web Browser (Web Bluetooth BLE + Local Wi-Fi / Hotspot P2P)'
+      : 'Web Browser (Local Wi-Fi / Hotspot P2P)',
     supportsNativeNearbyConnections: false,
     supportsNativeWifiDirect: false,
     supportsNativeMultipeer: false,
@@ -281,6 +353,60 @@ function gatherLocalIceComplete(pc: RTCPeerConnection, timeoutMs = 2400): Promis
   });
 }
 
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = 3500
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+async function waitForDataChannelDrain(dc: RTCDataChannel): Promise<void> {
+  if (dc.readyState !== 'open') {
+    throw new Error('Offline connection closed during transfer.');
+  }
+  if (dc.bufferedAmount <= HIGH_WATER_MARK) return;
+
+  await new Promise<void>((resolve, reject) => {
+    dc.bufferedAmountLowThreshold = LOW_WATER_MARK;
+    let settled = false;
+    const cleanup = () => {
+      dc.removeEventListener('bufferedamountlow', onLow);
+      dc.removeEventListener('close', onClose);
+      window.clearTimeout(fallbackTimer);
+    };
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+    const onLow = () => finish();
+    const onClose = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error('Offline connection closed before finishing transfer.'));
+    };
+    const fallbackTimer = window.setTimeout(() => {
+      if (dc.bufferedAmount <= HIGH_WATER_MARK || dc.readyState !== 'open') {
+        finish();
+      } else {
+        // Yield once and check again
+        finish();
+      }
+    }, 300);
+    dc.addEventListener('bufferedamountlow', onLow);
+    dc.addEventListener('close', onClose);
+  });
+}
+
 export class NearbyTransportManager {
   private peersMap = new Map<string, NearbyPeer>();
   private webRtcSessions = new Map<string, WebRtcPeerSession>();
@@ -288,6 +414,8 @@ export class NearbyTransportManager {
   private bleSessions = new Map<string, BleGattSession>();
   private transferBuffers = new Map<string, IncomingTransferBuffer>();
   private bleTextBuffers = new Map<string, string>();
+  private seenMessageIds = new Set<string>();
+  private seenTransferIds = new Set<string>();
   private nativeListenersAttached = false;
   private nativeRemovers: Array<() => void> = [];
   private isScanning = false;
@@ -295,6 +423,9 @@ export class NearbyTransportManager {
   private events: NearbyTransportEvents = {};
   private myIdentity: NearbyPublicIdentity | null = null;
   private settings: NearbySettings | null = null;
+  private readyWaiters: Array<() => void> = [];
+  private activeInvite: ActiveInviteController | null = null;
+  private broadcastChannel: BroadcastChannel | null = null;
 
   configure(params: {
     identity: NearbyPublicIdentity;
@@ -304,6 +435,156 @@ export class NearbyTransportManager {
     this.myIdentity = params.identity;
     this.settings = params.settings;
     this.events = params.events;
+    this.initBroadcastChannel();
+
+    if (this.readyWaiters.length > 0) {
+      const waiters = [...this.readyWaiters];
+      this.readyWaiters = [];
+      waiters.forEach((resolve) => resolve());
+    }
+  }
+
+  private async waitUntilReady(timeoutMs = 7000): Promise<NearbyPublicIdentity> {
+    if (this.myIdentity) return this.myIdentity;
+    await new Promise<void>((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        this.readyWaiters = this.readyWaiters.filter((fn) => fn !== onReady);
+        reject(new Error('Device identity is still loading. Please try again in a moment.'));
+      }, timeoutMs);
+      const onReady = () => {
+        window.clearTimeout(timer);
+        resolve();
+      };
+      this.readyWaiters.push(onReady);
+    });
+    if (!this.myIdentity) {
+      throw new Error('Device identity is not initialized yet.');
+    }
+    return this.myIdentity;
+  }
+
+  private trackSeenId(set: Set<string>, id: string): boolean {
+    if (!id) return false;
+    if (set.has(id)) return true;
+    set.add(id);
+    if (set.size > 2000) {
+      const first = set.values().next().value;
+      if (first) set.delete(first);
+    }
+    return false;
+  }
+
+  private initBroadcastChannel() {
+    if (this.broadcastChannel || typeof BroadcastChannel === 'undefined') return;
+    try {
+      const ch = new BroadcastChannel(PAIRING_BROADCAST_CHANNEL);
+      ch.onmessage = async (ev: MessageEvent<BroadcastPairingMessage>) => {
+        const msg = ev.data;
+        if (!msg || msg.channel !== PAIRING_BROADCAST_CHANNEL) return;
+        const ctrl = this.activeInvite;
+        if (!ctrl) return;
+        const codeMatch =
+          msg.pairingCode && normalizePairingCode(msg.pairingCode) === ctrl.invite.pairingCode;
+        const idMatch = msg.inviteId && msg.inviteId === ctrl.invite.inviteId;
+        if (!codeMatch && !idMatch) return;
+
+        if (msg.type === 'resolve-request') {
+          if (ctrl.invite.status === 'cancelled') {
+            ch.postMessage({
+              channel: PAIRING_BROADCAST_CHANNEL,
+              type: 'resolve-response',
+              nonce: msg.nonce,
+              ok: false,
+              error: 'This invitation was cancelled by the host.',
+            } satisfies BroadcastPairingMessage);
+            return;
+          }
+          if (Date.now() > ctrl.invite.expiresAt || ctrl.invite.status === 'expired') {
+            this.markInviteExpired(ctrl.invite.inviteId);
+            ch.postMessage({
+              channel: PAIRING_BROADCAST_CHANNEL,
+              type: 'resolve-response',
+              nonce: msg.nonce,
+              ok: false,
+              error: 'This invitation has expired. Ask your friend to tap Refresh Code.',
+            } satisfies BroadcastPairingMessage);
+            return;
+          }
+          if (ctrl.invite.status === 'connected' || ctrl.invite.status === 'connecting') {
+            ch.postMessage({
+              channel: PAIRING_BROADCAST_CHANNEL,
+              type: 'resolve-response',
+              nonce: msg.nonce,
+              ok: false,
+              error: 'This pairing invitation has already been used.',
+            } satisfies BroadcastPairingMessage);
+            return;
+          }
+          if (this.myIdentity) {
+            ch.postMessage({
+              channel: PAIRING_BROADCAST_CHANNEL,
+              type: 'resolve-response',
+              nonce: msg.nonce,
+              ok: true,
+              inviteId: ctrl.invite.inviteId,
+              pairingCode: ctrl.invite.pairingCode,
+              hostIdentity: this.myIdentity,
+              offerSdp: ctrl.offerSdp,
+              expiresAt: ctrl.invite.expiresAt,
+            } satisfies BroadcastPairingMessage);
+          }
+          return;
+        }
+
+        if (msg.type === 'accept-request' && msg.peerIdentity && msg.answerSdp) {
+          if (
+            ctrl.invite.status !== 'waiting' ||
+            Date.now() > ctrl.invite.expiresAt
+          ) {
+            ch.postMessage({
+              channel: PAIRING_BROADCAST_CHANNEL,
+              type: 'accept-ack',
+              nonce: msg.nonce,
+              ok: false,
+              error: 'Invitation is no longer active.',
+            } satisfies BroadcastPairingMessage);
+            return;
+          }
+          try {
+            await this.handleAcceptedInvite(
+              ctrl.invite.inviteId,
+              msg.peerIdentity,
+              msg.answerSdp
+            );
+            ch.postMessage({
+              channel: PAIRING_BROADCAST_CHANNEL,
+              type: 'accept-ack',
+              nonce: msg.nonce,
+              ok: true,
+            } satisfies BroadcastPairingMessage);
+          } catch (err) {
+            ch.postMessage({
+              channel: PAIRING_BROADCAST_CHANNEL,
+              type: 'accept-ack',
+              nonce: msg.nonce,
+              ok: false,
+              error: err instanceof Error ? err.message : 'Failed to complete pairing.',
+            } satisfies BroadcastPairingMessage);
+          }
+          return;
+        }
+
+        if (msg.type === 'reject-request') {
+          this.events.onStatusBanner?.({
+            type: 'warn',
+            text: 'Nearby peer declined the pairing invitation.',
+          });
+        }
+      };
+      this.broadcastChannel = ch;
+    } catch {
+      // BroadcastChannel optional
+    }
   }
 
   seedStoredPeers(stored: NearbyPeer[]) {
@@ -337,8 +618,16 @@ export class NearbyTransportManager {
     return this.isScanning;
   }
 
+  getActiveInvite(): OfflinePairingInvite | null {
+    return this.activeInvite?.invite || null;
+  }
+
   private emitPeers() {
     this.events.onPeersUpdated?.(this.getPeers());
+  }
+
+  private emitActiveInvite() {
+    this.events.onInviteUpdated?.(this.activeInvite ? { ...this.activeInvite.invite } : null);
   }
 
   private async upsertPeer(peer: NearbyPeer) {
@@ -494,7 +783,33 @@ export class NearbyTransportManager {
       }
     });
 
-    this.nativeRemovers.push(r1.remove, r2.remove, r3.remove, r4.remove);
+    const r5 = await bridge.addListener('invitationAccepted', (data) => {
+      const inviteId = String(data.inviteId || '');
+      const peerIdentity = data.peerIdentity as unknown as NearbyPublicIdentity | undefined;
+      const answerSdp = data.answerSdp as unknown as RTCSessionDescriptionInit | undefined;
+      if (inviteId && peerIdentity?.peerId && answerSdp?.sdp) {
+        this.handleAcceptedInvite(inviteId, peerIdentity, answerSdp).catch(() => {});
+      }
+    });
+
+    const r6 = await bridge.addListener('invitationRejected', (data) => {
+      const inviteId = String(data.inviteId || '');
+      if (this.activeInvite?.invite.inviteId === inviteId) {
+        this.events.onStatusBanner?.({
+          type: 'warn',
+          text: 'Nearby device declined the invitation.',
+        });
+      }
+    });
+
+    this.nativeRemovers.push(
+      r1.remove,
+      r2.remove,
+      r3.remove,
+      r4.remove,
+      r5.remove,
+      r6.remove
+    );
   }
 
   async startScanning(): Promise<void> {
@@ -535,17 +850,16 @@ export class NearbyTransportManager {
       }
     }
 
-    // Standard Web / PWA browser: honest status (never generates fake nearby users!)
     const caps = await detectNearbyCapabilities();
     if (caps.supportsWebBluetooth) {
       this.events.onStatusBanner?.({
         type: 'info',
-        text: 'Scanner active in browser mode. Use "Scan BLE Device" for Web Bluetooth or "Pair via Offline QR / Hotspot" for direct Android ↔ iPhone local Wi-Fi P2P.',
+        text: 'Ready to connect. Tap "Invite Nearby Device" or "Join via QR / Code" to pair over local Wi-Fi or Hotspot.',
       });
     } else {
       this.events.onStatusBanner?.({
-        type: 'warn',
-        text: 'This browser does not expose native Bluetooth/Wi-Fi Direct radios. Use "Pair via Offline QR / Hotspot" for genuine zero-internet WebRTC P2P, or run the WAQAS CHAT Android/iOS native wrapper.',
+        type: 'info',
+        text: 'Use "Invite Nearby Device" or "Join via QR / Code" to pair directly on the same Wi-Fi or Mobile Hotspot.',
       });
     }
   }
@@ -564,7 +878,7 @@ export class NearbyTransportManager {
     if (!navBt.bluetooth?.requestDevice) {
       this.events.onStatusBanner?.({
         type: 'error',
-        text: 'Web Bluetooth is not supported in this browser (e.g. iOS Safari or Firefox). Use Offline QR / Local Hotspot P2P or the native iOS/Android app.',
+        text: 'Web Bluetooth is not supported in this browser. Use "Invite Nearby Device" / "Join via QR / Code" on Wi-Fi or Hotspot.',
       });
       return null;
     }
@@ -677,86 +991,543 @@ export class NearbyTransportManager {
       if (name === 'NotFoundError') {
         this.events.onStatusBanner?.({
           type: 'info',
-          text: 'No WAQAS NEARBY BLE advertisers selected. (Browsers only discover peripherals actively advertising WAQAS GATT UUID.)',
+          text: 'No WAQAS NEARBY Bluetooth devices selected.',
         });
       } else if (name === 'NotAllowedError' || name === 'SecurityError') {
         this.events.onStatusBanner?.({
           type: 'error',
-          text: 'Bluetooth permission was denied by the browser or OS. Allow Bluetooth access in site settings and retry.',
+          text: 'Bluetooth permission was denied. Allow Bluetooth access and retry.',
         });
       } else {
         this.events.onStatusBanner?.({
           type: 'error',
-          text:
-            err instanceof Error
-              ? err.message
-              : 'Web Bluetooth connection failed.',
+          text: err instanceof Error ? err.message : 'Web Bluetooth connection failed.',
         });
       }
       return null;
     }
   }
 
-  // Real Offline P2P WebRTC Offer (zero internet servers: iceServers: [])
-  async createOfflineOffer(): Promise<{ requestId: string; offerToken: string }> {
-    if (!this.myIdentity) {
-      throw new Error('Nearby identity is not initialized yet.');
+  // =========================================================================
+  // NEW SIMPLE ZERO-INTERNET QR & 6-8 DIGIT PAIRING SYSTEM (WN2 COMPACT)
+  // =========================================================================
+
+  /**
+   * Phone A — Invite Nearby Device:
+   * Generates a compact WN2 QR reference (< 240 bytes — never overflows QR limit)
+   * and an easy-to-read 8-digit pairing code backed by a local WebRTC offer session.
+   */
+  async createOfflineInvitation(): Promise<OfflinePairingInvite> {
+    const identity = await this.waitUntilReady();
+
+    // Cancel previous waiting invitation cleanly so old codes cannot be reused
+    if (this.activeInvite && this.activeInvite.invite.status === 'waiting') {
+      await this.cancelOfflineInvitation(this.activeInvite.invite.inviteId).catch(() => {});
     }
-    const requestId = `req_${Date.now()}_${crypto.randomUUID().slice(0, 6)}`;
+
+    const inviteId = `inv_${Date.now().toString(36)}_${crypto.randomUUID().slice(0, 6)}`;
+    const pairingCode = generatePairingCode(8);
+    const createdAt = Date.now();
+    const expiresAt = createdAt + OFFLINE_INVITE_TTL_MS;
+
     const pc = new RTCPeerConnection({ iceServers: [] });
     const dc = pc.createDataChannel('waqas-nearby', { ordered: true });
 
     const session: WebRtcPeerSession = {
-      peerId: `pending_${requestId}`,
-      requestId,
+      peerId: `pending_${inviteId}`,
+      requestId: inviteId,
       pc,
       dc,
       transport: 'webrtc-local-p2p',
     };
-    this.pendingOfferSessions.set(requestId, session);
+    this.pendingOfferSessions.set(inviteId, session);
     this.wireDataChannel(session, dc);
 
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
     await gatherLocalIceComplete(pc);
 
-    if (!pc.localDescription) {
-      throw new Error('Could not generate local WebRTC P2P session description.');
+    if (!pc.localDescription?.sdp) {
+      this.pendingOfferSessions.delete(inviteId);
+      pc.close();
+      throw new Error('Could not initialize local peer connection offer.');
     }
 
-    const offerToken = encodeOfflinePairingToken({
-      v: 1,
-      kind: 'offer',
-      requestId,
-      identity: this.myIdentity,
-      sdp: {
-        type: pc.localDescription.type,
-        sdp: pc.localDescription.sdp,
-      },
-      createdAt: Date.now(),
+    const offerSdp: RTCSessionDescriptionInit = {
+      type: pc.localDescription.type,
+      sdp: pc.localDescription.sdp,
+    };
+
+    let hostOrigin: string | undefined;
+    let hostSecret: string | undefined;
+    let lanRegistered = false;
+
+    // 1. Register on Android Native Local Hotspot Signaling + NSD if available
+    const bridge = getNativeBridge();
+    if (bridge?.createOfflineInvitation) {
+      try {
+        await this.attachNativeListeners();
+        const nativeRes = await bridge.createOfflineInvitation({
+          inviteId,
+          pairingCode,
+          hostIdentity: identity,
+          offerSdp,
+          expiresAt,
+        });
+        if (nativeRes.localHostUrl) {
+          hostOrigin = nativeRes.localHostUrl;
+        }
+        lanRegistered = true;
+      } catch {
+        // Continue to LAN server / BroadcastChannel
+      }
+    }
+
+    // 2. Register on Local Hotspot / Wi-Fi Node Server if reachable on current host (works offline on LAN!)
+    try {
+      const resp = await fetchWithTimeout(
+        '/api/nearby/invite',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            inviteId,
+            pairingCode,
+            hostIdentity: identity,
+            offerSdp,
+            expiresAt,
+          }),
+        },
+        2200
+      );
+      if (resp.ok) {
+        const json = (await resp.json()) as {
+          hostSecret?: string;
+          lanUrls?: string[];
+        };
+        hostSecret = json.hostSecret;
+        if (!hostOrigin && Array.isArray(json.lanUrls) && json.lanUrls.length > 0) {
+          hostOrigin = json.lanUrls[0];
+        }
+        lanRegistered = true;
+      }
+    } catch {
+      // Offline against remote origin or server unreachable; local BroadcastChannel still active
+    }
+
+    const compactQrPayload = encodeCompactInviteToken({
+      v: 2,
+      inviteId,
+      pairingCode,
+      hostName: identity.displayName || identity.deviceName,
+      hostOrigin,
+      expiresAt,
     });
 
-    return { requestId, offerToken };
+    const invite: OfflinePairingInvite = {
+      inviteId,
+      pairingCode,
+      compactQrPayload,
+      hostName: identity.displayName || identity.deviceName,
+      hostOrigin,
+      status: 'waiting',
+      createdAt,
+      expiresAt,
+    };
+
+    const controller: ActiveInviteController = {
+      invite,
+      offerSdp,
+      hostSecret,
+    };
+
+    controller.expiryTimer = window.setTimeout(() => {
+      this.markInviteExpired(inviteId);
+    }, OFFLINE_INVITE_TTL_MS + 250);
+
+    if (lanRegistered && hostSecret) {
+      controller.pollTimer = window.setInterval(() => {
+        this.pollLanInvite(inviteId).catch(() => {});
+      }, 1200);
+    }
+
+    this.activeInvite = controller;
+    this.emitActiveInvite();
+    return { ...invite };
   }
 
-  // Step 1 on Receiver: Parse Offer and show Accept/Reject approval card first
-  async receiveOfflineOfferToken(rawToken: string): Promise<NearbyConnectionRequest> {
-    const parsed = decodeOfflinePairingToken(rawToken);
-    if (parsed.kind !== 'offer') {
-      throw new Error('This token is an Answer token, not an Offer. Paste it in "Complete Pairing".');
+  private async pollLanInvite(inviteId: string): Promise<void> {
+    const ctrl = this.activeInvite;
+    if (!ctrl || ctrl.invite.inviteId !== inviteId || !ctrl.hostSecret) return;
+    if (ctrl.invite.status !== 'waiting') return;
+
+    const resp = await fetchWithTimeout(
+      `/api/nearby/invite/poll/${encodeURIComponent(inviteId)}?hostSecret=${encodeURIComponent(
+        ctrl.hostSecret
+      )}`,
+      { method: 'GET' },
+      2500
+    );
+    if (!resp.ok) return;
+    const data = (await resp.json()) as {
+      status?: string;
+      responderIdentity?: NearbyPublicIdentity;
+      answerSdp?: RTCSessionDescriptionInit;
+    };
+
+    if (data.status === 'expired') {
+      this.markInviteExpired(inviteId);
+      return;
     }
-    if (this.settings?.blockedPeerIds.includes(parsed.identity.peerId)) {
-      throw new Error(`Blocked peer @${parsed.identity.username} cannot connect.`);
+    if (data.status === 'cancelled') {
+      this.cleanupInviteTimers(ctrl);
+      ctrl.invite.status = 'cancelled';
+      this.emitActiveInvite();
+      return;
+    }
+    if (data.status === 'accepted' && data.responderIdentity && data.answerSdp) {
+      await this.handleAcceptedInvite(inviteId, data.responderIdentity, data.answerSdp);
+    }
+  }
+
+  private async handleAcceptedInvite(
+    inviteId: string,
+    responderIdentity: NearbyPublicIdentity,
+    answerSdp: RTCSessionDescriptionInit
+  ): Promise<NearbyPeer> {
+    const ctrl = this.activeInvite;
+    const session = this.pendingOfferSessions.get(inviteId);
+    if (!session) {
+      throw new Error('This invitation session has expired or was cancelled.');
+    }
+
+    if (ctrl && ctrl.invite.inviteId === inviteId) {
+      this.cleanupInviteTimers(ctrl);
+      ctrl.invite.status = 'connecting';
+      this.emitActiveInvite();
+    }
+
+    session.peerId = responderIdentity.peerId;
+    this.pendingOfferSessions.delete(inviteId);
+    this.webRtcSessions.set(responderIdentity.peerId, session);
+
+    session.pc.onconnectionstatechange = () => {
+      this.handleWebRtcStateChange(responderIdentity.peerId, session.pc.connectionState);
+    };
+
+    const peer: NearbyPeer = {
+      peerId: responderIdentity.peerId,
+      deviceName: responderIdentity.deviceName,
+      username: responderIdentity.username,
+      displayName: responderIdentity.displayName,
+      photoUrl: responderIdentity.photoUrl,
+      publicKeyJwk: responderIdentity.publicKeyJwk,
+      platform: responderIdentity.platform,
+      transport: 'webrtc-local-p2p',
+      transportStatusLabel: 'Connecting...',
+      state: 'connecting',
+      approxRangeLabel: '~30-50m Local Wi-Fi / Hotspot range',
+      discoveredAt: Date.now(),
+      lastSeenAt: Date.now(),
+      blocked: false,
+    };
+    await this.upsertPeer(peer);
+    await session.pc.setRemoteDescription(answerSdp);
+
+    if (this.activeInvite && this.activeInvite.invite.inviteId === inviteId) {
+      this.activeInvite.invite.connectedPeer = peer;
+      this.emitActiveInvite();
+    }
+    return peer;
+  }
+
+  private markInviteExpired(inviteId: string) {
+    const ctrl = this.activeInvite;
+    if (!ctrl || ctrl.invite.inviteId !== inviteId) return;
+    if (ctrl.invite.status === 'connected' || ctrl.invite.status === 'cancelled') return;
+    this.cleanupInviteTimers(ctrl);
+    ctrl.invite.status = 'expired';
+    ctrl.invite.errorMessage = 'Invitation expired. Tap Refresh Code to create a new one.';
+    const pending = this.pendingOfferSessions.get(inviteId);
+    if (pending) {
+      pending.dc?.close();
+      pending.pc.close();
+      this.pendingOfferSessions.delete(inviteId);
+    }
+    this.emitActiveInvite();
+  }
+
+  private cleanupInviteTimers(ctrl: ActiveInviteController) {
+    if (ctrl.pollTimer !== undefined) {
+      window.clearInterval(ctrl.pollTimer);
+      ctrl.pollTimer = undefined;
+    }
+    if (ctrl.expiryTimer !== undefined) {
+      window.clearTimeout(ctrl.expiryTimer);
+      ctrl.expiryTimer = undefined;
+    }
+  }
+
+  async cancelOfflineInvitation(inviteId?: string): Promise<void> {
+    const ctrl = this.activeInvite;
+    const targetId = inviteId || ctrl?.invite.inviteId;
+    if (!targetId) return;
+
+    if (ctrl && ctrl.invite.inviteId === targetId) {
+      this.cleanupInviteTimers(ctrl);
+      ctrl.invite.status = 'cancelled';
+      ctrl.invite.errorMessage = 'Invitation cancelled.';
+      this.emitActiveInvite();
+    }
+
+    const pending = this.pendingOfferSessions.get(targetId);
+    if (pending) {
+      pending.dc?.close();
+      pending.pc.close();
+      this.pendingOfferSessions.delete(targetId);
+    }
+
+    const bridge = getNativeBridge();
+    if (bridge?.cancelOfflineInvitation) {
+      await bridge
+        .cancelOfflineInvitation({
+          inviteId: targetId,
+          pairingCode: ctrl?.invite.pairingCode,
+        })
+        .catch(() => {});
+    }
+
+    await fetchWithTimeout(
+      '/api/nearby/invite/cancel',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          inviteId: targetId,
+          pairingCode: ctrl?.invite.pairingCode,
+          hostSecret: ctrl?.hostSecret,
+        }),
+      },
+      1800
+    ).catch(() => {});
+  }
+
+  /**
+   * Phone B — Resolve Scanned Compact QR (`WN2:...`) or 6–8 Digit Pairing Code
+   * Checks expiry, cancellation, invalid code, and blocked peer status cleanly.
+   */
+  async resolvePairingInput(rawInput: string): Promise<OfflinePairingPreview> {
+    await this.waitUntilReady();
+    const decoded = decodeOfflinePairingInput(rawInput);
+
+    // Handle direct legacy WNC1 offer if ever supplied programmatically
+    if (decoded.kind === 'legacy-wnc1') {
+      if (decoded.payload.kind !== 'offer') {
+        throw new Error('This code is not a host invitation.');
+      }
+      if (this.settings?.blockedPeerIds.includes(decoded.payload.identity.peerId)) {
+        throw new Error(`Blocked user @${decoded.payload.identity.username} cannot connect.`);
+      }
+      const peer: NearbyPeer = {
+        peerId: decoded.payload.identity.peerId,
+        deviceName: decoded.payload.identity.deviceName,
+        username: decoded.payload.identity.username,
+        displayName: decoded.payload.identity.displayName,
+        photoUrl: decoded.payload.identity.photoUrl,
+        publicKeyJwk: decoded.payload.identity.publicKeyJwk,
+        platform: decoded.payload.identity.platform,
+        transport: 'webrtc-local-p2p',
+        transportStatusLabel: 'Approval Required',
+        state: 'request-received',
+        approxRangeLabel: '~30-50m Local Wi-Fi / Hotspot range',
+        discoveredAt: Date.now(),
+        lastSeenAt: Date.now(),
+        blocked: false,
+      };
+      return {
+        inviteId: decoded.payload.requestId,
+        pairingCode: '00000000',
+        peer,
+        expiresAt: decoded.payload.createdAt + OFFLINE_INVITE_TTL_MS,
+        source: 'direct-offer',
+        offerSdp: decoded.payload.sdp,
+      };
+    }
+
+    const pairingCode =
+      decoded.kind === 'invite-v2' ? decoded.invite.pairingCode : decoded.code;
+    const inviteId = decoded.kind === 'invite-v2' ? decoded.invite.inviteId : '';
+    const hostHint = decoded.kind === 'invite-v2' ? decoded.invite.hostOrigin : undefined;
+
+    if (decoded.kind === 'invite-v2' && Date.now() > decoded.invite.expiresAt) {
+      throw new Error('This QR invitation has expired. Ask your friend to tap Refresh Code.');
+    }
+
+    let resolvedData: {
+      inviteId: string;
+      pairingCode: string;
+      expiresAt: number;
+      hostIdentity: NearbyPublicIdentity;
+      offerSdp: RTCSessionDescriptionInit;
+      source: OfflinePairingPreview['source'];
+      hostHint?: string;
+    } | null = null;
+    let lastSpecificError: string | null = null;
+
+    // 1. Try Native Android Local Hotspot / NSD Resolver
+    const bridge = getNativeBridge();
+    if (bridge?.resolveOfflineInvitation) {
+      try {
+        const res = await bridge.resolveOfflineInvitation({
+          pairingCode,
+          inviteId,
+          hostHint,
+        });
+        if (res?.ok && res.offerSdp?.sdp && res.hostIdentity?.peerId) {
+          resolvedData = {
+            inviteId: res.inviteId,
+            pairingCode: res.pairingCode,
+            expiresAt: res.expiresAt,
+            hostIdentity: res.hostIdentity,
+            offerSdp: res.offerSdp,
+            source: 'native-local',
+            hostHint: res.resolvedHostOrigin || hostHint,
+          };
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message) {
+          lastSpecificError = err.message;
+        }
+      }
+    }
+
+    // 2. Try Direct Host Origin (e.g. Android Local HTTP Host or LAN Node URL from QR)
+    if (!resolvedData && hostHint) {
+      try {
+        const isNativeHttpHost = !hostHint.endsWith(':3000') && !hostHint.endsWith(':5173');
+        const targetUrl = isNativeHttpHost
+          ? `${hostHint.replace(/\/$/, '')}/nearby-invite/${encodeURIComponent(
+              pairingCode || inviteId
+            )}`
+          : `${hostHint.replace(/\/$/, '')}/api/nearby/invite/resolve?code=${encodeURIComponent(
+              pairingCode
+            )}&inviteId=${encodeURIComponent(inviteId)}`;
+
+        const resp = await fetchWithTimeout(targetUrl, { method: 'GET' }, 3000);
+        const json = (await resp.json().catch(() => ({}))) as {
+          ok?: boolean;
+          error?: string;
+          inviteId?: string;
+          pairingCode?: string;
+          expiresAt?: number;
+          hostIdentity?: NearbyPublicIdentity;
+          offerSdp?: RTCSessionDescriptionInit;
+        };
+        if (resp.ok && json.offerSdp?.sdp && json.hostIdentity?.peerId) {
+          resolvedData = {
+            inviteId: json.inviteId || inviteId,
+            pairingCode: json.pairingCode || pairingCode,
+            expiresAt: json.expiresAt || Date.now() + OFFLINE_INVITE_TTL_MS,
+            hostIdentity: json.hostIdentity,
+            offerSdp: json.offerSdp,
+            source: 'lan-server',
+            hostHint,
+          };
+        } else if (json.error && (resp.status === 409 || resp.status === 410)) {
+          throw new Error(json.error);
+        } else if (json.error) {
+          lastSpecificError = json.error;
+        }
+      } catch (err) {
+        if (
+          err instanceof Error &&
+          /(expired|cancelled|already been used|declined)/i.test(err.message)
+        ) {
+          throw err;
+        }
+      }
+    }
+
+    // 3. Try Same-Origin LAN / Hotspot Express Endpoint (`/api/nearby/invite/resolve`)
+    if (!resolvedData) {
+      try {
+        const resp = await fetchWithTimeout(
+          `/api/nearby/invite/resolve?code=${encodeURIComponent(
+            pairingCode
+          )}&inviteId=${encodeURIComponent(inviteId)}`,
+          { method: 'GET' },
+          3000
+        );
+        const json = (await resp.json().catch(() => ({}))) as {
+          ok?: boolean;
+          error?: string;
+          inviteId?: string;
+          pairingCode?: string;
+          expiresAt?: number;
+          hostIdentity?: NearbyPublicIdentity;
+          offerSdp?: RTCSessionDescriptionInit;
+        };
+        if (resp.ok && json.offerSdp?.sdp && json.hostIdentity?.peerId) {
+          resolvedData = {
+            inviteId: json.inviteId || inviteId,
+            pairingCode: json.pairingCode || pairingCode,
+            expiresAt: json.expiresAt || Date.now() + OFFLINE_INVITE_TTL_MS,
+            hostIdentity: json.hostIdentity,
+            offerSdp: json.offerSdp,
+            source: 'lan-server',
+          };
+        } else if (json.error) {
+          if (resp.status === 404 || resp.status === 409 || resp.status === 410) {
+            lastSpecificError = json.error;
+          }
+        }
+      } catch {
+        // Same-origin local server unreachable (e.g., offline cloud PWA origin)
+      }
+    }
+
+    // 4. Try Local Same-Device BroadcastChannel (for multi-tab offline PWA / testing)
+    if (!resolvedData && typeof BroadcastChannel !== 'undefined') {
+      const bcResult = await this.resolveViaBroadcastChannel(pairingCode, inviteId);
+      if (bcResult.ok && bcResult.hostIdentity && bcResult.offerSdp) {
+        resolvedData = {
+          inviteId: bcResult.inviteId || inviteId,
+          pairingCode: bcResult.pairingCode || pairingCode,
+          expiresAt: bcResult.expiresAt || Date.now() + OFFLINE_INVITE_TTL_MS,
+          hostIdentity: bcResult.hostIdentity,
+          offerSdp: bcResult.offerSdp,
+          source: 'broadcast-channel',
+        };
+      } else if (bcResult.error) {
+        lastSpecificError = bcResult.error;
+      }
+    }
+
+    if (!resolvedData) {
+      throw new Error(
+        lastSpecificError ||
+          'Offer unavailable. Check the pairing code, ensure both phones share the same Wi-Fi or Hotspot, and ask your friend to tap Refresh Code.'
+      );
+    }
+
+    if (Date.now() > resolvedData.expiresAt) {
+      throw new Error('This invitation has expired. Ask your friend to tap Refresh Code.');
+    }
+
+    if (this.settings?.blockedPeerIds.includes(resolvedData.hostIdentity.peerId)) {
+      throw new Error(
+        `Blocked user @${resolvedData.hostIdentity.username} cannot connect.`
+      );
     }
 
     const peer: NearbyPeer = {
-      peerId: parsed.identity.peerId,
-      deviceName: parsed.identity.deviceName,
-      username: parsed.identity.username,
-      displayName: parsed.identity.displayName,
-      photoUrl: parsed.identity.photoUrl,
-      publicKeyJwk: parsed.identity.publicKeyJwk,
-      platform: parsed.identity.platform,
+      peerId: resolvedData.hostIdentity.peerId,
+      deviceName: resolvedData.hostIdentity.deviceName,
+      username: resolvedData.hostIdentity.username,
+      displayName: resolvedData.hostIdentity.displayName,
+      photoUrl: resolvedData.hostIdentity.photoUrl,
+      publicKeyJwk: resolvedData.hostIdentity.publicKeyJwk,
+      platform: resolvedData.hostIdentity.platform,
       transport: 'webrtc-local-p2p',
       transportStatusLabel: 'Approval Required',
       state: 'request-received',
@@ -767,40 +1538,75 @@ export class NearbyTransportManager {
     };
     await this.upsertPeer(peer);
 
-    const req: NearbyConnectionRequest = {
-      requestId: parsed.requestId,
+    return {
+      inviteId: resolvedData.inviteId,
+      pairingCode: resolvedData.pairingCode,
       peer,
-      direction: 'incoming',
-      transport: 'webrtc-local-p2p',
-      receivedAt: Date.now(),
-      pairingToken: rawToken.trim(),
+      expiresAt: resolvedData.expiresAt,
+      source: resolvedData.source,
+      hostHint: resolvedData.hostHint,
+      offerSdp: resolvedData.offerSdp,
     };
-    this.events.onIncomingRequest?.(req);
-    return req;
   }
 
-  // Step 2 on Receiver: User explicitly clicks Accept -> creates Answer token
-  async acceptOfflineOfferToken(rawToken: string): Promise<{
-    peer: NearbyPeer;
-    answerToken: string;
-  }> {
-    if (!this.myIdentity) {
-      throw new Error('Nearby identity is not initialized yet.');
+  private resolveViaBroadcastChannel(
+    pairingCode: string,
+    inviteId: string
+  ): Promise<BroadcastPairingMessage> {
+    return new Promise((resolve) => {
+      const ch = new BroadcastChannel(PAIRING_BROADCAST_CHANNEL);
+      const nonce = crypto.randomUUID();
+      let settled = false;
+      const timer = window.setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        ch.close();
+        resolve({ channel: PAIRING_BROADCAST_CHANNEL, type: 'resolve-response', nonce, ok: false });
+      }, 650);
+
+      ch.onmessage = (ev: MessageEvent<BroadcastPairingMessage>) => {
+        const msg = ev.data;
+        if (msg?.type === 'resolve-response' && msg.nonce === nonce) {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timer);
+          ch.close();
+          resolve(msg);
+        }
+      };
+
+      ch.postMessage({
+        channel: PAIRING_BROADCAST_CHANNEL,
+        type: 'resolve-request',
+        nonce,
+        pairingCode,
+        inviteId,
+      } satisfies BroadcastPairingMessage);
+    });
+  }
+
+  /**
+   * Phone B — Accept Connection after reviewing Host Device Name:
+   * Creates WebRTC Answer and delivers it back automatically to Phone A over local Wi-Fi/Hotspot.
+   */
+  async acceptPairingPreview(preview: OfflinePairingPreview): Promise<NearbyPeer> {
+    const identity = await this.waitUntilReady();
+    if (Date.now() > preview.expiresAt) {
+      throw new Error('This invitation has expired. Ask your friend for a fresh code.');
     }
-    const parsed = decodeOfflinePairingToken(rawToken);
-    if (parsed.kind !== 'offer') {
-      throw new Error('Expected an Offer token.');
+    if (!preview.offerSdp?.sdp) {
+      throw new Error('Offer details missing. Please scan or enter the pairing code again.');
     }
 
     const pc = new RTCPeerConnection({ iceServers: [] });
     const session: WebRtcPeerSession = {
-      peerId: parsed.identity.peerId,
-      requestId: parsed.requestId,
+      peerId: preview.peer.peerId,
+      requestId: preview.inviteId,
       pc,
       dc: null,
       transport: 'webrtc-local-p2p',
     };
-    this.webRtcSessions.set(parsed.identity.peerId, session);
+    this.webRtcSessions.set(preview.peer.peerId, session);
 
     pc.ondatachannel = (ev) => {
       session.dc = ev.channel;
@@ -808,33 +1614,115 @@ export class NearbyTransportManager {
     };
 
     pc.onconnectionstatechange = () => {
-      this.handleWebRtcStateChange(parsed.identity.peerId, pc.connectionState);
+      this.handleWebRtcStateChange(preview.peer.peerId, pc.connectionState);
     };
 
-    await pc.setRemoteDescription(parsed.sdp);
+    await pc.setRemoteDescription(preview.offerSdp);
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
     await gatherLocalIceComplete(pc);
 
-    if (!pc.localDescription) {
-      throw new Error('Failed to create local WebRTC answer.');
+    if (!pc.localDescription?.sdp) {
+      this.webRtcSessions.delete(preview.peer.peerId);
+      pc.close();
+      throw new Error('Failed to create local peer answer.');
+    }
+
+    const answerSdp: RTCSessionDescriptionInit = {
+      type: pc.localDescription.type,
+      sdp: pc.localDescription.sdp,
+    };
+
+    // Deliver Answer back over the resolved local channel
+    if (preview.source === 'native-local') {
+      const bridge = getNativeBridge();
+      if (!bridge?.submitOfflineAnswer) {
+        throw new Error('Native local pairing bridge unavailable.');
+      }
+      await bridge.submitOfflineAnswer({
+        pairingCode: preview.pairingCode,
+        inviteId: preview.inviteId,
+        hostHint: preview.hostHint,
+        peerIdentity: identity,
+        answerSdp,
+      });
+    } else if (preview.source === 'lan-server') {
+      const hostHint = preview.hostHint;
+      const isNativeHttpHost =
+        Boolean(hostHint) && !hostHint!.endsWith(':3000') && !hostHint!.endsWith(':5173');
+      const acceptUrl = isNativeHttpHost
+        ? `${hostHint!.replace(/\/$/, '')}/nearby-invite/${encodeURIComponent(
+            preview.pairingCode || preview.inviteId
+          )}/accept`
+        : hostHint
+          ? `${hostHint.replace(/\/$/, '')}/api/nearby/invite/accept`
+          : '/api/nearby/invite/accept';
+
+      const resp = await fetchWithTimeout(
+        acceptUrl,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            inviteId: preview.inviteId,
+            pairingCode: preview.pairingCode,
+            peerIdentity: identity,
+            answerSdp,
+          }),
+        },
+        3500
+      );
+      if (!resp.ok) {
+        const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errJson.error || 'Could not deliver connection approval to host.');
+      }
+    } else if (preview.source === 'broadcast-channel') {
+      const ack = await new Promise<BroadcastPairingMessage>((resolve) => {
+        const ch = new BroadcastChannel(PAIRING_BROADCAST_CHANNEL);
+        const nonce = crypto.randomUUID();
+        let settled = false;
+        const timer = window.setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          ch.close();
+          resolve({
+            channel: PAIRING_BROADCAST_CHANNEL,
+            type: 'accept-ack',
+            nonce,
+            ok: false,
+            error: 'Host tab did not respond in time.',
+          });
+        }, 2500);
+        ch.onmessage = (ev: MessageEvent<BroadcastPairingMessage>) => {
+          const msg = ev.data;
+          if (msg?.type === 'accept-ack' && msg.nonce === nonce) {
+            if (settled) return;
+            settled = true;
+            window.clearTimeout(timer);
+            ch.close();
+            resolve(msg);
+          }
+        };
+        ch.postMessage({
+          channel: PAIRING_BROADCAST_CHANNEL,
+          type: 'accept-request',
+          nonce,
+          inviteId: preview.inviteId,
+          pairingCode: preview.pairingCode,
+          peerIdentity: identity,
+          answerSdp,
+        } satisfies BroadcastPairingMessage);
+      });
+      if (!ack.ok) {
+        throw new Error(ack.error || 'Host rejected or closed the invitation.');
+      }
     }
 
     const peer: NearbyPeer = {
-      peerId: parsed.identity.peerId,
-      deviceName: parsed.identity.deviceName,
-      username: parsed.identity.username,
-      displayName: parsed.identity.displayName,
-      photoUrl: parsed.identity.photoUrl,
-      publicKeyJwk: parsed.identity.publicKeyJwk,
-      platform: parsed.identity.platform,
-      transport: 'webrtc-local-p2p',
-      transportStatusLabel: 'Connecting...',
+      ...preview.peer,
       state: 'connecting',
-      approxRangeLabel: '~30-50m Local Wi-Fi / Hotspot range',
-      discoveredAt: Date.now(),
+      transportStatusLabel: 'Connecting...',
       lastSeenAt: Date.now(),
-      blocked: false,
     };
     await this.upsertPeer(peer);
     await appendNearbyHistory({
@@ -844,44 +1732,111 @@ export class NearbyTransportManager {
       username: peer.username,
       transport: 'webrtc-local-p2p',
       event: 'request-accepted',
-      note: 'Accepted incoming local P2P connection request',
+      note: 'Accepted offline pairing invitation',
       timestamp: Date.now(),
     });
 
-    const answerToken = encodeOfflinePairingToken({
-      v: 1,
-      kind: 'answer',
-      requestId: parsed.requestId,
-      identity: this.myIdentity,
-      sdp: {
-        type: pc.localDescription.type,
-        sdp: pc.localDescription.sdp,
-      },
-      createdAt: Date.now(),
-    });
-
-    return { peer, answerToken };
+    return peer;
   }
 
-  // Step 3 on Initiator: Apply Receiver's Answer token -> P2P DataChannel opens!
-  async completeOfflineAnswer(answerRawToken: string): Promise<NearbyPeer> {
-    const parsed = decodeOfflinePairingToken(answerRawToken);
-    if (parsed.kind !== 'answer') {
-      throw new Error('Expected an Answer token (WNC1:) from the peer device.');
+  async rejectPairingPreview(preview: OfflinePairingPreview): Promise<void> {
+    if (preview.source === 'lan-server') {
+      await fetchWithTimeout(
+        preview.hostHint
+          ? `${preview.hostHint.replace(/\/$/, '')}/api/nearby/invite/reject`
+          : '/api/nearby/invite/reject',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            inviteId: preview.inviteId,
+            pairingCode: preview.pairingCode,
+          }),
+        },
+        2000
+      ).catch(() => {});
+    } else if (preview.source === 'broadcast-channel' && typeof BroadcastChannel !== 'undefined') {
+      const ch = new BroadcastChannel(PAIRING_BROADCAST_CHANNEL);
+      ch.postMessage({
+        channel: PAIRING_BROADCAST_CHANNEL,
+        type: 'reject-request',
+        nonce: crypto.randomUUID(),
+        inviteId: preview.inviteId,
+        pairingCode: preview.pairingCode,
+      } satisfies BroadcastPairingMessage);
+      ch.close();
     }
-    const session = this.pendingOfferSessions.get(parsed.requestId);
-    if (!session) {
-      throw new Error('No matching pending Offer session found for this Answer. Create a new Offer and retry.');
-    }
+    await this.upsertPeer({
+      ...preview.peer,
+      state: 'rejected',
+      transportStatusLabel: 'Rejected',
+    });
+  }
 
-    session.peerId = parsed.identity.peerId;
-    this.pendingOfferSessions.delete(parsed.requestId);
-    this.webRtcSessions.set(parsed.identity.peerId, session);
-
-    session.pc.onconnectionstatechange = () => {
-      this.handleWebRtcStateChange(parsed.identity.peerId, session.pc.connectionState);
+  // Legacy offer/answer fallback retained internally for backwards compatibility tests
+  async createOfflineOffer(): Promise<{ requestId: string; offerToken: string }> {
+    const identity = await this.waitUntilReady();
+    const requestId = `req_${Date.now()}_${crypto.randomUUID().slice(0, 6)}`;
+    const pc = new RTCPeerConnection({ iceServers: [] });
+    const dc = pc.createDataChannel('waqas-nearby', { ordered: true });
+    const session: WebRtcPeerSession = {
+      peerId: `pending_${requestId}`,
+      requestId,
+      pc,
+      dc,
+      transport: 'webrtc-local-p2p',
     };
+    this.pendingOfferSessions.set(requestId, session);
+    this.wireDataChannel(session, dc);
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await gatherLocalIceComplete(pc);
+    if (!pc.localDescription) {
+      throw new Error('Could not generate local WebRTC P2P session description.');
+    }
+    const offerToken = encodeOfflinePairingToken({
+      v: 1,
+      kind: 'offer',
+      requestId,
+      identity,
+      sdp: { type: pc.localDescription.type, sdp: pc.localDescription.sdp },
+      createdAt: Date.now(),
+    });
+    return { requestId, offerToken };
+  }
 
+  async acceptOfflineOfferToken(rawToken: string): Promise<{
+    peer: NearbyPeer;
+    answerToken: string;
+  }> {
+    const identity = await this.waitUntilReady();
+    const parsed = decodeOfflinePairingToken(rawToken);
+    if (parsed.kind !== 'offer') {
+      throw new Error('Expected an Offer token.');
+    }
+    const pc = new RTCPeerConnection({ iceServers: [] });
+    const session: WebRtcPeerSession = {
+      peerId: parsed.identity.peerId,
+      requestId: parsed.requestId,
+      pc,
+      dc: null,
+      transport: 'webrtc-local-p2p',
+    };
+    this.webRtcSessions.set(parsed.identity.peerId, session);
+    pc.ondatachannel = (ev) => {
+      session.dc = ev.channel;
+      this.wireDataChannel(session, ev.channel);
+    };
+    pc.onconnectionstatechange = () => {
+      this.handleWebRtcStateChange(parsed.identity.peerId, pc.connectionState);
+    };
+    await pc.setRemoteDescription(parsed.sdp);
+    const answer = await pc.createAnswer();
+    await pc.setLocalDescription(answer);
+    await gatherLocalIceComplete(pc);
+    if (!pc.localDescription) {
+      throw new Error('Failed to create local WebRTC answer.');
+    }
     const peer: NearbyPeer = {
       peerId: parsed.identity.peerId,
       deviceName: parsed.identity.deviceName,
@@ -899,33 +1854,52 @@ export class NearbyTransportManager {
       blocked: false,
     };
     await this.upsertPeer(peer);
-    await session.pc.setRemoteDescription(parsed.sdp);
-    return peer;
+    const answerToken = encodeOfflinePairingToken({
+      v: 1,
+      kind: 'answer',
+      requestId: parsed.requestId,
+      identity,
+      sdp: { type: pc.localDescription.type, sdp: pc.localDescription.sdp },
+      createdAt: Date.now(),
+    });
+    return { peer, answerToken };
   }
 
   private wireDataChannel(session: WebRtcPeerSession, dc: RTCDataChannel) {
     dc.onopen = async () => {
       const peerId = session.peerId;
       const existing = this.peersMap.get(peerId);
-      if (existing) {
-        await this.upsertPeer({
-          ...existing,
-          state: 'connected',
-          transportStatusLabel: 'Local P2P Connected',
-          lastSeenAt: Date.now(),
-          lastConnectedAt: Date.now(),
-        });
+      const updatedPeer: NearbyPeer | undefined = existing
+        ? {
+            ...existing,
+            state: 'connected',
+            transportStatusLabel: 'Local P2P Connected',
+            lastSeenAt: Date.now(),
+            lastConnectedAt: Date.now(),
+          }
+        : undefined;
+
+      if (updatedPeer) {
+        await this.upsertPeer(updatedPeer);
         await appendNearbyHistory({
           id: `hist_${Date.now()}_${peerId}`,
           peerId,
-          deviceName: existing.deviceName,
-          username: existing.username,
+          deviceName: updatedPeer.deviceName,
+          username: updatedPeer.username,
           transport: 'webrtc-local-p2p',
           event: 'connected',
-          note: 'Local P2P Connected (Offline WebRTC DataChannel)',
+          note: 'Local P2P Connected (Zero-Internet Wi-Fi/Hotspot)',
           timestamp: Date.now(),
         });
       }
+
+      if (this.activeInvite && this.activeInvite.invite.inviteId === session.requestId) {
+        this.cleanupInviteTimers(this.activeInvite);
+        this.activeInvite.invite.status = 'connected';
+        if (updatedPeer) this.activeInvite.invite.connectedPeer = updatedPeer;
+        this.emitActiveInvite();
+      }
+
       if (this.myIdentity) {
         dc.send(
           JSON.stringify({
@@ -1063,16 +2037,6 @@ export class NearbyTransportManager {
           state: 'rejected',
           transportStatusLabel: 'Rejected',
         });
-        await appendNearbyHistory({
-          id: `hist_${Date.now()}_${request.peer.peerId}`,
-          peerId: request.peer.peerId,
-          deviceName: request.peer.deviceName,
-          username: request.peer.username,
-          transport: request.transport,
-          event: 'request-rejected',
-          note: 'Rejected offline pairing request',
-          timestamp: Date.now(),
-        });
       }
     }
     return {};
@@ -1124,10 +2088,10 @@ export class NearbyTransportManager {
     });
   }
 
-  async reconnectPeer(peerId: string): Promise<void> {
-    if (!this.myIdentity) return;
+  async reconnectPeer(peerId: string): Promise<{ needsPairing: boolean }> {
+    if (!this.myIdentity) return { needsPairing: true };
     const peer = this.peersMap.get(peerId);
-    if (!peer) return;
+    if (!peer) return { needsPairing: true };
 
     await this.upsertPeer({
       ...peer,
@@ -1138,23 +2102,31 @@ export class NearbyTransportManager {
     const bridge = getNativeBridge();
     if (bridge && peer.transport !== 'webrtc-local-p2p' && peer.transport !== 'web-bluetooth') {
       await bridge.reconnectPeer({ peerId, identity: this.myIdentity });
-      return;
+      return { needsPairing: false };
     }
 
     if (peer.transport === 'web-bluetooth') {
       await this.scanWebBluetoothDevice();
-      return;
+      return { needsPairing: false };
     }
 
-    this.events.onStatusBanner?.({
-      type: 'info',
-      text: 'WebRTC offline peers require a fresh local Offer/Answer QR scan to re-establish direct DataChannel after closing.',
-    });
+    const existingSession = this.webRtcSessions.get(peerId);
+    if (existingSession?.dc && existingSession.dc.readyState === 'open') {
+      await this.upsertPeer({
+        ...peer,
+        state: 'connected',
+        transportStatusLabel: 'Local P2P Connected',
+        lastConnectedAt: Date.now(),
+      });
+      return { needsPairing: false };
+    }
+
     await this.upsertPeer({
       ...peer,
       state: 'disconnected',
       transportStatusLabel: 'Disconnected',
     });
+    return { needsPairing: true };
   }
 
   private async sendRawPacket(peerId: string, packet: NearbyWirePacket): Promise<boolean> {
@@ -1174,6 +2146,7 @@ export class NearbyTransportManager {
 
     const rtc = this.webRtcSessions.get(peerId);
     if (rtc?.dc && rtc.dc.readyState === 'open') {
+      await waitForDataChannelDrain(rtc.dc);
       rtc.dc.send(serialized);
       return true;
     }
@@ -1181,7 +2154,6 @@ export class NearbyTransportManager {
     const ble = this.bleSessions.get(peerId);
     if (ble) {
       const encoded = new TextEncoder().encode(`${serialized}\n`);
-      // Write in small BLE GATT MTU slices
       for (let i = 0; i < encoded.length; i += 180) {
         const slice = encoded.slice(i, i + 180);
         await ble.txChar.writeValue(slice);
@@ -1198,12 +2170,12 @@ export class NearbyTransportManager {
     text: string;
     groupName?: string;
     groupMemberIds?: string[];
+    existingMessageId?: string;
   }): Promise<NearbyMessage> {
-    if (!this.myIdentity) {
-      throw new Error('Nearby identity not ready.');
-    }
+    const identity = await this.waitUntilReady();
 
-    const messageId = `nmsg_${Date.now()}_${crypto.randomUUID().slice(0, 6)}`;
+    const messageId =
+      params.existingMessageId || `nmsg_${Date.now()}_${crypto.randomUUID().slice(0, 6)}`;
     const now = Date.now();
     const firstPeer = this.peersMap.get(params.targetPeerIds[0]);
     const transportUsed: NearbyTransportMethod =
@@ -1212,8 +2184,8 @@ export class NearbyTransportManager {
     const localMsg: NearbyMessage = {
       id: messageId,
       conversationId: params.conversationId,
-      senderId: this.myIdentity.peerId,
-      senderName: this.myIdentity.displayName,
+      senderId: identity.peerId,
+      senderName: identity.displayName,
       type: 'text',
       text: params.text,
       isEncrypted: Boolean(firstPeer?.publicKeyJwk),
@@ -1223,6 +2195,35 @@ export class NearbyTransportManager {
     };
     await saveNearbyMessage(localMsg);
 
+    const ok = await this.transmitTextPackets({
+      messageId,
+      targetPeerIds: params.targetPeerIds,
+      conversationId: params.conversationId,
+      text: params.text,
+      timestamp: now,
+      groupName: params.groupName,
+      groupMemberIds: params.groupMemberIds,
+    });
+
+    const finalStatus: NearbyMessage['deliveryStatus'] = ok ? 'sent' : 'failed';
+    const errorReason = ok ? undefined : 'Peer is disconnected. Reconnect and tap Retry.';
+    localMsg.deliveryStatus = finalStatus;
+    localMsg.errorReason = errorReason;
+    await updateNearbyMessageStatus(messageId, finalStatus, errorReason);
+    this.events.onMessageStatusChanged?.(messageId, finalStatus, errorReason);
+    return localMsg;
+  }
+
+  private async transmitTextPackets(params: {
+    messageId: string;
+    targetPeerIds: string[];
+    conversationId: string;
+    text: string;
+    timestamp: number;
+    groupName?: string;
+    groupMemberIds?: string[];
+  }): Promise<boolean> {
+    if (!this.myIdentity) return false;
     let sentCount = 0;
     for (const targetPeerId of params.targetPeerIds) {
       const peer = this.peersMap.get(targetPeerId);
@@ -1234,7 +2235,7 @@ export class NearbyTransportManager {
       );
       const ok = await this.sendRawPacket(targetPeerId, {
         kind: 'chat-message',
-        messageId,
+        messageId: params.messageId,
         conversationId: params.conversationId,
         groupName: params.groupName,
         groupMemberIds: params.groupMemberIds,
@@ -1246,17 +2247,11 @@ export class NearbyTransportManager {
         senderPublicKeyJwk: sealed.senderPublicKeyJwk,
         plaintextFallback: sealed.plaintextFallback,
         isEncrypted: sealed.isEncrypted,
-        timestamp: now,
-      });
+        timestamp: params.timestamp,
+      }).catch(() => false);
       if (ok) sentCount += 1;
     }
-
-    const finalStatus: NearbyMessage['deliveryStatus'] =
-      sentCount > 0 ? 'sent' : 'failed';
-    localMsg.deliveryStatus = finalStatus;
-    await updateNearbyMessageStatus(messageId, finalStatus);
-    this.events.onMessageStatusChanged?.(messageId, finalStatus);
-    return localMsg;
+    return sentCount > 0;
   }
 
   async sendMediaMessage(params: {
@@ -1271,12 +2266,12 @@ export class NearbyTransportManager {
     caption: string;
     groupName?: string;
     groupMemberIds?: string[];
+    existingMessageId?: string;
   }): Promise<NearbyMessage> {
-    if (!this.myIdentity) {
-      throw new Error('Nearby identity not ready.');
-    }
+    const identity = await this.waitUntilReady();
 
-    const messageId = `nmsg_${Date.now()}_${crypto.randomUUID().slice(0, 6)}`;
+    const messageId =
+      params.existingMessageId || `nmsg_${Date.now()}_${crypto.randomUUID().slice(0, 6)}`;
     const now = Date.now();
     const firstPeer = this.peersMap.get(params.targetPeerIds[0]);
     const transportUsed: NearbyTransportMethod =
@@ -1285,8 +2280,8 @@ export class NearbyTransportManager {
     const localMsg: NearbyMessage = {
       id: messageId,
       conversationId: params.conversationId,
-      senderId: this.myIdentity.peerId,
-      senderName: this.myIdentity.displayName,
+      senderId: identity.peerId,
+      senderName: identity.displayName,
       type: params.msgType,
       text: params.caption,
       isEncrypted: Boolean(firstPeer?.publicKeyJwk),
@@ -1301,17 +2296,62 @@ export class NearbyTransportManager {
     };
     await saveNearbyMessage(localMsg);
 
+    const ok = await this.transmitMediaPackets({
+      messageId,
+      targetPeerIds: params.targetPeerIds,
+      conversationId: params.conversationId,
+      msgType: params.msgType,
+      mediaName: params.mediaName,
+      mediaMime: params.mediaMime,
+      mediaSize: params.mediaSize,
+      mediaDataUrl: params.mediaDataUrl,
+      audioDuration: params.audioDuration,
+      caption: params.caption,
+      timestamp: now,
+      groupName: params.groupName,
+      groupMemberIds: params.groupMemberIds,
+    });
+
+    const finalStatus: NearbyMessage['deliveryStatus'] = ok ? 'sent' : 'failed';
+    const errorReason = ok
+      ? undefined
+      : 'Transfer failed or device disconnected. Tap Retry to resend.';
+    localMsg.deliveryStatus = finalStatus;
+    localMsg.errorReason = errorReason;
+    await updateNearbyMessageStatus(messageId, finalStatus, errorReason);
+    this.events.onMessageStatusChanged?.(messageId, finalStatus, errorReason);
+    return localMsg;
+  }
+
+  private async transmitMediaPackets(params: {
+    messageId: string;
+    targetPeerIds: string[];
+    conversationId: string;
+    msgType: Exclude<NearbyMessageType, 'text'>;
+    mediaName: string;
+    mediaMime: string;
+    mediaSize: number;
+    mediaDataUrl: string;
+    audioDuration?: number;
+    caption: string;
+    timestamp: number;
+    groupName?: string;
+    groupMemberIds?: string[];
+  }): Promise<boolean> {
+    if (!this.myIdentity) return false;
     let sentCount = 0;
+
     for (const targetPeerId of params.targetPeerIds) {
       const peer = this.peersMap.get(targetPeerId);
       if (!peer || peer.state !== 'connected') continue;
+      const transferId = `xfer_${Date.now()}_${crypto.randomUUID().slice(0, 6)}`;
       const chunkSize =
         peer.transport === 'ble-gatt' || peer.transport === 'web-bluetooth'
           ? BLE_CHUNK_SIZE
           : WEBRTC_CHUNK_SIZE;
       const packets = await buildMediaTransferPackets({
-        transferId: `xfer_${Date.now()}_${crypto.randomUUID().slice(0, 6)}`,
-        messageId,
+        transferId,
+        messageId: params.messageId,
         conversationId: params.conversationId,
         groupName: params.groupName,
         groupMemberIds: params.groupMemberIds,
@@ -1327,26 +2367,114 @@ export class NearbyTransportManager {
         myPeerId: this.myIdentity.peerId,
         peerPublicKeyJwk: peer.publicKeyJwk,
         chunkSize,
-        timestamp: now,
+        timestamp: params.timestamp,
       });
 
+      const chunkPackets = packets.length - 2;
       let allOk = true;
-      for (const pkt of packets) {
-        const ok = await this.sendRawPacket(targetPeerId, pkt);
+      for (let idx = 0; idx < packets.length; idx += 1) {
+        const pkt = packets[idx];
+        const ok = await this.sendRawPacket(targetPeerId, pkt).catch(() => false);
         if (!ok) {
           allOk = false;
+          this.events.onTransferProgress?.({
+            transferId,
+            messageId: params.messageId,
+            peerId: targetPeerId,
+            mediaName: params.mediaName,
+            msgType: params.msgType,
+            direction: 'send',
+            bytesTransferred: 0,
+            totalBytes: params.mediaSize,
+            percent: Math.round((idx / Math.max(1, packets.length)) * 100),
+            status: 'failed',
+            updatedAt: Date.now(),
+          });
           break;
         }
+        if (pkt.kind === 'media-chunk' && (pkt.chunkIndex % 4 === 0 || pkt.chunkIndex === chunkPackets - 1)) {
+          const ratio = (pkt.chunkIndex + 1) / Math.max(1, chunkPackets);
+          this.events.onTransferProgress?.({
+            transferId,
+            messageId: params.messageId,
+            peerId: targetPeerId,
+            mediaName: params.mediaName,
+            msgType: params.msgType,
+            direction: 'send',
+            bytesTransferred: Math.round(params.mediaSize * ratio),
+            totalBytes: params.mediaSize,
+            percent: Math.min(99, Math.round(ratio * 100)),
+            status: 'transferring',
+            updatedAt: Date.now(),
+          });
+        }
       }
-      if (allOk) sentCount += 1;
+
+      if (allOk) {
+        sentCount += 1;
+        this.events.onTransferProgress?.({
+          transferId,
+          messageId: params.messageId,
+          peerId: targetPeerId,
+          mediaName: params.mediaName,
+          msgType: params.msgType,
+          direction: 'send',
+          bytesTransferred: params.mediaSize,
+          totalBytes: params.mediaSize,
+          percent: 100,
+          status: 'completed',
+          updatedAt: Date.now(),
+        });
+      }
+    }
+    return sentCount > 0;
+  }
+
+  async retryFailedMessage(
+    messageId: string,
+    targetPeerIds: string[]
+  ): Promise<NearbyMessage | null> {
+    await this.waitUntilReady();
+    const existing = await getNearbyMessageById(messageId);
+    if (!existing) return null;
+
+    await updateNearbyMessageStatus(messageId, 'sending');
+    this.events.onMessageStatusChanged?.(messageId, 'sending');
+
+    let ok = false;
+    if (existing.type === 'text') {
+      ok = await this.transmitTextPackets({
+        messageId: existing.id,
+        targetPeerIds,
+        conversationId: existing.conversationId,
+        text: existing.text,
+        timestamp: existing.timestamp,
+      });
+    } else if (existing.mediaDataUrl) {
+      ok = await this.transmitMediaPackets({
+        messageId: existing.id,
+        targetPeerIds,
+        conversationId: existing.conversationId,
+        msgType: existing.type,
+        mediaName: existing.mediaName || 'attachment',
+        mediaMime: existing.mediaMime || 'application/octet-stream',
+        mediaSize: existing.mediaSize || existing.mediaDataUrl.length,
+        mediaDataUrl: existing.mediaDataUrl,
+        audioDuration: existing.audioDuration,
+        caption: existing.text,
+        timestamp: existing.timestamp,
+      });
     }
 
-    const finalStatus: NearbyMessage['deliveryStatus'] =
-      sentCount > 0 ? 'sent' : 'failed';
-    localMsg.deliveryStatus = finalStatus;
-    await updateNearbyMessageStatus(messageId, finalStatus);
-    this.events.onMessageStatusChanged?.(messageId, finalStatus);
-    return localMsg;
+    const nextStatus: NearbyMessage['deliveryStatus'] = ok ? 'sent' : 'failed';
+    const nextErr = ok ? undefined : 'Still unable to reach peer. Reconnect and try again.';
+    await updateNearbyMessageStatus(messageId, nextStatus, nextErr);
+    this.events.onMessageStatusChanged?.(messageId, nextStatus, nextErr);
+    return {
+      ...existing,
+      deliveryStatus: nextStatus,
+      errorReason: nextErr,
+    };
   }
 
   private async handleIncomingWirePacket(
@@ -1383,6 +2511,17 @@ export class NearbyTransportManager {
     }
 
     if (packet.kind === 'chat-message') {
+      if (this.trackSeenId(this.seenMessageIds, packet.messageId)) {
+        // Duplicate delivery; still ACK so sender doesn't stay stuck
+        await this.sendRawPacket(fromPeerId, {
+          kind: 'delivery-ack',
+          messageId: packet.messageId,
+          conversationId: packet.conversationId,
+          receivedAt: Date.now(),
+        }).catch(() => {});
+        return;
+      }
+
       const convId = packet.conversationId.startsWith('group:')
         ? packet.conversationId
         : `dm:${fromPeerId}`;
@@ -1417,10 +2556,30 @@ export class NearbyTransportManager {
     }
 
     if (packet.kind === 'media-start') {
+      if (
+        this.seenTransferIds.has(packet.transferId) ||
+        this.seenMessageIds.has(packet.messageId)
+      ) {
+        return;
+      }
       this.transferBuffers.set(packet.transferId, {
         header: packet,
         chunks: new Array<string>(packet.totalChunks).fill(''),
         receivedCount: 0,
+        lastProgressEmitAt: Date.now(),
+      });
+      this.events.onTransferProgress?.({
+        transferId: packet.transferId,
+        messageId: packet.messageId,
+        peerId: fromPeerId,
+        mediaName: packet.mediaName,
+        msgType: packet.msgType,
+        direction: 'receive',
+        bytesTransferred: 0,
+        totalBytes: packet.mediaSize,
+        percent: 0,
+        status: 'transferring',
+        updatedAt: Date.now(),
       });
       return;
     }
@@ -1431,6 +2590,27 @@ export class NearbyTransportManager {
       if (packet.chunkIndex >= 0 && packet.chunkIndex < buf.header.totalChunks) {
         if (!buf.chunks[packet.chunkIndex]) buf.receivedCount += 1;
         buf.chunks[packet.chunkIndex] = packet.data;
+        const now = Date.now();
+        if (
+          now - buf.lastProgressEmitAt >= 180 ||
+          buf.receivedCount === buf.header.totalChunks
+        ) {
+          buf.lastProgressEmitAt = now;
+          const ratio = buf.receivedCount / Math.max(1, buf.header.totalChunks);
+          this.events.onTransferProgress?.({
+            transferId: packet.transferId,
+            messageId: buf.header.messageId,
+            peerId: fromPeerId,
+            mediaName: buf.header.mediaName,
+            msgType: buf.header.msgType,
+            direction: 'receive',
+            bytesTransferred: Math.round(buf.header.mediaSize * ratio),
+            totalBytes: buf.header.mediaSize,
+            percent: Math.min(99, Math.round(ratio * 100)),
+            status: 'transferring',
+            updatedAt: now,
+          });
+        }
       }
       return;
     }
@@ -1439,6 +2619,12 @@ export class NearbyTransportManager {
       const buf = this.transferBuffers.get(packet.transferId);
       this.transferBuffers.delete(packet.transferId);
       if (!buf) return;
+      if (
+        this.trackSeenId(this.seenTransferIds, packet.transferId) ||
+        this.trackSeenId(this.seenMessageIds, buf.header.messageId)
+      ) {
+        return;
+      }
 
       const res = await reassembleMediaPayload(
         this.myIdentity.peerId,
@@ -1447,6 +2633,19 @@ export class NearbyTransportManager {
         buf.header.isEncrypted
       );
       if (!res.ok || !res.dataUrl) {
+        this.events.onTransferProgress?.({
+          transferId: packet.transferId,
+          messageId: buf.header.messageId,
+          peerId: fromPeerId,
+          mediaName: buf.header.mediaName,
+          msgType: buf.header.msgType,
+          direction: 'receive',
+          bytesTransferred: 0,
+          totalBytes: buf.header.mediaSize,
+          percent: 0,
+          status: 'failed',
+          updatedAt: Date.now(),
+        });
         this.events.onStatusBanner?.({
           type: 'error',
           text: res.error || 'Failed to verify offline media transfer.',
@@ -1487,6 +2686,19 @@ export class NearbyTransportManager {
         transportUsed: transport,
       };
       await saveNearbyMessage(msg);
+      this.events.onTransferProgress?.({
+        transferId: packet.transferId,
+        messageId: buf.header.messageId,
+        peerId: fromPeerId,
+        mediaName: buf.header.mediaName,
+        msgType: buf.header.msgType,
+        direction: 'receive',
+        bytesTransferred: buf.header.mediaSize,
+        totalBytes: buf.header.mediaSize,
+        percent: 100,
+        status: 'completed',
+        updatedAt: Date.now(),
+      });
       this.events.onMessageReceived?.(msg);
       await this.sendRawPacket(fromPeerId, {
         kind: 'delivery-ack',
@@ -1516,6 +2728,14 @@ export class NearbyTransportManager {
   }
 
   dispose() {
+    if (this.activeInvite) {
+      this.cleanupInviteTimers(this.activeInvite);
+      this.activeInvite = null;
+    }
+    if (this.broadcastChannel) {
+      this.broadcastChannel.close();
+      this.broadcastChannel = null;
+    }
     this.nativeRemovers.forEach((rm) => rm());
     this.nativeRemovers = [];
     this.nativeListenersAttached = false;

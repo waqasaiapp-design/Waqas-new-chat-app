@@ -230,7 +230,7 @@ export function formatAppError(
   // 2. Firebase Storage / Media upload errors
   if (errName === 'MediaStorageError' || errCode.startsWith('storage/')) {
     if (errCode === 'storage/unauthorized') {
-      return 'Firebase Storage permission denied: You can only upload or update your own profile photo (max 5 MB, image files only).';
+      return 'Firebase Storage permission denied: Signed-in account is required and only allowed media types/sizes may be uploaded.';
     }
     if (errCode === 'storage/canceled') {
       return 'Firebase Storage upload was canceled.';
