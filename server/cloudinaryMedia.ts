@@ -78,6 +78,11 @@ export function sniffMediaKind(filePath: string): 'image' | 'video' | 'other' {
   } catch {
     return 'other';
   }
+  return sniffMediaKindFromBuffer(head);
+}
+
+export function sniffMediaKindFromBuffer(buf: Buffer): 'image' | 'video' | 'other' {
+  const head = buf.subarray(0, 16);
   const hex = head.toString('hex');
   const ascii4 = head.subarray(4, 8).toString('latin1');
   if (hex.startsWith('ffd8ff') || hex.startsWith('89504e47') || head.subarray(0, 4).toString('latin1') === 'GIF8') {

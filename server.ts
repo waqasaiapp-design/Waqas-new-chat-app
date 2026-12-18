@@ -23,11 +23,13 @@ import {
   safeUnlink,
   sizeLimitMessage,
   sniffMediaKind,
+  sniffMediaKindFromBuffer,
   sweepExpiredStatusMedia,
   describeCloudinaryError,
   deleteStatusAssetByUrl,
   type UploadPurpose,
 } from './server/cloudinaryMedia';
+import * as b2 from './server/b2Storage';
 import path from 'path';
 import { getFirestore } from 'firebase-admin/firestore';
 import { sweepExpiredStatusDocs, type StatusStore } from './server/statusExpiry';
@@ -449,14 +451,31 @@ function pruneStaleChunkUploads(): void {
 
 // Permanent user media must never silently land on Railway's ephemeral disk. In production, uploads need
 // Cloudinary (CLOUDINARY_URL) or a mounted Railway Volume; otherwise they are refused with a clear message.
+const MEDIA_PROVIDER = b2.chooseProvider({
+  pref: process.env.MEDIA_STORAGE_PROVIDER,
+  b2: b2.B2_CONFIGURED,
+  cloudinary: CLOUDINARY_ENABLED,
+});
+const USE_B2 = MEDIA_PROVIDER === 'b2';
+// Media links saved in messages/statuses are signed and must stay valid across redeploys. Railway's disk is
+// temporary, so without MEDIA_HMAC_SECRET we derive a stable secret from the B2 application key instead of
+// the auto-generated on-disk key (which changes on every redeploy).
+const B2_URL_SECRET = rawMediaHmacSecret
+  ? MEDIA_HMAC_SECRET
+  : crypto.createHash('sha256').update(`waqas-b2-media-links:${process.env.B2_APPLICATION_KEY || ''}`).digest('hex');
+if (USE_B2 && !rawMediaHmacSecret) {
+  console.warn('[media] MEDIA_HMAC_SECRET is not set: B2 media links are signed with a key derived from B2_APPLICATION_KEY. Set MEDIA_HMAC_SECRET to a fixed value; rotating the B2 key would otherwise invalidate saved links.');
+}
+const USE_CLOUDINARY = MEDIA_PROVIDER === 'cloudinary';
+console.log(`[media] New uploads go to: ${MEDIA_PROVIDER}${CLOUDINARY_ENABLED && MEDIA_PROVIDER !== 'cloudinary' ? ' (existing Cloudinary media stays available)' : ''}`);
 const PERSISTENT_MEDIA_STORAGE_OK =
-  CLOUDINARY_ENABLED ||
+  MEDIA_PROVIDER !== 'local' ||
   process.env.NODE_ENV !== 'production' ||
   Boolean((process.env.RAILWAY_VOLUME_MOUNT_PATH || '').trim()) ||
   (process.env.ALLOW_EPHEMERAL_MEDIA_STORAGE || '').trim().toLowerCase() === 'true';
 if (!PERSISTENT_MEDIA_STORAGE_OK) {
   console.error(
-    '[media] Persistent media storage is NOT configured: set CLOUDINARY_URL (or mount a Railway Volume). Media uploads are disabled until then.'
+    '[media] Persistent media storage is NOT configured: set the B2_* variables or CLOUDINARY_URL (or mount a Railway Volume). Media uploads are disabled until then.'
   );
 }
 function requirePersistentMediaStorage(_req: Request, res: Response, next: NextFunction): void {
@@ -472,7 +491,7 @@ function requirePersistentMediaStorage(_req: Request, res: Response, next: NextF
 
 const storage = multer.diskStorage({
   destination: (req: AuthenticatedRequest, _file, cb) => {
-    if (CLOUDINARY_ENABLED) {
+    if (USE_CLOUDINARY) {
       cb(null, TMP_UPLOADS_DIR);
       return;
     }
@@ -541,6 +560,30 @@ const avatarUpload = multer({
     }
   },
 });
+
+// Backblaze B2 small-file path: held in memory (never on disk), capped well below one multipart part.
+const B2_SINGLE_REQUEST_MAX_BYTES = 8 * 1024 * 1024;
+const b2MemoryUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: B2_SINGLE_REQUEST_MAX_BYTES },
+  fileFilter: (req, file, cb) => {
+    const baseMime = (file.mimetype || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+    if (req.query.purpose === 'avatar') {
+      return AVATAR_MIME_TYPES.has(baseMime)
+        ? cb(null, true)
+        : cb(new Error(`Profile photos must be JPEG, PNG, WebP, or GIF images (received ${baseMime}).`));
+    }
+    if (req.query.purpose === 'status' && !/^(image|video)\//.test(baseMime)) {
+      return cb(new Error(`Status media must be a photo or video (received ${baseMime}).`));
+    }
+    return isAllowedChatMime(baseMime) ? cb(null, true) : cb(new Error(`Unsupported file type: ${baseMime}`));
+  },
+});
+
+function maxBytesForProvider(mime: string, purpose: UploadPurpose): number {
+  if (USE_B2) return purpose === 'avatar' ? 5 * 1024 * 1024 : b2.B2_MAX_UPLOAD_BYTES;
+  return maxBytesForMime(mime, purpose);
+}
 
 // In-memory login brute-force tracker (complementing Firebase Auth rate limiting)
 const loginAttemptMap = new Map<string, { count: number; lockedUntil: number }>();
@@ -647,6 +690,34 @@ if (!fs.existsSync(SHARE_TMP_DIR)) {
   fs.mkdirSync(SHARE_TMP_DIR, { recursive: true });
 }
 const SHARE_ONLINE_TTL_MS = 20 * 60 * 1000;
+// WAQAS SHARE online relay: chunks live in Backblaze B2 when it is the active provider (short-lived objects,
+// deleted when the session ends and swept hourly); otherwise they use the temporary disk as before.
+const SHARE_B2_PREFIX = `${b2.B2_ROOT_PREFIX}/share-relay/`;
+const shareKey = (sessionId: string, f: number, c: number) => `${SHARE_B2_PREFIX}${sessionId}/f${f}_c${c}`;
+async function shareChunkPut(sessionId: string, f: number, c: number, buf: Buffer): Promise<void> {
+  if (USE_B2) {
+    await b2.putObject(shareKey(sessionId, f, c), buf, 'application/octet-stream');
+    return;
+  }
+  const sessionDir = path.resolve(SHARE_TMP_DIR, sessionId);
+  fs.mkdirSync(sessionDir, { recursive: true });
+  fs.writeFileSync(path.join(sessionDir, `f${f}_c${c}`), buf);
+}
+async function shareChunkGet(sessionId: string, f: number, c: number): Promise<Buffer | null> {
+  if (USE_B2) return b2.getObjectBuffer(shareKey(sessionId, f, c));
+  const p = path.resolve(SHARE_TMP_DIR, sessionId, `f${f}_c${c}`);
+  return fs.existsSync(p) ? fs.readFileSync(p) : null;
+}
+function shareCleanup(sessionId: string): void {
+  try {
+    fs.rmSync(path.resolve(SHARE_TMP_DIR, sessionId), { recursive: true, force: true });
+  } catch {
+    // ignore
+  }
+  if (USE_B2) {
+    b2.deletePrefix(`${SHARE_B2_PREFIX}${sessionId}/`).catch((e) => b2.logB2Error('share cleanup', e));
+  }
+}
 
 interface OnlineShareFileMeta {
   fileIndex: number;
@@ -692,11 +763,7 @@ function pruneOnlineShareSessions(): void {
         if (onlineShareCodeIndex.get(rec.pairingCode) === id) {
           onlineShareCodeIndex.delete(rec.pairingCode);
         }
-        try {
-          fs.rmSync(path.resolve(SHARE_TMP_DIR, id), { recursive: true, force: true });
-        } catch {
-          // ignore
-        }
+        shareCleanup(id);
       }
     }
   }
@@ -771,7 +838,9 @@ async function startServer(): Promise<void> {
     standardHeaders: true,
     legacyHeaders: false,
     skip: (req) =>
-      req.path.startsWith('/media/upload/chunk/') || req.path.startsWith('/media/upload/status/'),
+      req.path.startsWith('/media/upload/chunk/') ||
+      req.path.startsWith('/media/upload/status/') ||
+      req.path.startsWith('/media/b2/upload/'),
   });
 
   const uploadLimiter = rateLimit({
@@ -797,7 +866,9 @@ async function startServer(): Promise<void> {
     res.json({
       ok: true,
       service: 'waqas-chat-server',
-      mediaStorage: CLOUDINARY_ENABLED ? 'cloudinary' : PERSISTENT_MEDIA_STORAGE_OK ? 'local' : 'unavailable',
+      mediaStorage: PERSISTENT_MEDIA_STORAGE_OK ? MEDIA_PROVIDER : 'unavailable',
+      b2Configured: b2.B2_CONFIGURED,
+      b2Missing: b2.B2_DIAGNOSIS.missing,
       firebaseConfigured: runtimeEnv.firebaseConfigured,
       hasTurn: runtimeEnv.turnStatus === 'configured',
       turnStatus: runtimeEnv.turnStatus,
@@ -941,7 +1012,7 @@ async function startServer(): Promise<void> {
     requirePersistentMediaStorage,
     (req: AuthenticatedRequest, res: Response) => {
       const isAvatar = req.query.purpose === 'avatar';
-      const middleware = isAvatar ? avatarUpload.single('file') : upload.single('file');
+      const middleware = USE_B2 ? b2MemoryUpload.single('file') : isAvatar ? avatarUpload.single('file') : upload.single('file');
       middleware(req, res, (err: unknown) => {
         if (err) {
           const rawMsg = err instanceof Error ? err.message : 'File upload failed.';
@@ -962,7 +1033,34 @@ async function startServer(): Promise<void> {
         const mime = (req.file.mimetype || 'application/octet-stream').split(';')[0].trim().toLowerCase();
         const original = req.file.originalname.slice(0, 255);
 
-        if (CLOUDINARY_ENABLED) {
+        if (USE_B2) {
+          const buf = req.file.buffer;
+          if (buf.length > maxBytesForProvider(mime, purpose)) {
+            res.status(400).json({ error: 'File exceeds the size limit.', source: 'storage' });
+            return;
+          }
+          if (/^(image|video)\//.test(mime) && sniffMediaKindFromBuffer(buf) !== mime.split('/')[0]) {
+            res.status(400).json({ error: 'File contents do not match its declared type.', source: 'storage' });
+            return;
+          }
+          const key = b2.buildObjectKey(req.authUid!, purpose, original);
+          b2.putObject(key, buf, mime, original)
+            .then(() => {
+              res.status(201).json({
+                mediaUrl: b2.buildMediaUrl(B2_URL_SECRET, key),
+                mediaName: original,
+                mediaSize: buf.length,
+                mediaMime: mime,
+                mediaStorage: 'b2',
+              });
+            })
+            .catch((e: unknown) => {
+              b2.logB2Error('upload', e);
+              res.status(502).json({ error: b2.describeB2Error(e), source: 'storage' });
+            });
+          return;
+        }
+        if (USE_CLOUDINARY) {
           const tmpPath = req.file.path;
           if (req.file.size > maxBytesForMime(mime, purpose)) {
             safeUnlink(tmpPath);
@@ -1049,7 +1147,7 @@ async function startServer(): Promise<void> {
         res.status(400).json({ error: 'Invalid file size.', source: 'storage' });
         return;
       }
-      if (CLOUDINARY_ENABLED && totalSize > maxBytesForMime(baseMime, initPurpose)) {
+      if (USE_CLOUDINARY && totalSize > maxBytesForMime(baseMime, initPurpose)) {
         res.status(400).json({ error: sizeLimitMessage(baseMime, initPurpose), source: 'storage' });
         return;
       }
@@ -1200,7 +1298,7 @@ async function startServer(): Promise<void> {
 
       const ext = path.extname(meta.filename).toLowerCase().replace(/[^a-z0-9.]/g, '');
       const finalFilename = `${Date.now()}-${crypto.randomUUID()}${ext}`;
-      const finalPath = path.resolve(CLOUDINARY_ENABLED ? TMP_UPLOADS_DIR : UPLOADS_DIR, finalFilename);
+      const finalPath = path.resolve(USE_CLOUDINARY ? TMP_UPLOADS_DIR : UPLOADS_DIR, finalFilename);
 
       try {
         await new Promise<void>((resolve, reject) => {
@@ -1235,9 +1333,9 @@ async function startServer(): Promise<void> {
           });
           return;
         }
-        if (!CLOUDINARY_ENABLED) fs.rmSync(sessionDir, { recursive: true, force: true });
+        if (!USE_CLOUDINARY) fs.rmSync(sessionDir, { recursive: true, force: true });
 
-        if (CLOUDINARY_ENABLED) {
+        if (USE_CLOUDINARY) {
           try {
             const wantsMedia = /^(image|video)\//.test(meta.mimeType);
             if (wantsMedia && sniffMediaKind(finalPath) !== meta.mimeType.split('/')[0]) {
@@ -1286,6 +1384,232 @@ async function startServer(): Promise<void> {
     }
   );
 
+  // =========================================================================
+  // Backblaze B2 (S3-compatible) — resumable multipart uploads.
+  // Browser -> this server (one part per request, held in memory only) -> B2 UploadPart.
+  // Nothing is written to Railway's disk, the bucket can stay private, and no B2 CORS setup is required.
+  // Session state lives in B2 (ListParts) plus a signed token, so uploads resume after restarts.
+  // =========================================================================
+  const B2_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+  const requireB2 = (_req: Request, res: Response, next: NextFunction): void => {
+    if (USE_B2) {
+      next();
+      return;
+    }
+    res.status(503).json({ error: 'Backblaze B2 storage is not enabled on the server.', source: 'storage' });
+  };
+  const loadB2Session = (req: AuthenticatedRequest, res: Response): b2.B2UploadSession | null => {
+    const sess = b2.decodeSession(B2_URL_SECRET, String(req.params.session || ''));
+    if (!sess) {
+      res.status(404).json({ error: 'Upload session not found or expired. Please start again.', source: 'storage' });
+      return null;
+    }
+    if (sess.uid !== req.authUid) {
+      res.status(403).json({ error: 'Forbidden upload session access.', source: 'storage' });
+      return null;
+    }
+    return sess;
+  };
+
+  app.post('/api/media/b2/upload/init', uploadLimiter, requireFirebaseAuth, requireB2, async (req: AuthenticatedRequest, res: Response) => {
+    const { filename, mimeType, totalSize } = req.body || {};
+    const purpose = parsePurpose(req.body?.purpose);
+    const name = typeof filename === 'string' && filename.trim() ? filename.trim().slice(0, 255) : 'attachment';
+    const mime =
+      typeof mimeType === 'string' && mimeType.trim() ? mimeType.split(';')[0].trim().toLowerCase() : 'application/octet-stream';
+    if (!isAllowedChatMime(mime) || (purpose === 'status' && !/^(image|video)\//.test(mime))) {
+      res.status(400).json({ error: `Unsupported file type: ${mime}`, source: 'storage' });
+      return;
+    }
+    if (typeof totalSize !== 'number' || !Number.isFinite(totalSize) || totalSize <= 0) {
+      res.status(400).json({ error: 'Invalid file size.', source: 'storage' });
+      return;
+    }
+    if (totalSize > maxBytesForProvider(mime, purpose)) {
+      const mb = Math.round(maxBytesForProvider(mime, purpose) / (1024 * 1024));
+      res.status(400).json({ error: `File exceeds the ${mb} MB limit.`, source: 'storage' });
+      return;
+    }
+    try {
+      const plan = b2.planParts(totalSize);
+      const key = b2.buildObjectKey(req.authUid!, purpose, name);
+      const uploadId = await b2.startMultipart(key, mime, name);
+      const session = b2.encodeSession(B2_URL_SECRET, {
+        key,
+        uploadId,
+        uid: req.authUid!,
+        mime,
+        name,
+        size: totalSize,
+        partSize: plan.partSize,
+        totalParts: plan.totalParts,
+        purpose,
+        exp: Date.now() + B2_SESSION_TTL_MS,
+      });
+      res.status(201).json({ uploadId: session, chunkSize: plan.partSize, totalChunks: plan.totalParts, maxBytes: b2.B2_MAX_UPLOAD_BYTES });
+    } catch (e) {
+      b2.logB2Error('init', e);
+      res.status(502).json({ error: b2.describeB2Error(e), source: 'storage' });
+    }
+  });
+
+  app.get('/api/media/b2/upload/status/:session', chunkUploadLimiter, requireFirebaseAuth, requireB2, async (req: AuthenticatedRequest, res: Response) => {
+    const sess = loadB2Session(req, res);
+    if (!sess) return;
+    try {
+      const parts = await b2.listUploadedParts(sess.key, sess.uploadId);
+      const receivedChunks = parts
+        .filter((p) => {
+          const expected = p.partNumber === sess.totalParts ? sess.size - sess.partSize * (sess.totalParts - 1) : sess.partSize;
+          return p.size === expected;
+        })
+        .map((p) => p.partNumber - 1);
+      res.json({ uploadId: String(req.params.session), totalChunks: sess.totalParts, totalSize: sess.size, chunkSize: sess.partSize, receivedChunks });
+    } catch (e) {
+      const status = (e as { name?: string }).name === 'NoSuchUpload' ? 404 : 502;
+      if (status === 502) b2.logB2Error('status', e);
+      res.status(status).json({ error: b2.describeB2Error(e), source: 'storage' });
+    }
+  });
+
+  app.put(
+    '/api/media/b2/upload/part/:session/:index',
+    chunkUploadLimiter,
+    requireFirebaseAuth,
+    requireB2,
+    express.raw({ type: '*/*', limit: `${Math.ceil(b2.B2_PART_BYTES * 4 / (1024 * 1024)) + 1}mb` }),
+    async (req: AuthenticatedRequest, res: Response) => {
+      const sess = loadB2Session(req, res);
+      if (!sess) return;
+      const idx = Number(req.params.index);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= sess.totalParts) {
+        res.status(400).json({ error: 'Invalid chunk index.', source: 'storage' });
+        return;
+      }
+      const expected = idx === sess.totalParts - 1 ? sess.size - sess.partSize * (sess.totalParts - 1) : sess.partSize;
+      if (!Buffer.isBuffer(req.body) || req.body.length !== expected) {
+        res.status(400).json({ error: `Chunk ${idx + 1} has the wrong size.`, source: 'storage' });
+        return;
+      }
+      if (idx === 0 && /^(image|video)\//.test(sess.mime) && sniffMediaKindFromBuffer(req.body) !== sess.mime.split('/')[0]) {
+        res.status(400).json({ error: 'File contents do not match its declared type.', source: 'storage' });
+        return;
+      }
+      try {
+        const etag = await b2.uploadPart(sess.key, sess.uploadId, idx + 1, req.body);
+        res.json({ ok: true, chunkIndex: idx, etag: Boolean(etag) });
+      } catch (e) {
+        b2.logB2Error('part', e);
+        res.status(502).json({ error: b2.describeB2Error(e), source: 'storage' });
+      }
+    }
+  );
+
+  app.post('/api/media/b2/upload/complete/:session', uploadLimiter, requireFirebaseAuth, requireB2, async (req: AuthenticatedRequest, res: Response) => {
+    const sess = loadB2Session(req, res);
+    if (!sess) return;
+    const result = {
+      mediaUrl: b2.buildMediaUrl(B2_URL_SECRET, sess.key),
+      mediaName: sess.name.slice(0, 255),
+      mediaSize: sess.size,
+      mediaMime: sess.mime,
+      mediaStorage: 'b2',
+    };
+    try {
+      const parts = await b2.listUploadedParts(sess.key, sess.uploadId);
+      const have = new Map(parts.map((p) => [p.partNumber, p]));
+      for (let n = 1; n <= sess.totalParts; n += 1) {
+        const expected = n === sess.totalParts ? sess.size - sess.partSize * (sess.totalParts - 1) : sess.partSize;
+        if (have.get(n)?.size !== expected) {
+          res.status(400).json({ error: `Missing chunk ${n} of ${sess.totalParts}.`, source: 'storage' });
+          return;
+        }
+      }
+      await b2.finishMultipart(sess.key, sess.uploadId, parts.map((p) => ({ partNumber: p.partNumber, etag: p.etag })));
+      res.status(201).json(result);
+    } catch (e) {
+      // A retried "complete" after a lost response finds the upload already finished.
+      if ((e as { name?: string }).name === 'NoSuchUpload') {
+        try {
+          const head = await b2.headObject(sess.key);
+          if (head && head.size === sess.size) {
+            res.status(201).json(result);
+            return;
+          }
+        } catch {
+          // fall through
+        }
+      }
+      b2.logB2Error('complete', e);
+      res.status(502).json({ error: b2.describeB2Error(e), source: 'storage' });
+    }
+  });
+
+  app.delete('/api/media/b2/upload/:session', requireFirebaseAuth, requireB2, async (req: AuthenticatedRequest, res: Response) => {
+    const sess = loadB2Session(req, res);
+    if (!sess) return;
+    try {
+      await b2.abortMultipart(sess.key, sess.uploadId);
+    } catch {
+      // already finished or aborted
+    }
+    res.json({ ok: true });
+  });
+
+  // Delivery: the URL saved in messages/statuses is signed by us; each view redirects to a short-lived B2 link
+  // (browsers then stream and seek video straight from B2).
+  app.get('/api/media/b2/:token', async (req: Request, res: Response) => {
+    if (!b2.B2_CONFIGURED) {
+      res.status(503).json({ error: 'Media storage is not available.' });
+      return;
+    }
+    const key = b2.parseMediaUrl(B2_URL_SECRET, req.originalUrl);
+    if (!key) {
+      res.status(403).json({ error: 'Invalid or missing media signature.' });
+      return;
+    }
+    try {
+      const url = await b2.signedDownloadUrl(key, { download: req.query.download === '1' });
+      res.setHeader('Cache-Control', 'private, max-age=600');
+      res.redirect(302, url);
+    } catch (e) {
+      b2.logB2Error('sign', e);
+      res.status(502).json({ error: 'Media is temporarily unavailable.' });
+    }
+  });
+
+  app.post('/api/media/b2/delete', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const key = b2.B2_CONFIGURED ? b2.parseMediaUrl(B2_URL_SECRET, String(req.body?.mediaUrl || '')) : null;
+    if (!key || !b2.canDeleteKey(key, req.authUid || '', req.body?.scope === 'status')) {
+      res.status(403).json({ error: 'You can only delete media you uploaded.' });
+      return;
+    }
+    try {
+      await b2.deleteObject(key);
+      res.json({ ok: true });
+    } catch (e) {
+      b2.logB2Error('delete', e);
+      res.status(502).json({ error: 'Failed to delete media.' });
+    }
+  });
+
+  app.post('/api/media/b2/copy', uploadLimiter, requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const key = b2.B2_CONFIGURED ? b2.parseMediaUrl(B2_URL_SECRET, String(req.body?.mediaUrl || '')) : null;
+    if (!key || b2.parseObjectKey(key)?.purpose !== 'chat') {
+      res.status(400).json({ error: 'Only chat media can be copied.' });
+      return;
+    }
+    try {
+      const head = await b2.headObject(key);
+      const destKey = b2.buildObjectKey(req.authUid!, 'chat', key.split('/').pop()!.slice(37));
+      await b2.copyObject(key, destKey);
+      res.status(201).json({ mediaUrl: b2.buildMediaUrl(B2_URL_SECRET, destKey), mediaSize: head?.size });
+    } catch (e) {
+      b2.logB2Error('copy', e);
+      res.status(502).json({ error: 'Failed to copy media.' });
+    }
+  });
+
   // Copy a chat asset into the caller's own folder so forwarded messages survive deletion of the original
   app.post('/api/media/cloudinary/copy', uploadLimiter, requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
     if (!CLOUDINARY_ENABLED) {
@@ -1320,11 +1644,12 @@ async function startServer(): Promise<void> {
   // Public, non-secret upload limits so clients can validate before uploading
   app.get('/api/media/limits', (_req, res) => {
     res.json({
-      storage: CLOUDINARY_ENABLED ? 'cloudinary' : PERSISTENT_MEDIA_STORAGE_OK ? 'local' : 'unavailable',
-      imageBytes: maxBytesForMime('image/jpeg', 'chat'),
-      videoBytes: maxBytesForMime('video/mp4', 'chat'),
-      fileBytes: maxBytesForMime('application/pdf', 'chat'),
-      avatarBytes: maxBytesForMime('image/jpeg', 'avatar'),
+      storage: PERSISTENT_MEDIA_STORAGE_OK ? MEDIA_PROVIDER : 'unavailable',
+      imageBytes: maxBytesForProvider('image/jpeg', 'chat'),
+      videoBytes: maxBytesForProvider('video/mp4', 'chat'),
+      fileBytes: maxBytesForProvider('application/pdf', 'chat'),
+      avatarBytes: maxBytesForProvider('image/jpeg', 'avatar'),
+      chunkBytes: USE_B2 ? b2.B2_PART_BYTES : CHUNK_SIZE_BYTES,
     });
   });
 
@@ -2183,8 +2508,7 @@ async function startServer(): Promise<void> {
       expiresAtMs,
     };
 
-    const sessionDir = path.resolve(SHARE_TMP_DIR, sessionId);
-    fs.mkdirSync(sessionDir, { recursive: true });
+    if (!USE_B2) fs.mkdirSync(path.resolve(SHARE_TMP_DIR, sessionId), { recursive: true });
     onlineShareSessions.set(sessionId, rec);
     onlineShareCodeIndex.set(pairingCode, sessionId);
 
@@ -2288,13 +2612,7 @@ async function startServer(): Promise<void> {
     rec.receiverName = receiverName;
     rec.status = decision === 'accept' ? 'accepted' : 'rejected';
 
-    if (decision === 'reject') {
-      try {
-        fs.rmSync(path.resolve(SHARE_TMP_DIR, rec.sessionId), { recursive: true, force: true });
-      } catch {
-        // ignore
-      }
-    }
+    if (decision === 'reject') shareCleanup(rec.sessionId);
 
     res.json({ ok: true, status: rec.status, sessionId: rec.sessionId });
   });
@@ -2304,7 +2622,7 @@ async function startServer(): Promise<void> {
     chunkUploadLimiter,
     requireFirebaseAuth,
     express.raw({ type: '*/*', limit: '2mb' }),
-    (req: AuthenticatedRequest, res: Response) => {
+    async (req: AuthenticatedRequest, res: Response) => {
       const sessionId = String(req.params.sessionId || '').trim();
       const fileIndex = Number(req.params.fileIndex);
       const chunkIndex = Number(req.params.chunkIndex);
@@ -2330,12 +2648,13 @@ async function startServer(): Promise<void> {
         res.status(400).json({ error: 'Invalid chunk buffer.' });
         return;
       }
-      const sessionDir = path.resolve(SHARE_TMP_DIR, sessionId);
-      if (!fs.existsSync(sessionDir)) {
-        fs.mkdirSync(sessionDir, { recursive: true });
+      try {
+        await shareChunkPut(sessionId, fileIndex, chunkIndex, req.body);
+      } catch (e) {
+        b2.logB2Error('share chunk', e);
+        res.status(502).json({ error: 'Could not store the chunk. Please retry.' });
+        return;
       }
-      const partPath = path.join(sessionDir, `f${fileIndex}_c${chunkIndex}`);
-      fs.writeFileSync(partPath, req.body);
       if (!fileMeta.uploadedChunks.includes(chunkIndex)) {
         fileMeta.uploadedChunks.push(chunkIndex);
       }
@@ -2371,7 +2690,7 @@ async function startServer(): Promise<void> {
     res.json({ ok: true, fileIndex, sha256: fileMeta.sha256, totalChunks: fileMeta.totalChunks });
   });
 
-  app.get('/api/share/online/file/:sessionId/:fileIndex/chunk/:chunkIndex', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+  app.get('/api/share/online/file/:sessionId/:fileIndex/chunk/:chunkIndex', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
     const sessionId = String(req.params.sessionId || '').trim();
     const fileIndex = Number(req.params.fileIndex);
     const chunkIndex = Number(req.params.chunkIndex);
@@ -2384,13 +2703,24 @@ async function startServer(): Promise<void> {
       res.status(403).json({ error: 'Forbidden.' });
       return;
     }
-    const partPath = path.resolve(SHARE_TMP_DIR, sessionId, `f${fileIndex}_c${chunkIndex}`);
-    if (!fs.existsSync(partPath)) {
+    if (!Number.isInteger(fileIndex) || !Number.isInteger(chunkIndex)) {
+      res.status(400).json({ error: 'Invalid file or chunk index.' });
+      return;
+    }
+    let chunk: Buffer | null = null;
+    try {
+      chunk = await shareChunkGet(sessionId, fileIndex, chunkIndex);
+    } catch (e) {
+      b2.logB2Error('share chunk read', e);
+      res.status(502).json({ error: 'Could not read the chunk. Please retry.' });
+      return;
+    }
+    if (!chunk) {
       res.status(404).json({ error: 'Chunk not uploaded yet.' });
       return;
     }
     res.setHeader('Content-Type', 'application/octet-stream');
-    res.send(fs.readFileSync(partPath));
+    res.send(chunk);
   });
 
   app.get('/api/share/online/status/:sessionId', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
@@ -2436,11 +2766,7 @@ async function startServer(): Promise<void> {
     if (onlineShareCodeIndex.get(rec.pairingCode) === rec.sessionId) {
       onlineShareCodeIndex.delete(rec.pairingCode);
     }
-    try {
-      fs.rmSync(path.resolve(SHARE_TMP_DIR, rec.sessionId), { recursive: true, force: true });
-    } catch {
-      // ignore
-    }
+    shareCleanup(rec.sessionId);
     res.json({ ok: true, status: 'cancelled' });
   });
 
@@ -3074,7 +3400,15 @@ async function startServer(): Promise<void> {
           await adminDb.recursiveDelete(adminDb.collection('statuses').doc(id));
         },
       };
-      const r = await sweepExpiredStatusDocs(store, deleteStatusAssetByUrl);
+      const r = await sweepExpiredStatusDocs(store, async (mediaUrl) => {
+        const b2Key = b2.B2_CONFIGURED ? b2.parseMediaUrl(B2_URL_SECRET, mediaUrl) : null;
+        if (b2Key) {
+          if (b2.parseObjectKey(b2Key)?.purpose !== 'status') return false;
+          await b2.deleteObject(b2Key);
+          return true;
+        }
+        return deleteStatusAssetByUrl(mediaUrl);
+      });
       if (r.scanned > 0) console.log(`[status-expiry] scanned=${r.scanned} docs=${r.deletedDocs} media=${r.deletedMedia} failed=${r.failed}`);
     } catch (e) {
       // Permission/network problems: report the error code only (never the message, which could echo request details).
@@ -3084,6 +3418,15 @@ async function startServer(): Promise<void> {
   };
   setTimeout(() => void runDocSweep(), 90_000).unref();
   setInterval(() => void runDocSweep(), 60 * 60 * 1000).unref();
+  if (b2.B2_CONFIGURED) {
+    const sweepB2 = () =>
+      void (async () => {
+        await b2.sweepOldObjects(`${b2.B2_ROOT_PREFIX}/status/`, 25 * 60 * 60 * 1000);
+        await b2.sweepOldObjects(SHARE_B2_PREFIX, 3 * 60 * 60 * 1000);
+      })();
+    setTimeout(sweepB2, 75_000).unref();
+    setInterval(sweepB2, 60 * 60 * 1000).unref();
+  }
   if (CLOUDINARY_ENABLED) {
     setTimeout(() => void sweepExpiredStatusMedia(), 60_000).unref();
     setInterval(() => void sweepExpiredStatusMedia(), 60 * 60 * 1000).unref();
