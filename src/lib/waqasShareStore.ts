@@ -55,8 +55,18 @@ function openShareDb(): Promise<IDBDatabase> {
         db.createObjectStore(STORE_SESSIONS, { keyPath: 'sessionId' });
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => {
+        db.close();
+        dbPromise = null;
+      };
+      resolve(db);
+    };
+    req.onerror = () => {
+      dbPromise = null;
+      reject(req.error);
+    };
   });
   return dbPromise;
 }
@@ -448,31 +458,96 @@ export async function resolveShareReadableBlob(
     }
   }
 
+  // Fallback to mirrored Photo Gallery / Video Player / Audio Player library storage
+  if (item.mirroredLibrary && item.mirroredItemId) {
+    try {
+      if (item.mirroredLibrary === 'photo') {
+        const mod = await import('./photoGalleryStore');
+        const list = await mod.listLibraryPhotos();
+        const found = list.find((p) => p.id === item.mirroredItemId);
+        if (found) {
+          const resolved = await mod.resolvePlayablePhotoSource(found);
+          if (resolved.ok) {
+            if (resolved.blob) {
+              if (resolved.revokeOnCleanup && resolved.url) URL.revokeObjectURL(resolved.url);
+              return resolved.blob;
+            }
+            const resp = await fetch(resolved.url).catch(() => null);
+            if (resolved.revokeOnCleanup && resolved.url) URL.revokeObjectURL(resolved.url);
+            if (resp?.ok) return await resp.blob();
+          }
+        }
+      } else if (item.mirroredLibrary === 'video') {
+        const mod = await import('./videoLibraryStore');
+        const list = await mod.listLibraryVideos();
+        const found = list.find((v) => v.id === item.mirroredItemId);
+        if (found) {
+          const resolved = await mod.resolvePlayableVideoSource(found);
+          if (resolved.ok) {
+            if (resolved.blob) {
+              if (resolved.revokeOnCleanup && resolved.url) URL.revokeObjectURL(resolved.url);
+              return resolved.blob;
+            }
+            const resp = await fetch(resolved.url).catch(() => null);
+            if (resolved.revokeOnCleanup && resolved.url) URL.revokeObjectURL(resolved.url);
+            if (resp?.ok) return await resp.blob();
+          }
+        }
+      } else if (item.mirroredLibrary === 'audio') {
+        const mod = await import('./audioPlayerStore');
+        const list = await mod.listLibraryAudioTracks();
+        const found = list.find((a) => a.id === item.mirroredItemId);
+        if (found) {
+          const resolved = await mod.resolvePlayableAudioSource(found);
+          if (resolved.ok) {
+            if (resolved.blob) {
+              if (resolved.revokeOnCleanup && resolved.url) URL.revokeObjectURL(resolved.url);
+              return resolved.blob;
+            }
+            const resp = await fetch(resolved.url).catch(() => null);
+            if (resolved.revokeOnCleanup && resolved.url) URL.revokeObjectURL(resolved.url);
+            if (resp?.ok) return await resp.blob();
+          }
+        }
+      }
+    } catch {
+      // ignore lazy lookup errors
+    }
+  }
+
   return null;
 }
 
 export async function getShareAvailableStorage(): Promise<ShareStorageEstimate> {
-  const native = readNativeAndroidStorageStats();
-  if (native) {
+  const nativeStats = readNativeAndroidStorageStats();
+  if (nativeStats) {
     return {
-      availableBytes: native.availableBytes,
-      totalBytes: native.totalBytes,
+      availableBytes: nativeStats.availableBytes,
+      totalBytes: nativeStats.totalBytes,
       source: 'android-statfs',
     };
   }
-  try {
-    if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
+
+  if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
+    try {
       const est = await navigator.storage.estimate();
-      if (typeof est.quota === 'number' && typeof est.usage === 'number') {
+      const quota = typeof est.quota === 'number' && Number.isFinite(est.quota) ? est.quota : null;
+      const usage = typeof est.usage === 'number' && Number.isFinite(est.usage) ? est.usage : 0;
+      if (quota !== null) {
         return {
-          availableBytes: Math.max(0, est.quota - est.usage),
-          totalBytes: est.quota,
+          availableBytes: Math.max(0, quota - usage),
+          totalBytes: quota,
           source: 'browser-quota',
         };
       }
+    } catch {
+      // ignore unsupported estimate call
     }
-  } catch {
-    // fall through
   }
-  return { availableBytes: null, totalBytes: null, source: 'unavailable' };
+
+  return {
+    availableBytes: null,
+    totalBytes: null,
+    source: 'unavailable',
+  };
 }

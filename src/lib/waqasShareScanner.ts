@@ -19,7 +19,7 @@ import {
   requestNativeAndroidSafFolder,
 } from './nativeAndroidMediaBridge';
 import { listNearbyMessages } from './nearbyStore';
-import { loadCachedInbox, loadCachedMessages } from './offlineStore';
+import { getLastSignedInUidHint, loadCachedInbox, loadCachedMessages } from './offlineStore';
 import { listLibraryPhotos } from './photoGalleryStore';
 import { getExtensionFromName } from './videoCodecUtils';
 import { listLibraryVideos, probeVideoMetadataAndThumbnail } from './videoLibraryStore';
@@ -335,7 +335,6 @@ async function walkShareDirectory(params: {
  * 4. Existing WAQAS CHAT Photo/Video/Audio libraries + cached chat Documents/Voice Notes/Downloads
  */
 export async function scanAllPhoneContentIncremental(params?: {
-  myUid?: string | null;
   onProgress?: (p: ShareScanProgress) => void;
 }): Promise<ShareScanSummary> {
   if (activeShareScanPromise) return activeShareScanPromise;
@@ -773,12 +772,13 @@ export async function scanAllPhoneContentIncremental(params?: {
     }
 
     // 3. Mirror WAQAS CHAT Photo Gallery, Video Gallery, Audio Player + Cached Chat Docs/Voice/Files
+    const lastUid = getLastSignedInUidHint();
     const [photos, videos, audios, nearbyMsgs, inbox] = await Promise.all([
       listLibraryPhotos().catch(() => []),
       listLibraryVideos().catch(() => []),
       listLibraryAudioTracks().catch(() => []),
       listNearbyMessages().catch(() => []),
-      (params?.myUid ? loadCachedInbox(params.myUid) : Promise.resolve([])).catch(() => []),
+      lastUid ? loadCachedInbox(lastUid).catch(() => []) : Promise.resolve([]),
     ]);
 
     const currentItems = await listShareItems();
@@ -1010,6 +1010,7 @@ export async function scanAllPhoneContentIncremental(params?: {
         addedAtMs: nm.timestamp || Date.now(),
         extension: getExtensionFromName(nm.mediaName),
         mimeType: inferShareMimeType(nm.mediaName, nm.mediaMime),
+        durationSec: nm.audioDuration,
         canShareBinary: true,
         sourceOrigin: 'local-file',
         remoteUrl: nm.mediaDataUrl,
@@ -1021,7 +1022,8 @@ export async function scanAllPhoneContentIncremental(params?: {
       const msgs = await loadCachedMessages(conv.convId).catch(() => []);
       for (const m of msgs) {
         if (!m.mediaUrl || (m.type !== 'file' && m.type !== 'audio' && m.type !== 'voice')) continue;
-        const fileName = m.mediaName || (m.type === 'audio' || m.type === 'voice' ? `voice_${m.id}.webm` : `doc_${m.id}`);
+        const fileName =
+          m.mediaName || (m.type === 'audio' || m.type === 'voice' ? `voice_${m.id}.webm` : `doc_${m.id}`);
         const id = `mir_chatdoc_${m.id}`;
         if (existingById.has(id)) continue;
         const sizeBytes = m.mediaSize || 0;
@@ -1031,6 +1033,10 @@ export async function scanAllPhoneContentIncremental(params?: {
           folderPath: 'WAQAS CHAT Downloads',
         });
         if (knownKeyMap.has(`${cls.kind}:${fileName.toLowerCase()}:${sizeBytes}`)) continue;
+        const createdAtMs =
+          typeof m.createdAt === 'number' && Number.isFinite(m.createdAt)
+            ? m.createdAt
+            : Date.now();
         mirrorToUpsert.push({
           id,
           fingerprint: buildShareFingerprint({
@@ -1046,10 +1052,11 @@ export async function scanAllPhoneContentIncremental(params?: {
           folderName: 'WAQAS CHAT Downloads',
           folderPath: 'WAQAS CHAT/Downloads',
           sizeBytes,
-          modifiedAtMs: Date.now(),
-          addedAtMs: Date.now(),
+          modifiedAtMs: createdAtMs,
+          addedAtMs: createdAtMs,
           extension: getExtensionFromName(fileName),
           mimeType: inferShareMimeType(fileName, m.mediaMime),
+          durationSec: m.audioDuration,
           canShareBinary: true,
           sourceOrigin: 'local-file',
           remoteUrl: m.mediaUrl,
@@ -1222,7 +1229,7 @@ export async function importPickedFilesIntoShare(params: {
       folderPath,
       sourceOrigin: 'local-file',
       hasStoredHandle: Boolean(handle),
-      hasStoredBlob: file.size <= 35 * 1024 * 1024,
+      hasStoredBlob: false,
     });
     if (knownFp.has(item.fingerprint)) {
       skippedDuplicates += 1;
@@ -1234,8 +1241,11 @@ export async function importPickedFilesIntoShare(params: {
     if (handle) {
       await saveShareFileHandle(item.id, handle).catch(() => {});
     }
-    if (file.size <= 35 * 1024 * 1024) {
-      await saveShareBlob(item.id, file).catch(() => {});
+    if (!handle && file.size <= 35 * 1024 * 1024) {
+      const saved = await saveShareBlob(item.id, file)
+        .then(() => true)
+        .catch(() => false);
+      item.hasStoredBlob = saved;
     }
 
     await enrichMediaMetadataIfNeeded(item, file, budgetCounter);

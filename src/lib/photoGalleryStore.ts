@@ -3,9 +3,32 @@ import { loadCachedInbox, loadCachedMessages } from './offlineStore';
 import {
   AndroidBridgePhotoItem,
   deleteViaNativeAndroidBridge,
+  readNativeAndroidStorageStats,
 } from './nativeAndroidMediaBridge';
 import { getExtensionFromName } from './videoCodecUtils';
 import { PhotoLibraryItem } from '../types/photoGallery';
+
+export function isQuotaExceededError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { name?: string; code?: number; message?: string };
+  return (
+    e.name === 'QuotaExceededError' ||
+    e.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+    e.code === 22 ||
+    e.code === 1014 ||
+    (typeof e.message === 'string' && e.message.toLowerCase().includes('quota'))
+  );
+}
+
+export interface PhotoStorageSummary {
+  photoCount: number;
+  totalPhotoBytes: number;
+  storedBlobCount: number;
+  availableBytes: number | null;
+  totalQuotaBytes: number | null;
+  source: 'android-statfs' | 'browser-quota' | 'unavailable';
+  lowStorage: boolean;
+}
 
 export const ACCEPTED_IMAGE_EXTENSIONS = [
   'jpg',
@@ -63,8 +86,18 @@ function openPhotoDb(): Promise<IDBDatabase> {
         db.createObjectStore(STORE_BLOBS);
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => {
+        db.close();
+        dbPromise = null;
+      };
+      resolve(db);
+    };
+    req.onerror = () => {
+      dbPromise = null;
+      reject(req.error);
+    };
   });
   return dbPromise;
 }
@@ -252,11 +285,19 @@ export async function importPhotoFiles(params: {
   origin?: PhotoLibraryItem['origin'];
   rootFolderId?: string;
   onProgress?: (done: number, total: number) => void;
-}): Promise<{ added: PhotoLibraryItem[]; skippedCount: number; activeIds: Set<string> }> {
+}): Promise<{
+  added: PhotoLibraryItem[];
+  skippedCount: number;
+  activeIds: Set<string>;
+  quotaExceeded: boolean;
+  failedBlobCount: number;
+}> {
   const existing = await listLibraryPhotos();
   const added: PhotoLibraryItem[] = [];
   const activeIds = new Set<string>();
   let skippedCount = 0;
+  let quotaExceeded = false;
+  let failedBlobCount = 0;
 
   for (let i = 0; i < params.files.length; i += 1) {
     const file = params.files[i];
@@ -296,11 +337,19 @@ export async function importPhotoFiles(params: {
     // Persist local photos (<=25MB) when browser does not expose persistent FileSystemFileHandle (e.g. Android)
     let savedBlob = Boolean(duplicate?.hasStoredBlob);
     if (!handle && file.size > 0 && file.size <= 25 * 1024 * 1024 && !savedBlob) {
-      await savePhotoBlob(id, file)
-        .then(() => {
+      if (quotaExceeded) {
+        failedBlobCount += 1;
+      } else {
+        try {
+          await savePhotoBlob(id, file);
           savedBlob = true;
-        })
-        .catch(() => {});
+        } catch (err) {
+          failedBlobCount += 1;
+          if (isQuotaExceededError(err)) {
+            quotaExceeded = true;
+          }
+        }
+      }
     }
 
     const canReuseMeta = Boolean(
@@ -344,14 +393,18 @@ export async function importPhotoFiles(params: {
       rootFolderId: params.rootFolderId || duplicate?.rootFolderId,
     };
 
-    await saveLibraryPhoto(entry);
+    await saveLibraryPhoto(entry).catch((err) => {
+      if (isQuotaExceededError(err)) {
+        quotaExceeded = true;
+      }
+    });
     if (!duplicate) {
       added.push(entry);
     }
     params.onProgress?.(i + 1, params.files.length);
   }
 
-  return { added, skippedCount, activeIds };
+  return { added, skippedCount, activeIds, quotaExceeded, failedBlobCount };
 }
 
 export async function upsertNativeAndroidPhotos(items: AndroidBridgePhotoItem[]): Promise<number> {
@@ -524,8 +577,12 @@ export async function saveOfflinePhotoBlob(
   registerSessionPhotoFile(item.id, blob);
   let savedBlob = false;
   if (blob.size > 0 && blob.size <= 35 * 1024 * 1024) {
-    await savePhotoBlob(item.id, blob).catch(() => {});
-    savedBlob = true;
+    try {
+      await savePhotoBlob(item.id, blob);
+      savedBlob = true;
+    } catch {
+      savedBlob = false;
+    }
   }
   const probe = await probeImageMetadataAndThumbnail(blob);
   const updated: PhotoLibraryItem = {
@@ -538,6 +595,78 @@ export async function saveOfflinePhotoBlob(
   };
   await saveLibraryPhoto(updated);
   return updated;
+}
+
+export async function getPhotoStorageSummary(
+  photos?: PhotoLibraryItem[]
+): Promise<PhotoStorageSummary> {
+  const list = photos || (await listLibraryPhotos());
+  let totalPhotoBytes = 0;
+  let storedBlobCount = 0;
+  for (const p of list) {
+    totalPhotoBytes += p.sizeBytes || 0;
+    if (p.hasStoredBlob) storedBlobCount += 1;
+  }
+
+  let availableBytes: number | null = null;
+  let totalQuotaBytes: number | null = null;
+  let source: PhotoStorageSummary['source'] = 'unavailable';
+
+  const nativeStats = readNativeAndroidStorageStats();
+  if (nativeStats) {
+    availableBytes = nativeStats.availableBytes;
+    totalQuotaBytes = nativeStats.totalBytes;
+    source = 'android-statfs';
+  } else if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
+    try {
+      const est = await navigator.storage.estimate();
+      if (typeof est.quota === 'number' && Number.isFinite(est.quota)) {
+        const usage = typeof est.usage === 'number' && Number.isFinite(est.usage) ? est.usage : 0;
+        totalQuotaBytes = est.quota;
+        availableBytes = Math.max(0, est.quota - usage);
+        source = 'browser-quota';
+      }
+    } catch {
+      // ignore unsupported estimate
+    }
+  }
+
+  const lowStorage =
+    availableBytes !== null &&
+    (availableBytes < 150 * 1024 * 1024 ||
+      (totalQuotaBytes !== null && totalQuotaBytes > 0 && availableBytes / totalQuotaBytes < 0.08));
+
+  return {
+    photoCount: list.length,
+    totalPhotoBytes,
+    storedBlobCount,
+    availableBytes,
+    totalQuotaBytes,
+    source,
+    lowStorage,
+  };
+}
+
+export async function repairMissingPhotoThumbnail(
+  item: PhotoLibraryItem
+): Promise<string | null> {
+  if (item.thumbnailDataUrl) return item.thumbnailDataUrl;
+  const mem = sessionPhotoRegistry.get(item.id);
+  const blob = mem || (item.hasStoredBlob ? await getPhotoBlob(item.id) : null);
+  if (!blob) return null;
+  try {
+    const probe = await probeImageMetadataAndThumbnail(blob);
+    if (!probe.thumbnailDataUrl) return null;
+    await saveLibraryPhoto({
+      ...item,
+      width: probe.width || item.width,
+      height: probe.height || item.height,
+      thumbnailDataUrl: probe.thumbnailDataUrl,
+    }).catch(() => {});
+    return probe.thumbnailDataUrl;
+  } catch {
+    return null;
+  }
 }
 
 export type ResolvedPlayablePhoto =

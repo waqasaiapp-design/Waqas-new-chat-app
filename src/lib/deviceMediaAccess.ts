@@ -78,8 +78,18 @@ function openAccessDb(): Promise<IDBDatabase> {
         db.createObjectStore(STORE_ROOTS, { keyPath: 'id' });
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => {
+        db.close();
+        dbPromise = null;
+      };
+      resolve(db);
+    };
+    req.onerror = () => {
+      dbPromise = null;
+      reject(req.error);
+    };
   });
   return dbPromise;
 }
@@ -600,6 +610,8 @@ export async function importMixedMediaFilesStrict(params: {
   addedPhotos: number;
   addedAudio: number;
   skippedCount: number;
+  photoQuotaExceeded: boolean;
+  photoFailedBlobCount: number;
 }> {
   const videoFiles: File[] = [];
   const photoFiles: File[] = [];
@@ -621,6 +633,8 @@ export async function importMixedMediaFilesStrict(params: {
   let addedVideos = 0;
   let addedPhotos = 0;
   let addedAudio = 0;
+  let photoQuotaExceeded = false;
+  let photoFailedBlobCount = 0;
 
   if (videoFiles.length > 0) {
     const resV = await importVideoFiles({
@@ -650,6 +664,8 @@ export async function importMixedMediaFilesStrict(params: {
         }),
     });
     addedPhotos = resP.added.length;
+    photoQuotaExceeded = resP.quotaExceeded;
+    photoFailedBlobCount = resP.failedBlobCount;
   }
 
   if (audioFiles.length > 0) {
@@ -667,5 +683,12 @@ export async function importMixedMediaFilesStrict(params: {
     addedAudio = resA.added.length;
   }
 
-  return { addedVideos, addedPhotos, addedAudio, skippedCount };
+  return {
+    addedVideos,
+    addedPhotos,
+    addedAudio,
+    skippedCount,
+    photoQuotaExceeded,
+    photoFailedBlobCount,
+  };
 }

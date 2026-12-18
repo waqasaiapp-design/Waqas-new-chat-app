@@ -15,6 +15,7 @@ import {
   Download,
   Edit3,
   FileText,
+  Film,
   Forward,
   Image as ImageIcon,
   Info,
@@ -74,7 +75,7 @@ import {
   testConnection,
   withTimeout,
 } from '../lib/firebase';
-import { copyMediaForForward, downloadMediaWithProgress, uploadMediaFile, UploadTaskHandle } from '../lib/mediaUpload';
+import { downloadMediaWithProgress, uploadMediaFile, UploadTaskHandle } from '../lib/mediaUpload';
 import {
   enqueueOfflineOperation,
   listPendingOutboxOperations,
@@ -258,6 +259,9 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const [peerAllowsContactView, setPeerAllowsContactView] = useState(false);
   const [statusNotice, setStatusNotice] = useState('');
   const [convServerSynced, setConvServerSynced] = useState(false);
+  const [brokenImageIds, setBrokenImageIds] = useState<Record<string, boolean>>({});
+  const [brokenVideoIds, setBrokenVideoIds] = useState<Record<string, boolean>>({});
+  const [mediaRetryNonce, setMediaRetryNonce] = useState<Record<string, number>>({});
   const [, setPresenceTick] = useState(0);
   const syncStatus = useSyncStatus();
 
@@ -897,7 +901,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
       setUploadState((prev) =>
         prev ? { ...prev, progress, bytesTransferred } : null
       );
-    }, 'chat');
+    });
     setUploadState({ file, progress: 0, bytesTransferred: 0, error: '', handle });
 
     handle.promise
@@ -971,7 +975,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
 
   const uploadAndSendVoiceBlob = async (blob: Blob, duration: number, viewOnce = false) => {
     const filename = `voice-${Date.now()}.webm`;
-    const handle = uploadMediaFile(blob, filename, undefined, 'chat');
+    const handle = uploadMediaFile(blob, filename);
     const uploaded = await handle.promise;
     await sendChatMessage({
       convId,
@@ -1162,7 +1166,6 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const handleForwardTo = async (targetEntry: InboxEntry) => {
     if (!forwardingMsg) return;
     const text = getDisplayText(forwardingMsg);
-    const forwardUrl = forwardingMsg.mediaUrl ? await copyMediaForForward(forwardingMsg.mediaUrl) : forwardingMsg.mediaUrl;
     await sendChatMessage({
       convId: targetEntry.convId,
       convType: targetEntry.type,
@@ -1173,7 +1176,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
       type: forwardingMsg.type,
       text: forwardingMsg.type === 'text' ? text : '',
       isEncrypted: false,
-      mediaUrl: forwardUrl,
+      mediaUrl: forwardingMsg.mediaUrl,
       mediaName: forwardingMsg.mediaName,
       mediaSize: forwardingMsg.mediaSize,
       mediaMime: forwardingMsg.mediaMime,
@@ -1969,29 +1972,80 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                   <>
                     {/* Media Content */}
                     {msg.type === 'image' && msg.mediaUrl && (
-                      <button
-                        type="button"
-                        onClick={() => setLightboxUrl(msg.mediaUrl!)}
-                        className="block mb-1 overflow-hidden rounded-lg"
-                      >
-                        <img
-                          src={msg.mediaUrl}
-                          alt={msg.mediaName || 'Photo'}
-                          referrerPolicy="no-referrer"
-                          className="max-h-72 w-auto object-cover rounded-lg"
-                        />
-                      </button>
+                      brokenImageIds[msg.id] ? (
+                        <div className="mb-1 rounded-lg border border-amber-300/60 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/30 px-3 py-2.5 flex items-center justify-between gap-2 text-xs">
+                          <span className="truncate text-amber-800 dark:text-amber-200">
+                            Photo unavailable ({msg.mediaName || 'image'})
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setBrokenImageIds((prev) => ({ ...prev, [msg.id]: false }));
+                              setMediaRetryNonce((prev) => ({
+                                ...prev,
+                                [msg.id]: (prev[msg.id] || 0) + 1,
+                              }));
+                            }}
+                            className="shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-md bg-emerald-600 text-white font-semibold"
+                          >
+                            <RotateCcw className="w-3 h-3" /> Retry
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setLightboxUrl(msg.mediaUrl!)}
+                          className="block mb-1 rounded-lg overflow-hidden"
+                        >
+                          <img
+                            key={`${msg.id}_${mediaRetryNonce[msg.id] || 0}`}
+                            src={msg.mediaUrl}
+                            alt={msg.mediaName || 'Photo'}
+                            referrerPolicy="no-referrer"
+                            onError={() =>
+                              setBrokenImageIds((prev) => ({ ...prev, [msg.id]: true }))
+                            }
+                            className="max-h-72 w-auto object-cover rounded-lg"
+                          />
+                        </button>
+                      )
                     )}
 
                     {msg.type === 'video' && msg.mediaUrl && (
                       <div className="mb-1 space-y-1">
-                        <video
-                          src={msg.mediaUrl}
-                          controls
-                          playsInline
-                          preload="metadata"
-                          className="max-h-72 rounded-lg w-full bg-black"
-                        />
+                        {brokenVideoIds[msg.id] ? (
+                          <div className="rounded-lg bg-slate-900 text-slate-200 border border-slate-700 px-3.5 py-4 flex flex-col items-center justify-center gap-2 text-center min-w-[220px]">
+                            <Film className="w-6 h-6 text-amber-400" />
+                            <p className="text-[11px] leading-snug text-slate-300">
+                              Video unavailable inline (file expired on server or format not supported).
+                            </p>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setBrokenVideoIds((prev) => ({ ...prev, [msg.id]: false }));
+                                setMediaRetryNonce((prev) => ({
+                                  ...prev,
+                                  [msg.id]: (prev[msg.id] || 0) + 1,
+                                }));
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold"
+                            >
+                              <RotateCcw className="w-3 h-3" /> Retry video
+                            </button>
+                          </div>
+                        ) : (
+                          <video
+                            key={`${msg.id}_${mediaRetryNonce[msg.id] || 0}`}
+                            src={msg.mediaUrl}
+                            controls
+                            playsInline
+                            preload="metadata"
+                            onError={() =>
+                              setBrokenVideoIds((prev) => ({ ...prev, [msg.id]: true }))
+                            }
+                            className="max-h-72 rounded-lg w-full bg-black"
+                          />
+                        )}
                         {onOpenInVideoPlayer && (
                           <button
                             type="button"
@@ -2218,9 +2272,15 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
 
       {/* Upload Progress / Retry Bar */}
       {uploadState && (
-        <div className="mx-3 mb-1.5 px-3.5 py-2 rounded-xl bg-white/95 dark:bg-[#202C33] border border-slate-200 dark:border-slate-700 shadow-sm flex items-center justify-between gap-3 text-xs">
+        <div className="mx-3 mb-1.5 px-3.5 py-2 rounded-xl bg-white/95 dark:bg-[#202C33] border border-slate-200 dark:border-slate-700 shadow-sm flex items-start justify-between gap-2.5 text-xs">
           <div className="min-w-0 flex-1">
-            <p className="truncate font-medium text-slate-800 dark:text-slate-100">
+            <p
+              className={`font-medium ${
+                uploadState.error
+                  ? 'text-rose-700 dark:text-rose-300 break-words leading-snug'
+                  : 'truncate text-slate-800 dark:text-slate-100'
+              }`}
+            >
               {uploadState.error
                 ? `Failed: ${uploadState.file.name} (${uploadState.error})`
                 : `Uploading ${uploadState.file.name} (${uploadState.progress}%${
@@ -2239,13 +2299,23 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
             )}
           </div>
           {uploadState.error ? (
-            <button
-              type="button"
-              onClick={() => startFileUpload(uploadState.file)}
-              className="px-2.5 py-1 rounded-lg bg-[#00A884] text-white flex items-center gap-1"
-            >
-              <RotateCcw className="w-3.5 h-3.5" /> Retry
-            </button>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => startFileUpload(uploadState.file)}
+                className="px-2.5 py-1 rounded-lg bg-[#00A884] text-white flex items-center gap-1"
+              >
+                <RotateCcw className="w-3.5 h-3.5" /> Retry
+              </button>
+              <button
+                type="button"
+                onClick={() => setUploadState(null)}
+                className="p-1 rounded-lg border border-slate-300 dark:border-slate-600 text-slate-500 hover:text-slate-800 dark:hover:text-white"
+                aria-label="Dismiss upload error"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
           ) : (
             <button
               type="button"
@@ -2253,7 +2323,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                 uploadState.handle.cancel();
                 setUploadState(null);
               }}
-              className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-600"
+              className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-600 shrink-0"
             >
               Cancel
             </button>

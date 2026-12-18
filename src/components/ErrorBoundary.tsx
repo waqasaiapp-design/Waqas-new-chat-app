@@ -28,6 +28,22 @@ export class ErrorBoundary extends React.Component<
     return { hasError: true, message: readable };
   }
 
+  private handleClearCacheAndReload = async () => {
+    try {
+      if ('serviceWorker' in navigator) {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(regs.map((r) => r.unregister().catch(() => false)));
+      }
+      if (typeof caches !== 'undefined') {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((k) => caches.delete(k).catch(() => false)));
+      }
+    } catch {
+      // ignore cleanup failures
+    }
+    window.location.reload();
+  };
+
   render() {
     if (this.state.hasError) {
       return (
@@ -40,14 +56,23 @@ export class ErrorBoundary extends React.Component<
             <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed break-words">
               {this.state.message}
             </p>
-            <button
-              type="button"
-              onClick={() => window.location.reload()}
-              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-medium transition-colors"
-            >
-              <RefreshCw className="w-4 h-4" />
-              <span>Reload WAQAS CHAT</span>
-            </button>
+            <div className="space-y-2">
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-medium transition-colors"
+              >
+                <RefreshCw className="w-4 h-4" />
+                <span>Reload WAQAS CHAT</span>
+              </button>
+              <button
+                type="button"
+                onClick={this.handleClearCacheAndReload}
+                className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-medium transition-colors"
+              >
+                <span>Clear Cache &amp; Reload</span>
+              </button>
+            </div>
           </div>
         </div>
       );

@@ -64,6 +64,7 @@ export default defineConfig(() => {
           navigateFallbackDenylist: [
             /^\/api\//,
             /^\/ws/,
+            /^\/__cookie_check\.html/,
             /^\/manifest\.webmanifest$/,
             /^\/sw\.js$/,
             /^\/push-sw\.js$/,
@@ -136,9 +137,7 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
-          type: 'module',
-          navigateFallback: 'index.html',
+          enabled: false,
         },
       }),
       // Copies src/assets into dist/ so root-relative URLs like

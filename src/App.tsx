@@ -158,12 +158,20 @@ export default function App() {
   const syncStatus = useSyncStatus();
 
   const [language, setLanguage] = useState<Language>(() => {
-    const saved = localStorage.getItem('waqas_lang');
-    return saved === 'ur' ? 'ur' : 'en';
+    try {
+      const saved = localStorage.getItem('waqas_lang');
+      return saved === 'ur' ? 'ur' : 'en';
+    } catch {
+      return 'en';
+    }
   });
   const [theme, setTheme] = useState<ThemeMode>(() => {
-    const saved = localStorage.getItem('waqas_theme');
-    return saved === 'dark' ? 'dark' : 'light';
+    try {
+      const saved = localStorage.getItem('waqas_theme');
+      return saved === 'dark' ? 'dark' : 'light';
+    } catch {
+      return 'light';
+    }
   });
   const [pinUnlocked, setPinUnlocked] = useState(false);
 
@@ -233,12 +241,20 @@ export default function App() {
   useEffect(() => {
     document.documentElement.lang = language;
     document.documentElement.dir = language === 'ur' ? 'rtl' : 'ltr';
-    localStorage.setItem('waqas_lang', language);
+    try {
+      localStorage.setItem('waqas_lang', language);
+    } catch {
+      // ignore storage failure
+    }
   }, [language]);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
-    localStorage.setItem('waqas_theme', theme);
+    try {
+      localStorage.setItem('waqas_theme', theme);
+    } catch {
+      // ignore storage failure
+    }
   }, [theme]);
 
   const markAppUnlocked = useCallback((uid: string) => {

@@ -61,9 +61,16 @@ export const db = (() => {
   }
 })();
 export const auth = getAuth(app);
-export const storage: FirebaseStorage | null = firebaseConfig.storageBucket
-  ? getStorage(app, `gs://${firebaseConfig.storageBucket}`)
-  : getStorage(app);
+export const storage: FirebaseStorage | null = (() => {
+  try {
+    return firebaseConfig.storageBucket
+      ? getStorage(app, `gs://${firebaseConfig.storageBucket}`)
+      : getStorage(app);
+  } catch (err) {
+    console.warn('Firebase Storage initialization unavailable:', err);
+    return null;
+  }
+})();
 export const rtdb: Database | null = resolvedDatabaseUrl
   ? getDatabase(app, resolvedDatabaseUrl)
   : null;

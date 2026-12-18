@@ -34,8 +34,11 @@ import {
   syncAllAccessibleMedia,
 } from '../lib/deviceMediaAccess';
 import {
+  getPhotoStorageSummary,
   IMAGE_PICKER_ACCEPT,
   listLibraryPhotos,
+  PhotoStorageSummary,
+  repairMissingPhotoThumbnail,
   toggleFavoritePhoto,
 } from '../lib/photoGalleryStore';
 import { PhotoLightboxModal } from './PhotoLightboxModal';
@@ -91,6 +94,9 @@ export const PhotoGalleryPage: React.FC<PhotoGalleryPageProps> = ({
   const [loading, setLoading] = useState<boolean>(true);
   const [bannerMsg, setBannerMsg] = useState<string>('');
   const [brokenThumbIds, setBrokenThumbIds] = useState<Record<string, boolean>>({});
+  const [repairedThumbs, setRepairedThumbs] = useState<Record<string, string>>({});
+  const [storageSummary, setStorageSummary] = useState<PhotoStorageSummary | null>(null);
+  const repairedAttemptedRef = useRef<Set<string>>(new Set());
 
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
 
@@ -115,7 +121,9 @@ export const PhotoGalleryPage: React.FC<PhotoGalleryPageProps> = ({
           listLibraryPhotos(),
           getMediaAccessStatus(),
         ]);
+        const storage = await getPhotoStorageSummary(list).catch(() => null);
         setPhotos(list);
+        setStorageSummary(storage);
         setPermissionState(access.permissionState);
         setGrantedRoots(access.roots);
         setSupportsDirPicker(access.supportsDirectoryPicker);
@@ -127,6 +135,34 @@ export const PhotoGalleryPage: React.FC<PhotoGalleryPageProps> = ({
     },
     [myProfile.uid]
   );
+
+  // Lazily repair missing thumbnails for locally stored photo blobs (up to 12 per refresh)
+  useEffect(() => {
+    const missing = photos
+      .filter(
+        (p) =>
+          !p.thumbnailDataUrl &&
+          !p.remoteUrl &&
+          p.hasStoredBlob &&
+          !repairedAttemptedRef.current.has(p.id)
+      )
+      .slice(0, 12);
+    if (missing.length === 0) return;
+    let active = true;
+    missing.forEach((p) => repairedAttemptedRef.current.add(p.id));
+    (async () => {
+      for (const p of missing) {
+        if (!active) break;
+        const url = await repairMissingPhotoThumbnail(p);
+        if (url && active) {
+          setRepairedThumbs((prev) => ({ ...prev, [p.id]: url }));
+        }
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [photos]);
 
   // Automatic initial discovery + auto-refresh when tab/window regains focus or media changes
   useEffect(() => {
@@ -208,10 +244,15 @@ export const PhotoGalleryPage: React.FC<PhotoGalleryPageProps> = ({
     });
     setSyncProgress(null);
     await refreshGallery(false);
+    const quotaNote = res.photoQuotaExceeded
+      ? ` — Warning: Storage is full, so ${res.photoFailedBlobCount} photo(s) were saved as thumbnails only.`
+      : res.photoFailedBlobCount > 0
+        ? ` — ${res.photoFailedBlobCount} photo(s) could not be stored offline.`
+        : '';
     showBanner(
       `Imported ${res.addedPhotos} photo(s)${
         res.addedVideos > 0 ? `, ${res.addedVideos} video(s)` : ''
-      }${res.addedAudio > 0 ? `, ${res.addedAudio} song(s)` : ''} across your libraries.`
+      }${res.addedAudio > 0 ? `, ${res.addedAudio} song(s)` : ''} across your libraries.${quotaNote}`
     );
   };
 
@@ -322,7 +363,14 @@ export const PhotoGalleryPage: React.FC<PhotoGalleryPageProps> = ({
                 {t(language, 'photoGalleryTitle')}
               </h1>
               <p className="text-xs text-emerald-700 dark:text-emerald-400 tabular-nums">
-                {photos.length} photo(s) · {t(language, 'tagline')}
+                {photos.length} photo(s)
+                {storageSummary && storageSummary.totalPhotoBytes > 0
+                  ? ` · ${formatSize(storageSummary.totalPhotoBytes)}`
+                  : ''}
+                {storageSummary && storageSummary.availableBytes !== null
+                  ? ` · ${formatSize(storageSummary.availableBytes)} free`
+                  : ''}
+                {` · ${t(language, 'tagline')}`}
               </p>
             </div>
           </div>
@@ -467,6 +515,18 @@ export const PhotoGalleryPage: React.FC<PhotoGalleryPageProps> = ({
             <button type="button" onClick={() => setBannerMsg('')} className="p-1">
               <X className="w-4 h-4" />
             </button>
+          </div>
+        )}
+
+        {storageSummary?.lowStorage && (
+          <div className="px-4 py-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-200 flex items-center justify-between gap-2">
+            <span>
+              Low device/browser storage detected (
+              {storageSummary.availableBytes !== null
+                ? `${formatSize(storageSummary.availableBytes)} free`
+                : 'nearly full'}
+              ). Link folders directly instead of copying large photos into app storage.
+            </span>
           </div>
         )}
 
@@ -652,8 +712,9 @@ export const PhotoGalleryPage: React.FC<PhotoGalleryPageProps> = ({
 
                 <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-2 sm:gap-3">
                   {group.items.map(({ item, flatIndex }) => {
-                    const thumb =
-                      !brokenThumbIds[item.id] ? item.thumbnailDataUrl || item.remoteUrl || '' : '';
+                    const thumb = !brokenThumbIds[item.id]
+                      ? item.thumbnailDataUrl || repairedThumbs[item.id] || item.remoteUrl || ''
+                      : '';
                     return (
                       <div
                         key={item.id}

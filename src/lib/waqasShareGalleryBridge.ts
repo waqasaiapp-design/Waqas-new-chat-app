@@ -67,14 +67,60 @@ export async function persistReceivedShareFile(params: {
 
   registerShareSessionFile(itemId, params.blob);
 
-  // Store blob locally in IndexedDB (for offline re-opening / re-sharing up to 150MB)
+  // Auto-integrate into WAQAS CHAT native libraries first so we don't store duplicate blobs in IndexedDB
+  const fileObj = new File([params.blob], params.fileName, {
+    type: mimeType,
+    lastModified: now,
+  });
+
+  let mirroredLibrary: ShareDiscoveredItem['mirroredLibrary'] | undefined;
+  let mirroredItemId: string | undefined;
+  let mirroredStoredBlob = false;
+
+  if (kind === 'photo') {
+    const res = await importPhotoFiles({
+      files: [fileObj],
+      folderNames: ['WAQAS SHARE'],
+      origin: 'waqas-share',
+    }).catch(() => null);
+    const addedPhoto = res?.added?.[0];
+    if (addedPhoto) {
+      mirroredLibrary = 'photo';
+      mirroredItemId = addedPhoto.id;
+      mirroredStoredBlob = Boolean(addedPhoto.hasStoredBlob);
+    }
+  } else if (kind === 'video') {
+    const savedVideo = await saveDownloadedOrRemoteVideoToLibrary({
+      fileName: params.fileName,
+      blob: fileObj,
+      folderName: 'WAQAS SHARE',
+      origin: 'waqas-share',
+    }).catch(() => null);
+    if (savedVideo) {
+      mirroredLibrary = 'video';
+      mirroredItemId = savedVideo.id;
+      mirroredStoredBlob = Boolean(savedVideo.hasStoredBlob);
+    }
+  } else if (kind === 'audio') {
+    const res = await importAudioFiles({
+      files: [fileObj],
+      folderNames: ['WAQAS SHARE'],
+      origin: 'waqas-share',
+    }).catch(() => null);
+    const addedAudio = res?.added?.[0];
+    if (addedAudio) {
+      mirroredLibrary = 'audio';
+      mirroredItemId = addedAudio.id;
+      mirroredStoredBlob = Boolean(addedAudio.hasStoredBlob);
+    }
+  }
+
+  // Store blob in waqas-share-db only if not already stored in the mirrored gallery library (avoids 2x storage use)
   let hasStoredBlob = false;
-  if (params.blob.size > 0 && params.blob.size <= 150 * 1024 * 1024) {
-    await saveShareBlob(itemId, params.blob)
-      .then(() => {
-        hasStoredBlob = true;
-      })
-      .catch(() => {});
+  if (!mirroredStoredBlob && params.blob.size > 0 && params.blob.size <= 150 * 1024 * 1024) {
+    hasStoredBlob = await saveShareBlob(itemId, params.blob)
+      .then(() => true)
+      .catch(() => false);
   }
 
   // Write to Android Downloads/WAQAS SHARE/<Category>/ when running inside APK bridge
@@ -115,6 +161,8 @@ export async function persistReceivedShareFile(params: {
     mimeType,
     canShareBinary: true,
     hasStoredBlob,
+    mirroredLibrary,
+    mirroredItemId,
     sourceOrigin: 'waqas-share-received',
     sha256: params.sha256,
     senderName: params.senderName,
@@ -123,33 +171,6 @@ export async function persistReceivedShareFile(params: {
   };
 
   await saveShareItem(shareItem);
-
-  // Auto-integrate into WAQAS CHAT native libraries without duplicates!
-  const fileObj = new File([params.blob], params.fileName, {
-    type: mimeType,
-    lastModified: now,
-  });
-
-  if (kind === 'photo') {
-    await importPhotoFiles({
-      files: [fileObj],
-      folderNames: ['WAQAS SHARE'],
-      origin: 'waqas-share',
-    }).catch(() => {});
-  } else if (kind === 'video') {
-    await saveDownloadedOrRemoteVideoToLibrary({
-      fileName: params.fileName,
-      blob: fileObj,
-      folderName: 'WAQAS SHARE',
-      origin: 'waqas-share',
-    }).catch(() => {});
-  } else if (kind === 'audio') {
-    await importAudioFiles({
-      files: [fileObj],
-      folderNames: ['WAQAS SHARE'],
-      origin: 'waqas-share',
-    }).catch(() => {});
-  }
 
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('waqas-share-received', { detail: shareItem }));

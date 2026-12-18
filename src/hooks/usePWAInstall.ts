@@ -20,21 +20,46 @@ export function initPWARegistration(): void {
   if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
   if (swRegistrationPromise) return;
 
-  swRegistrationPromise = Promise.resolve().then(() => {
-    registerSW({
-      immediate: true,
-      onRegisteredSW(_swUrl, registration) {
-        if (registration) {
-          window.setInterval(() => {
-            registration.update().catch(() => {});
-          }, 30 * 60 * 1000);
+  if (import.meta.env.DEV) {
+    swRegistrationPromise = navigator.serviceWorker
+      .getRegistrations()
+      .then(async (regs) => {
+        await Promise.all(
+          regs.map((reg) => reg.unregister().catch(() => false))
+        );
+        if (typeof caches !== 'undefined') {
+          const keys = await caches.keys().catch(() => [] as string[]);
+          await Promise.all(
+            keys
+              .filter((k) => k.includes('workbox') || k.includes('precache') || k.includes('vite-pwa'))
+              .map((k) => caches.delete(k).catch(() => false))
+          );
         }
-      },
-      onRegisterError(err) {
-        console.warn('Service worker registration error:', err);
-      },
-    });
-    return navigator.serviceWorker.getRegistration();
+        return undefined;
+      })
+      .catch(() => undefined);
+    return;
+  }
+
+  swRegistrationPromise = Promise.resolve().then(() => {
+    try {
+      registerSW({
+        immediate: true,
+        onRegisteredSW(_swUrl, registration) {
+          if (registration) {
+            window.setInterval(() => {
+              registration.update().catch(() => {});
+            }, 30 * 60 * 1000);
+          }
+        },
+        onRegisterError(err) {
+          console.warn('Service worker registration error:', err);
+        },
+      });
+    } catch (err) {
+      console.warn('Service worker init skipped:', err);
+    }
+    return navigator.serviceWorker.getRegistration().catch(() => undefined);
   });
 }
 
