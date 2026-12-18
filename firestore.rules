@@ -879,8 +879,7 @@ service cloud.firestore {
           existing().uid == request.auth.uid ||
           (
             ('visibleTo' in existing()) &&
-            request.auth.uid in existing().visibleTo &&
-            (!('excludedUids' in existing()) || !(request.auth.uid in existing().excludedUids))
+            request.auth.uid in existing().visibleTo
           ) ||
           (
             ('privacyMode' in existing()) &&
@@ -893,8 +892,8 @@ service cloud.firestore {
             existing().privacyMode == 'everyone'
           ) ||
           (
-            existing().privacy == 'everyone' &&
-            (!('privacyMode' in existing()) || existing().privacyMode == 'everyone')
+            !('privacyMode' in existing()) &&
+            existing().privacy == 'everyone'
           )
         );
       allow create: if isVerifiedUser() &&

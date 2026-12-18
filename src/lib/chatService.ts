@@ -1645,7 +1645,11 @@ function sameStringArray(a?: string[], b?: string[]): boolean {
   return true;
 }
 
-export async function syncMyActiveStatusesAudience(myUid: string): Promise<void> {
+export async function syncMyActiveStatusesAudience(
+  myUid: string,
+  extraCandidateUids: string[] = [],
+  extraBlockedUids: string[] = []
+): Promise<void> {
   const user = auth.currentUser;
   if (!user || user.uid !== myUid) return;
   try {
@@ -1653,6 +1657,12 @@ export async function syncMyActiveStatusesAudience(myUid: string): Promise<void>
       collectMyStatusAudienceInputs(myUid),
       getDocs(query(collection(db, 'statuses'), where('uid', '==', myUid), limit(50))),
     ]);
+    const mergedInputs = {
+      contactUids: Array.from(new Set([...inputs.contactUids, ...extraCandidateUids])),
+      allowedViewerUids: inputs.allowedViewerUids,
+      directPeerUids: inputs.directPeerUids,
+      blockedUids: Array.from(new Set([...inputs.blockedUids, ...extraBlockedUids])),
+    };
     const now = Date.now();
     await Promise.all(
       ownSnap.docs.map(async (d) => {
@@ -1662,7 +1672,7 @@ export async function syncMyActiveStatusesAudience(myUid: string): Promise<void>
         const nextAudience = buildStatusAudience({
           ownerUid: myUid,
           privacyMode: mode,
-          ...inputs,
+          ...mergedInputs,
           excludedUids: st.excludedUids,
           includedUids: st.includedUids,
         });
@@ -1677,11 +1687,13 @@ export async function syncMyActiveStatusesAudience(myUid: string): Promise<void>
           visibleTo: nextAudience.visibleTo,
           includedUids: nextAudience.includedUids,
           excludedUids: nextAudience.excludedUids,
-        }).catch(() => {});
+        }).catch((err) => {
+          console.warn(`Status audience sync failed for ${d.id}:`, err);
+        });
       })
     );
-  } catch {
-    // Non-critical background audience sync
+  } catch (err) {
+    console.warn('Status audience background sync failed:', err);
   }
 }
 
@@ -1698,6 +1710,8 @@ export async function publishStatusUpdate(params: {
   privacyMode: StatusPrivacyMode;
   excludedUids?: string[];
   includedUids?: string[];
+  extraCandidateUids?: string[];
+  extraBlockedUids?: string[];
 }): Promise<string> {
   const currentUser = auth.currentUser;
   if (!currentUser || currentUser.uid !== params.myProfile.uid) {
@@ -1722,7 +1736,14 @@ export async function publishStatusUpdate(params: {
   const audience = buildStatusAudience({
     ownerUid: currentUser.uid,
     privacyMode: params.privacyMode,
-    ...audienceInputs,
+    contactUids: Array.from(
+      new Set([...audienceInputs.contactUids, ...(params.extraCandidateUids || [])])
+    ),
+    allowedViewerUids: audienceInputs.allowedViewerUids,
+    directPeerUids: audienceInputs.directPeerUids,
+    blockedUids: Array.from(
+      new Set([...audienceInputs.blockedUids, ...(params.extraBlockedUids || [])])
+    ),
     excludedUids: params.excludedUids,
     includedUids: params.includedUids,
   });
@@ -1732,7 +1753,7 @@ export async function publishStatusUpdate(params: {
   const legacyPrivacy: 'contacts' | 'everyone' =
     params.privacyMode === 'everyone' ? 'everyone' : 'contacts';
 
-  const basePayload = {
+  const payload = {
     uid: currentUser.uid,
     authorName,
     authorPhoto,
@@ -1746,15 +1767,13 @@ export async function publishStatusUpdate(params: {
     privacyMode: params.privacyMode,
     excludedUids: audience.excludedUids,
     includedUids: audience.includedUids,
+    visibleTo: audience.visibleTo,
     createdAt: serverTimestamp(),
     expiresAtMs: Date.now() + 24 * 60 * 60 * 1000,
   };
 
   try {
-    await setDoc(doc(db, 'statuses', statusId), {
-      ...basePayload,
-      visibleTo: audience.visibleTo,
-    });
+    await setDoc(doc(db, 'statuses', statusId), payload);
     return statusId;
   } catch (err) {
     // A retry after a lost response: if our own document already exists the publish did succeed.
@@ -1766,45 +1785,36 @@ export async function publishStatusUpdate(params: {
     } catch {
       // fall through to the original error
     }
-    const code = (err as { code?: string })?.code || '';
-    const msg = err instanceof Error ? err.message.toLowerCase() : '';
-    const isPermDenied = code === 'permission-denied' || msg.includes('missing or insufficient permissions');
-    if (isPermDenied) {
-      // Fallback if pre-deploy Firestore rules reject the new `visibleTo` key
-      try {
-        await setDoc(doc(db, 'statuses', statusId), basePayload);
-        return statusId;
-      } catch (retryErr) {
-        handleFirestoreError(retryErr, OperationType.CREATE, path);
-      }
-    }
     handleFirestoreError(err, OperationType.CREATE, path);
   }
   return statusId;
 }
 
-export async function fetchActiveStatusesSnapshot(myUid: string): Promise<StatusUpdate[]> {
+export async function fetchActiveStatusesSnapshot(
+  myUid: string,
+  onError?: (message: string) => void
+): Promise<StatusUpdate[]> {
   if (!myUid) return [];
-  const queries = [
-    query(collection(db, 'statuses'), where('uid', '==', myUid), limit(50)),
-    query(collection(db, 'statuses'), where('visibleTo', 'array-contains', myUid), limit(100)),
-    query(collection(db, 'statuses'), where('includedUids', 'array-contains', myUid), limit(100)),
-    query(collection(db, 'statuses'), where('privacyMode', '==', 'everyone'), limit(100)),
-    query(collection(db, 'statuses'), where('privacy', '==', 'everyone'), limit(100)),
-    query(
-      collection(db, 'statuses'),
-      where('expiresAtMs', '>', Date.now() - 60_000),
-      orderBy('expiresAtMs', 'desc'),
-      limit(100)
-    ),
+  const queries: Array<[string, ReturnType<typeof query>]> = [
+    ['own', query(collection(db, 'statuses'), where('uid', '==', myUid), limit(50))],
+    ['visibleTo', query(collection(db, 'statuses'), where('visibleTo', 'array-contains', myUid), limit(100))],
+    ['everyoneMode', query(collection(db, 'statuses'), where('privacyMode', '==', 'everyone'), limit(100))],
   ];
 
-  const snaps = await Promise.allSettled(queries.map((q) => getDocs(q)));
+  const snaps = await Promise.allSettled(queries.map(([, q]) => getDocs(q)));
   const now = Date.now();
   const merged = new Map<string, StatusUpdate>();
+  const errors: string[] = [];
 
-  snaps.forEach((res) => {
-    if (res.status !== 'fulfilled') return;
+  snaps.forEach((res, idx) => {
+    const key = queries[idx][0];
+    if (res.status !== 'fulfilled') {
+      const reason = res.reason;
+      const msg = reason instanceof Error ? reason.message : String(reason || 'Query failed');
+      console.warn(`Status fetch [${key}] failed:`, reason);
+      errors.push(`${key}: ${msg}`);
+      return;
+    }
     res.value.docs.forEach((d) => {
       const st = { id: d.id, ...(d.data() as Omit<StatusUpdate, 'id'>) };
       if (typeof st.expiresAtMs === 'number' && st.expiresAtMs > now) {
@@ -1813,23 +1823,26 @@ export async function fetchActiveStatusesSnapshot(myUid: string): Promise<Status
     });
   });
 
+  if (errors.length > 0 && onError) {
+    onError(errors[0]);
+  }
+
   return Array.from(merged.values()).sort((a, b) => b.expiresAtMs - a.expiresAtMs);
 }
 
 export function subscribeActiveStatuses(
   myUid: string,
-  cb: (statuses: StatusUpdate[]) => void
+  cb: (statuses: StatusUpdate[]) => void,
+  onError?: (message: string) => void
 ): () => void {
   const bucketMaps = {
     own: new Map<string, StatusUpdate>(),
     visibleTo: new Map<string, StatusUpdate>(),
-    included: new Map<string, StatusUpdate>(),
     everyoneMode: new Map<string, StatusUpdate>(),
-    everyoneLegacy: new Map<string, StatusUpdate>(),
-    legacyCompat: new Map<string, StatusUpdate>(),
   };
   const readyBuckets = new Set<keyof typeof bucketMaps>();
   const prunedIds = new Set<string>();
+  const failedBuckets = new Map<keyof typeof bucketMaps, string>();
 
   const emitCombined = () => {
     if (readyBuckets.size === 0) return;
@@ -1838,10 +1851,7 @@ export function subscribeActiveStatuses(
 
     const allBuckets: Array<[keyof typeof bucketMaps, Map<string, StatusUpdate>]> = [
       ['visibleTo', bucketMaps.visibleTo],
-      ['included', bucketMaps.included],
       ['everyoneMode', bucketMaps.everyoneMode],
-      ['everyoneLegacy', bucketMaps.everyoneLegacy],
-      ['legacyCompat', bucketMaps.legacyCompat],
       ['own', bucketMaps.own],
     ];
 
@@ -1862,13 +1872,16 @@ export function subscribeActiveStatuses(
 
   const attachBucket = (
     key: keyof typeof bucketMaps,
-    qRef: ReturnType<typeof query>,
-    unsubscribeOnPermissionDenied = false
+    qRef: ReturnType<typeof query>
   ): (() => void) => {
     let unsub: (() => void) | null = null;
     unsub = onSnapshot(
       qRef,
       (snap) => {
+        failedBuckets.delete(key);
+        if (failedBuckets.size === 0 && onError) {
+          onError('');
+        }
         const map = bucketMaps[key];
         map.clear();
         snap.docs.forEach((d) => {
@@ -1878,18 +1891,21 @@ export function subscribeActiveStatuses(
         emitCombined();
       },
       (err) => {
-        const code = (err as { code?: string })?.code || '';
-        if (unsubscribeOnPermissionDenied && code === 'permission-denied') {
-          bucketMaps[key].clear();
-          unsub?.();
-          return;
-        }
         if (isConnectivityOrOfflineError(err)) {
           handleSnapshotError(err, OperationType.LIST, 'statuses');
           return;
         }
-        // Avoid crashing all other scoped listeners if one bucket hits a transient error
-        console.warn(`Status listener [${key}] warning:`, err);
+        const code = (err as { code?: string })?.code || '';
+        const detail = err instanceof Error ? err.message : String(err || 'Permission denied');
+        console.warn(`Status listener [${key}] error:`, err);
+        failedBuckets.set(key, `${code || key}: ${detail}`);
+        if (onError) {
+          onError(
+            code === 'permission-denied'
+              ? 'Status sync blocked by Firestore security rules. Please deploy the latest rules.'
+              : `Status sync error (${key}): ${detail}`
+          );
+        }
       }
     );
     return () => unsub?.();
@@ -1902,26 +1918,8 @@ export function subscribeActiveStatuses(
       query(collection(db, 'statuses'), where('visibleTo', 'array-contains', myUid), limit(100))
     ),
     attachBucket(
-      'included',
-      query(collection(db, 'statuses'), where('includedUids', 'array-contains', myUid), limit(100))
-    ),
-    attachBucket(
       'everyoneMode',
       query(collection(db, 'statuses'), where('privacyMode', '==', 'everyone'), limit(100))
-    ),
-    attachBucket(
-      'everyoneLegacy',
-      query(collection(db, 'statuses'), where('privacy', '==', 'everyone'), limit(100))
-    ),
-    attachBucket(
-      'legacyCompat',
-      query(
-        collection(db, 'statuses'),
-        where('expiresAtMs', '>', Date.now() - 60_000),
-        orderBy('expiresAtMs', 'desc'),
-        limit(100)
-      ),
-      true
     ),
   ];
 

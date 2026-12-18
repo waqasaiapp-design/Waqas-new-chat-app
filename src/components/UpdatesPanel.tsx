@@ -36,6 +36,7 @@ import {
   sendChatMessage,
   startDirectConversation,
   subscribeActiveStatuses,
+  syncMyActiveStatusesAudience,
   updateUserProfile,
 } from '../lib/chatService';
 import { formatAppError } from '../lib/firebase';
@@ -115,6 +116,7 @@ function formatStatusTime(ts: unknown, expiresAtMs: number): string {
 function statusVideoPoster(url: string): string {
   if (!url.startsWith('https://res.cloudinary.com/') || !url.includes('/video/upload/')) return '';
   return url
+    .replace('/video/upload/f_mp4,vc_h264/', '/video/upload/')
     .replace('/video/upload/', '/video/upload/so_0,w_480,f_jpg/')
     .replace(/\.[a-z0-9]+(\?.*)?$/i, '.jpg');
 }
@@ -230,6 +232,7 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
   const [publishPhase, setPublishPhase] = useState<'idle' | 'uploading' | 'saving'>('idle');
   const [privacyError, setPrivacyError] = useState('');
   const [deleteError, setDeleteError] = useState('');
+  const [feedError, setFeedError] = useState('');
 
   // Status Privacy Modal state
   const [showPrivacyModal, setShowPrivacyModal] = useState(false);
@@ -299,12 +302,18 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
         setStatuses((prev) => (prev.length > 0 ? prev : cached));
       }
     });
-    const unsub = subscribeActiveStatuses(myProfile.uid, (fresh) => {
-      if (!active) return;
-      setStatuses(fresh);
-      setNowMs(Date.now());
-      saveCachedStatuses(myProfile.uid, fresh).catch(() => {});
-    });
+    const unsub = subscribeActiveStatuses(
+      myProfile.uid,
+      (fresh) => {
+        if (!active) return;
+        setStatuses(fresh);
+        setNowMs(Date.now());
+        saveCachedStatuses(myProfile.uid, fresh).catch(() => {});
+      },
+      (errMessage) => {
+        if (active) setFeedError(errMessage);
+      }
+    );
     return () => {
       active = false;
       unsub();
@@ -401,7 +410,15 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
     setRefreshingFeed(true);
     try {
       setNowMs(Date.now());
-      const fresh = await fetchActiveStatusesSnapshot(myProfile.uid);
+      setFeedError('');
+      await syncMyActiveStatusesAudience(
+        myProfile.uid,
+        [...Array.from(contactUidSet), ...directPeerUids],
+        Array.from(blockedUidSet)
+      );
+      const fresh = await fetchActiveStatusesSnapshot(myProfile.uid, (msg) => {
+        setFeedError(`Status refresh warning: ${msg}`);
+      });
       setStatuses(fresh);
       saveCachedStatuses(myProfile.uid, fresh).catch(() => {});
       await refreshPeerPermissions();
@@ -756,7 +773,15 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
       if (!statusIdRef.current) {
         statusIdRef.current = `st_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
       }
-      const base = { myProfile, statusId: statusIdRef.current, privacyMode, excludedUids, includedUids };
+      const base = {
+        myProfile,
+        statusId: statusIdRef.current,
+        privacyMode,
+        excludedUids,
+        includedUids,
+        extraCandidateUids: [...Array.from(contactUidSet), ...directPeerUids],
+        extraBlockedUids: Array.from(blockedUidSet),
+      };
 
       if (composeType === 'text') {
         await publishStatusUpdate({ ...base, type: 'text', text: statusText.trim(), bgColor, fontStyle, mediaUrl: '', caption: '' });
@@ -972,6 +997,13 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
         </div>
       </div>
 
+      {feedError && (
+        <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-300 flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 shrink-0" />
+          <span>{feedError}</span>
+        </div>
+      )}
+
       {/* My Status Section */}
       <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111B21] p-4 space-y-3">
         <div className="flex items-center justify-between gap-3">
@@ -1063,14 +1095,6 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
                         className="w-full h-full object-cover"
                       />
                     ) : st.type === 'video' && st.mediaUrl ? (
-                      <video
-                        src={st.mediaUrl}
-                        muted
-                        playsInline
-                        preload="metadata"
-                        className="w-full h-full object-cover"
-                      />
-                    ) : st.type === 'video' ? (
                       statusVideoPoster(st.mediaUrl) ? (
                         <img
                           src={statusVideoPoster(st.mediaUrl)}
@@ -1079,7 +1103,13 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
                           className="w-full h-full object-cover"
                         />
                       ) : (
-                        'VID'
+                        <video
+                          src={st.mediaUrl}
+                          muted
+                          playsInline
+                          preload="metadata"
+                          className="w-full h-full object-cover"
+                        />
                       )
                     ) : (
                       st.text.slice(0, 2).toUpperCase()
@@ -1705,6 +1735,10 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
                         vid.play().catch(() => {});
                       }
                     });
+                  }}
+                  onCanPlay={() => {
+                    setMediaLoading(false);
+                    setMediaError(false);
                   }}
                   onError={() => {
                     setMediaLoading(false);

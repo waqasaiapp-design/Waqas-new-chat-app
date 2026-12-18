@@ -84,3 +84,72 @@ test('expiry sweep: a failed media delete keeps the document so the next run ret
   assert.deepEqual(deleted, ['s1']);
   assert.equal(r2.deletedDocs, 1);
 });
+
+test('buildStatusAudience clears stale includedUids/excludedUids and keeps friends in visibleTo for everyone', async () => {
+  const { buildStatusAudience } = await import('../src/lib/statusVisibility.ts');
+
+  const contactsOut = buildStatusAudience({
+    ownerUid: 'me',
+    privacyMode: 'contacts',
+    contactUids: ['b', 'a'],
+    allowedViewerUids: ['c'],
+    directPeerUids: ['d'],
+    blockedUids: ['d'],
+    excludedUids: ['a'],
+    includedUids: ['z'],
+  });
+  assert.deepEqual(contactsOut, {
+    excludedUids: [],
+    includedUids: [],
+    visibleTo: ['a', 'b', 'c'],
+  });
+
+  const exceptOut = buildStatusAudience({
+    ownerUid: 'me',
+    privacyMode: 'except',
+    contactUids: ['a', 'b', 'c'],
+    allowedViewerUids: [],
+    directPeerUids: [],
+    blockedUids: [],
+    excludedUids: ['b'],
+    includedUids: ['z'],
+  });
+  assert.deepEqual(exceptOut, {
+    excludedUids: ['b'],
+    includedUids: [],
+    visibleTo: ['a', 'c'],
+  });
+
+  const onlyOut = buildStatusAudience({
+    ownerUid: 'me',
+    privacyMode: 'only',
+    contactUids: ['a', 'b'],
+    allowedViewerUids: [],
+    directPeerUids: [],
+    blockedUids: ['x'],
+    excludedUids: ['a'],
+    includedUids: ['b', 'x'],
+  });
+  assert.deepEqual(onlyOut, {
+    excludedUids: [],
+    includedUids: ['b'],
+    visibleTo: ['b'],
+  });
+
+  const everyoneOut = buildStatusAudience({
+    ownerUid: 'me',
+    privacyMode: 'everyone',
+    contactUids: ['b', 'a'],
+    allowedViewerUids: [],
+    directPeerUids: ['c'],
+    blockedUids: ['c'],
+    excludedUids: ['a'],
+    includedUids: ['b'],
+  });
+  assert.deepEqual(everyoneOut, {
+    excludedUids: [],
+    includedUids: [],
+    visibleTo: ['a', 'b'],
+  });
+});
+

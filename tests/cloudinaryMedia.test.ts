@@ -142,3 +142,29 @@ test('deleteStatusAssetByUrl only deletes status assets, never chat or avatar me
   assert.equal(await m.deleteStatusAssetByUrl(`${base}/video/upload/f_mp4,vc_h264/v1/waqas-chat/status/u1/a.mp4`), true);
   assert.ok(calls.some((c) => /destroy/.test(c.url) && /waqas-chat%2Fstatus%2Fu1%2Fa|waqas-chat\/status\/u1\/a/.test(c.body + c.url)));
 });
+
+test('deleteStatusAssetByUrl enforces ownerUid when supplied', async () => {
+  calls.length = 0;
+  const base = 'https://res.cloudinary.com/democloud';
+  assert.equal(
+    await m.deleteStatusAssetByUrl(`${base}/image/upload/v1/waqas-chat/status/u1/a.jpg`, 'u2'),
+    false
+  );
+  assert.equal(calls.length, 0, 'cross-user status delete must not call Cloudinary');
+  assert.equal(
+    await m.deleteStatusAssetByUrl(`${base}/image/upload/v1/waqas-chat/status/u1/a.jpg`, 'u1'),
+    true
+  );
+  assert.equal(calls.length, 1);
+});
+
+test('getCloudinaryDiagnostic returns only non-secret status fields', () => {
+  const diag = m.getCloudinaryDiagnostic();
+  assert.equal(diag.enabled, true);
+  assert.equal(diag.reason, 'configured_url');
+  assert.equal(diag.cloudNameConfigured, true);
+  const serialized = JSON.stringify(diag);
+  assert.ok(!serialized.includes('testsecret'), 'secret must never appear in diagnostic');
+  assert.ok(!serialized.includes('testkey'), 'api key must never appear in diagnostic');
+});
+

@@ -44,7 +44,9 @@ export function buildStatusAudience(params: {
 
   const cleanExcluded = Array.from(
     new Set((params.excludedUids || []).filter((u) => Boolean(u) && u !== ownerUid))
-  ).slice(0, 200);
+  )
+    .sort()
+    .slice(0, 200);
   const excludedSet = new Set(cleanExcluded);
 
   const cleanIncluded = Array.from(
@@ -53,19 +55,13 @@ export function buildStatusAudience(params: {
         (u) => Boolean(u) && u !== ownerUid && !blockedSet.has(u)
       )
     )
-  ).slice(0, 200);
-
-  if (privacyMode === 'everyone') {
-    return {
-      excludedUids: cleanExcluded,
-      includedUids: cleanIncluded,
-      visibleTo: [],
-    };
-  }
+  )
+    .sort()
+    .slice(0, 200);
 
   if (privacyMode === 'only') {
     return {
-      excludedUids: cleanExcluded,
+      excludedUids: [],
       includedUids: cleanIncluded,
       visibleTo: cleanIncluded.slice(0, 500),
     };
@@ -77,17 +73,28 @@ export function buildStatusAudience(params: {
         (u) => Boolean(u) && u !== ownerUid && !blockedSet.has(u)
       )
     )
-  );
+  ).sort();
 
-  const visibleTo =
-    privacyMode === 'except'
-      ? friendUnion.filter((u) => !excludedSet.has(u)).slice(0, 500)
-      : friendUnion.slice(0, 500);
+  if (privacyMode === 'everyone') {
+    return {
+      excludedUids: [],
+      includedUids: [],
+      visibleTo: friendUnion.slice(0, 500),
+    };
+  }
+
+  if (privacyMode === 'except') {
+    return {
+      excludedUids: cleanExcluded,
+      includedUids: [],
+      visibleTo: friendUnion.filter((u) => !excludedSet.has(u)).slice(0, 500),
+    };
+  }
 
   return {
-    excludedUids: cleanExcluded,
-    includedUids: cleanIncluded,
-    visibleTo,
+    excludedUids: [],
+    includedUids: [],
+    visibleTo: friendUnion.slice(0, 500),
   };
 }
 

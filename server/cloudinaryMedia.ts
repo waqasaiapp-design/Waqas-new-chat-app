@@ -1,8 +1,7 @@
+import 'dotenv/config';
 import fs from 'fs';
 import path from 'path';
-import { v2 as cloudinary } from 'cloudinary';
 
-export { cloudinary };
 const UPLOADS_DIR = path.resolve(process.cwd(), 'uploads');
 const MAX_MEDIA_UPLOAD_BYTES = (() => {
   const raw = Number(process.env.MAX_MEDIA_UPLOAD_BYTES || '');
@@ -12,21 +11,127 @@ const MAX_MEDIA_UPLOAD_BYTES = (() => {
 })();
 
 // ---------------------------------------------------------------------------
-// Cloudinary media storage. Credentials come ONLY from the CLOUDINARY_URL
-// environment variable (cloudinary://key:secret@cloud). The secret never leaves
-// the server and is never logged or sent to clients.
+// Cloudinary media storage. Credentials come ONLY from server environment
+// variables — either:
+//   - CLOUDINARY_URL=cloudinary://<api_key>:<api_secret>@<cloud_name>
+//   - or CLOUDINARY_CLOUD_NAME + CLOUDINARY_API_KEY + CLOUDINARY_API_SECRET
+// Secrets never leave the server and are never logged or sent to clients.
 // ---------------------------------------------------------------------------
-export const CLOUDINARY_ENABLED = /^cloudinary:\/\/[^:\s]+:[^@\s]+@[^\s/?]+(\?\S*)?$/.test(
-  (process.env.CLOUDINARY_URL || '').trim()
-);
-if (CLOUDINARY_ENABLED) {
-  cloudinary.config({ secure: true });
-} else {
-  console.warn(
-    'CLOUDINARY_URL is not set or invalid; media uploads fall back to local disk storage (not persistent on Railway).'
-  );
+export type CloudinaryConfigReason =
+  | 'configured_url'
+  | 'configured_vars'
+  | 'missing'
+  | 'invalid_url'
+  | 'partial_vars';
+
+const CLOUDINARY_URL_RE = /^cloudinary:\/\/[^:\s]+:[^@\s]+@[^\s/?]+(\?\S*)?$/;
+
+function stripSurroundingQuotes(raw: string): string {
+  return raw.trim().replace(/^["']|["']$/g, '').trim();
 }
-export const CLOUDINARY_CLOUD_NAME = CLOUDINARY_ENABLED ? cloudinary.config().cloud_name || '' : '';
+
+const rawCloudinaryUrl = stripSurroundingQuotes(process.env.CLOUDINARY_URL || '');
+const rawCloudName = stripSurroundingQuotes(process.env.CLOUDINARY_CLOUD_NAME || '');
+const rawApiKey = stripSurroundingQuotes(process.env.CLOUDINARY_API_KEY || '');
+const rawApiSecret = stripSurroundingQuotes(process.env.CLOUDINARY_API_SECRET || '');
+
+// Prevent the Cloudinary SDK from throwing at module-load time when a hosting
+// dashboard passes a quoted or malformed CLOUDINARY_URL.
+if (rawCloudinaryUrl) {
+  if (CLOUDINARY_URL_RE.test(rawCloudinaryUrl)) {
+    process.env.CLOUDINARY_URL = rawCloudinaryUrl;
+  } else {
+    delete process.env.CLOUDINARY_URL;
+  }
+}
+
+const { v2: cloudinary } = await import('cloudinary');
+export { cloudinary };
+
+function initCloudinaryFromEnv(): {
+  enabled: boolean;
+  reason: CloudinaryConfigReason;
+  cloudName: string;
+  message: string;
+} {
+  if (rawCloudinaryUrl) {
+    if (!CLOUDINARY_URL_RE.test(rawCloudinaryUrl)) {
+      return {
+        enabled: false,
+        reason: 'invalid_url',
+        cloudName: '',
+        message:
+          'CLOUDINARY_URL is set but invalid. Expected format: cloudinary://<api_key>:<api_secret>@<cloud_name> (no spaces or extra quotes).',
+      };
+    }
+    cloudinary.config({ secure: true });
+    const detectedCloud = cloudinary.config().cloud_name || '';
+    if (!detectedCloud) {
+      return {
+        enabled: false,
+        reason: 'invalid_url',
+        cloudName: '',
+        message: 'CLOUDINARY_URL could not be parsed for a cloud name.',
+      };
+    }
+    return {
+      enabled: true,
+      reason: 'configured_url',
+      cloudName: detectedCloud,
+      message: 'Cloudinary configured from CLOUDINARY_URL.',
+    };
+  }
+
+  const presentSeparate = [rawCloudName, rawApiKey, rawApiSecret].filter(Boolean).length;
+  if (presentSeparate === 3) {
+    cloudinary.config({
+      cloud_name: rawCloudName,
+      api_key: rawApiKey,
+      api_secret: rawApiSecret,
+      secure: true,
+    });
+    return {
+      enabled: true,
+      reason: 'configured_vars',
+      cloudName: rawCloudName,
+      message: 'Cloudinary configured from CLOUDINARY_CLOUD_NAME/API_KEY/API_SECRET.',
+    };
+  }
+
+  if (presentSeparate > 0) {
+    return {
+      enabled: false,
+      reason: 'partial_vars',
+      cloudName: '',
+      message:
+        'Cloudinary configuration is incomplete: set all three of CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET (or set CLOUDINARY_URL).',
+    };
+  }
+
+  return {
+    enabled: false,
+    reason: 'missing',
+    cloudName: '',
+    message:
+      'Cloudinary credentials are not set. Set CLOUDINARY_URL (or CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET) on the server.',
+  };
+}
+
+const cloudinaryInit = initCloudinaryFromEnv();
+
+export const CLOUDINARY_ENABLED = cloudinaryInit.enabled;
+export const CLOUDINARY_CONFIG_REASON: CloudinaryConfigReason = cloudinaryInit.reason;
+export const CLOUDINARY_CONFIG_MESSAGE = cloudinaryInit.message;
+export const CLOUDINARY_CLOUD_NAME = cloudinaryInit.cloudName;
+
+if (CLOUDINARY_ENABLED) {
+  console.info(
+    `[cloudinary] Initialized (${CLOUDINARY_CONFIG_REASON}) for cloud "${CLOUDINARY_CLOUD_NAME}".`
+  );
+} else {
+  console.warn(`[cloudinary] Disabled (${CLOUDINARY_CONFIG_REASON}): ${CLOUDINARY_CONFIG_MESSAGE}`);
+}
+
 export const CLOUDINARY_ROOT_FOLDER = 'waqas-chat';
 export const TMP_UPLOADS_DIR = path.resolve(UPLOADS_DIR, '.tmp');
 fs.mkdirSync(TMP_UPLOADS_DIR, { recursive: true });
@@ -212,13 +317,27 @@ export async function sweepExpiredStatusMedia(): Promise<void> {
 
 // Delete one status asset by URL. Only files under waqas-chat/status/ are ever touched, so a status
 // document that points at chat or avatar media cannot cause that media to be deleted.
-// Returns true if an asset was removed, false if the URL is not a status asset of ours.
-export async function deleteStatusAssetByUrl(mediaUrl: string): Promise<boolean> {
+// When ownerUid is supplied, only assets inside waqas-chat/status/<ownerUid>/ can be deleted.
+// Returns true if an asset was removed, false if the URL is not a matching status asset of ours.
+export async function deleteStatusAssetByUrl(mediaUrl: string, ownerUid?: string): Promise<boolean> {
   if (!CLOUDINARY_ENABLED) return false;
   const parsed = parseCloudinaryUrl(mediaUrl);
-  if (!parsed || !parsed.publicId.startsWith(`${CLOUDINARY_ROOT_FOLDER}/status/`)) return false;
+  const requiredPrefix = ownerUid
+    ? `${CLOUDINARY_ROOT_FOLDER}/status/${ownerUid.replace(/[^a-zA-Z0-9_-]/g, '')}/`
+    : `${CLOUDINARY_ROOT_FOLDER}/status/`;
+  if (!parsed || !parsed.publicId.startsWith(requiredPrefix)) return false;
   await cloudinary.uploader.destroy(parsed.publicId, { resource_type: parsed.resourceType, invalidate: true });
   return true;
+}
+
+export function getCloudinaryDiagnostic() {
+  return {
+    enabled: CLOUDINARY_ENABLED,
+    reason: CLOUDINARY_CONFIG_REASON,
+    cloudNameConfigured: Boolean(CLOUDINARY_CLOUD_NAME),
+    limitsBytes: CLOUDINARY_ENABLED ? CLOUDINARY_LIMITS_BYTES : null,
+    message: CLOUDINARY_CONFIG_MESSAGE,
+  };
 }
 
 export function safeUnlink(p: string | undefined): void {

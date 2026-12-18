@@ -1,4 +1,5 @@
-import { auth, ensureFreshVerifiedToken } from './firebase';
+import { getDownloadURL, ref, uploadBytesResumable } from 'firebase/storage';
+import { auth, ensureFreshVerifiedToken, storage } from './firebase';
 import {
   isVideoMediaFile,
   resolveStatusMediaMime,
@@ -8,59 +9,170 @@ import {
 export { isVideoMediaFile, resolveStatusMediaMime };
 
 export const AVATAR_ALLOWED_MIME_TYPES = new Set([
-  'image/heic',
-  'image/heif',
   'image/jpeg',
+  'image/jpg',
   'image/png',
   'image/webp',
   'image/gif',
 ]);
-export const AVATAR_MAX_BYTES = 5 * 1024 * 1024; // 5 MB (after resize)
-const AVATAR_MAX_SOURCE_BYTES = 30 * 1024 * 1024; // phone photos are shrunk in the browser before upload
+export const AVATAR_MAX_BYTES = 5 * 1024 * 1024; // 5 MB
 
-// Client-side ceiling only. The real per-file limit comes from the server (/api/media/limits) and depends on the
-// active storage provider: Cloudinary free plan 10 MB image / 100 MB video, Backblaze B2 up to B2_MAX_UPLOAD_MB (default 2 GB).
-export const MAX_MEDIA_UPLOAD_BYTES = 5 * 1024 * 1024 * 1024; // 5 GB
-const CHUNK_SIZE_BYTES = 4 * 1024 * 1024; // default for the legacy Cloudinary/local path; B2 chunk size comes from the server
-const MAX_CHUNK_ATTEMPTS = 5;
+// Raised from 25 MB to 500 MB across chat media, documents, and statuses
+export const MAX_MEDIA_UPLOAD_BYTES = 500 * 1024 * 1024; // 500 MB
+const CHUNK_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB chunks matching server.ts
+
+// Remember if Firebase Storage bucket is missing (404) so uploads skip stalled retries
+let firebaseStorageUnavailable = false;
+
+function isBucketUnavailableError(err: unknown): boolean {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code || '').toLowerCase()
+      : '';
+  const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+  return (
+    code === 'storage/bucket-not-found' ||
+    code === 'storage/project-not-found' ||
+    code === 'storage/object-not-found' ||
+    msg.includes('not found') ||
+    msg.includes('404') ||
+    msg.includes('bucket') ||
+    msg.includes('cors')
+  );
+}
+
+function inferMimeFromFilename(filename: string): string {
+  const ext = filename.split('.').pop()?.trim().toLowerCase() || '';
+  switch (ext) {
+    case 'jpg':
+    case 'jpeg':
+      return 'image/jpeg';
+    case 'png':
+      return 'image/png';
+    case 'webp':
+      return 'image/webp';
+    case 'gif':
+      return 'image/gif';
+    case 'heic':
+      return 'image/heic';
+    case 'heif':
+      return 'image/heif';
+    case 'mp4':
+    case 'm4v':
+      return 'video/mp4';
+    case 'mov':
+      return 'video/quicktime';
+    case 'webm':
+      return 'video/webm';
+    case 'mkv':
+      return 'video/x-matroska';
+    case '3gp':
+      return 'video/3gpp';
+    case 'mp3':
+      return 'audio/mpeg';
+    case 'm4a':
+      return 'audio/mp4';
+    case 'ogg':
+      return 'audio/ogg';
+    case 'wav':
+      return 'audio/wav';
+    case 'pdf':
+      return 'application/pdf';
+    default:
+      return '';
+  }
+}
 
 export interface ServerMediaLimits {
-  storage: 'b2' | 'cloudinary' | 'local' | 'unavailable';
-  chunkBytes?: number;
   imageBytes: number;
   videoBytes: number;
-  fileBytes: number;
-  avatarBytes: number;
-}
-let limitsPromise: Promise<ServerMediaLimits | null> | null = null;
-export function getServerMediaLimits(): Promise<ServerMediaLimits | null> {
-  if (!limitsPromise) {
-    limitsPromise = fetch('/api/media/limits')
-      .then((r) => (r.ok ? (r.json() as Promise<ServerMediaLimits>) : null))
-      .catch(() => null);
-    // Don't cache a failed lookup forever
-    limitsPromise.then((v) => {
-      if (!v) limitsPromise = null;
-    });
-  }
-  return limitsPromise;
+  rawBytes: number;
+  cloudinaryConfigured?: boolean;
+  mediaStorageProvider?: 'cloudinary' | 'local_disk_fallback' | 'unconfigured';
 }
 
-async function assertWithinServerLimit(file: Blob, mime: string, purpose: string): Promise<void> {
-  const limits = await getServerMediaLimits();
-  if (!limits) return; // server re-validates anyway
-  const max =
-    purpose === 'avatar'
-      ? limits.avatarBytes
-      : mime.startsWith('image/')
-        ? limits.imageBytes
-        : mime.startsWith('video/') || mime.startsWith('audio/')
-          ? limits.videoBytes
-          : limits.fileBytes;
-  if (file.size > max) {
-    const mb = Math.round(max / (1024 * 1024));
-    throw new MediaStorageError(`Media Storage error: File is too large. The limit for this type is ${mb} MB.`);
+let cachedServerMediaLimits: ServerMediaLimits | null | undefined;
+let serverLimitsPromise: Promise<ServerMediaLimits | null> | null = null;
+
+export function inferMediaMime(file: { name?: string; type?: string }): string {
+  const normalized = resolveStatusMediaMime(file);
+  if (normalized && normalized !== 'application/octet-stream') {
+    return normalized;
   }
+  return inferMimeFromFilename(file.name || '') || normalized;
+}
+
+export function withInferredMime(file: File): File {
+  const mime = inferMediaMime(file);
+  const current = (file.type || '').split(';')[0].trim().toLowerCase();
+  if (!mime || current === mime) {
+    return file;
+  }
+  try {
+    return new File([file], file.name, {
+      type: mime,
+      lastModified: file.lastModified,
+    });
+  } catch {
+    return file;
+  }
+}
+
+export async function getServerMediaLimits(): Promise<ServerMediaLimits | null> {
+  if (cachedServerMediaLimits !== undefined) {
+    return cachedServerMediaLimits;
+  }
+  if (serverLimitsPromise) {
+    return serverLimitsPromise;
+  }
+  serverLimitsPromise = (async () => {
+    try {
+      const res = await fetch('/api/health', { cache: 'no-store' });
+      if (!res.ok) return null;
+      const data = (await res.json()) as {
+        maxMediaUploadBytes?: number;
+        cloudinaryConfigured?: boolean;
+        mediaStorageProvider?: 'cloudinary' | 'local_disk_fallback' | 'unconfigured';
+        mediaLimits?: Partial<ServerMediaLimits>;
+      };
+      const fallback =
+        typeof data.maxMediaUploadBytes === 'number' && data.maxMediaUploadBytes > 0
+          ? data.maxMediaUploadBytes
+          : MAX_MEDIA_UPLOAD_BYTES;
+      const limits: ServerMediaLimits = {
+        imageBytes:
+          typeof data.mediaLimits?.imageBytes === 'number' && data.mediaLimits.imageBytes > 0
+            ? data.mediaLimits.imageBytes
+            : fallback,
+        videoBytes:
+          typeof data.mediaLimits?.videoBytes === 'number' && data.mediaLimits.videoBytes > 0
+            ? data.mediaLimits.videoBytes
+            : fallback,
+        rawBytes:
+          typeof data.mediaLimits?.rawBytes === 'number' && data.mediaLimits.rawBytes > 0
+            ? data.mediaLimits.rawBytes
+            : fallback,
+        cloudinaryConfigured: Boolean(data.cloudinaryConfigured),
+        mediaStorageProvider: data.mediaStorageProvider,
+      };
+      cachedServerMediaLimits = limits;
+      return limits;
+    } catch {
+      return null;
+    } finally {
+      serverLimitsPromise = null;
+    }
+  })();
+  return serverLimitsPromise;
+}
+
+function resolveAvatarMime(file: File): string {
+  const raw = (file.type || '').split(';')[0].trim().toLowerCase();
+  if (raw === 'image/jpg') return 'image/jpeg';
+  if (raw && AVATAR_ALLOWED_MIME_TYPES.has(raw)) return raw;
+  const inferred = inferMimeFromFilename(file.name || '');
+  if (inferred && AVATAR_ALLOWED_MIME_TYPES.has(inferred)) return inferred;
+  return raw || 'unknown';
 }
 
 export class MediaStorageError extends Error {
@@ -75,11 +187,6 @@ export interface UploadedMediaResult {
   mediaName: string;
   mediaSize: number;
   mediaMime: string;
-  /** Cloudinary asset id (public_id) when stored on Cloudinary */
-  mediaPublicId?: string;
-  mediaResourceType?: string;
-  /** 'b2' when stored on Backblaze B2 */
-  mediaStorage?: string;
 }
 
 export interface UploadTaskHandle {
@@ -93,25 +200,12 @@ type ProgressCallback = (
   totalBytes?: number
 ) => void;
 
-/** Android/iOS pickers often return files with an empty or generic type; resolve from MIME alias or extension. */
-export function inferMediaMime(file: { type?: string; name?: string }): string {
-  return resolveStatusMediaMime(file);
-}
-
-/** Return the file with a reliable MIME type so the server accepts it. */
-export function withInferredMime(file: File): File {
-  const mime = inferMediaMime(file);
-  if (!mime || mime === file.type) return file;
-  return new File([file], file.name || `status.${mime.split('/')[1] || 'bin'}`, {
-    type: mime,
-    lastModified: file.lastModified,
-  });
-}
+export type MediaUploadPurpose = 'chat' | 'avatar' | 'status';
 
 function uploadSingleXhr(
   file: Blob,
   filename: string,
-  purpose: 'chat' | 'avatar' | 'status',
+  purpose: MediaUploadPurpose,
   token: string,
   onProgress?: ProgressCallback
 ): { promise: Promise<UploadedMediaResult>; abort: () => void } {
@@ -119,9 +213,11 @@ function uploadSingleXhr(
   const promise = new Promise<UploadedMediaResult>((resolve, reject) => {
     const formData = new FormData();
     formData.append('file', file, filename);
-    const endpoint = `/api/media/upload?purpose=${purpose}`;
+    const endpoint =
+      purpose === 'chat'
+        ? '/api/media/upload?purpose=chat'
+        : `/api/media/upload?purpose=${encodeURIComponent(purpose)}`;
     xhr.open('POST', endpoint, true);
-    xhr.timeout = 10 * 60 * 1000;
     xhr.setRequestHeader('Authorization', `Bearer ${token}`);
 
     xhr.upload.onprogress = (evt) => {
@@ -132,27 +228,30 @@ function uploadSingleXhr(
 
     xhr.onload = () => {
       try {
-        const parsed = JSON.parse(xhr.responseText || '{}');
+        const parsed = JSON.parse(xhr.responseText || '{}') as Partial<UploadedMediaResult> & {
+          error?: string;
+        };
         if (xhr.status >= 200 && xhr.status < 300) {
           resolve(parsed as UploadedMediaResult);
         } else {
-          reject(
-            new MediaStorageError(
-              `Media Storage error: ${parsed.error || `Upload failed (${xhr.status})`}`
-            )
-          );
+          const detail = parsed.error || `Upload failed (${xhr.status})`;
+          const err = new MediaStorageError(`Media Storage error: ${detail}`) as MediaStorageError & {
+            httpStatus?: number;
+          };
+          err.httpStatus = xhr.status;
+          reject(err);
         }
       } catch {
-        reject(new MediaStorageError(`Media Storage error: Upload failed (${xhr.status})`));
+        const err = new MediaStorageError(
+          `Media Storage error: Upload failed (${xhr.status})`
+        ) as MediaStorageError & { httpStatus?: number };
+        err.httpStatus = xhr.status;
+        reject(err);
       }
     };
 
     xhr.onerror = () => {
       reject(new MediaStorageError('Media Storage error: Network error during file upload.'));
-    };
-
-    xhr.ontimeout = () => {
-      reject(new MediaStorageError('Media Storage error: Upload timed out. Check your connection and retry.'));
     };
 
     xhr.onabort = () => {
@@ -165,74 +264,53 @@ function uploadSingleXhr(
   return { promise, abort: () => xhr.abort() };
 }
 
-
-async function uploadWithRetry(
+async function uploadSingleXhrWithRetry(
   file: Blob,
   filename: string,
-  purpose: 'chat' | 'avatar' | 'status',
-  user: NonNullable<typeof auth.currentUser>,
+  purpose: MediaUploadPurpose,
   onProgress: ProgressCallback | undefined,
-  registerCancel: (fn: () => void) => void
+  registerAbort: (abortFn: () => void) => void
 ): Promise<UploadedMediaResult> {
-  let canceled = false;
-  let abortCurrent: () => void = () => {};
-  registerCancel(() => {
-    canceled = true;
-    abortCurrent();
-  });
-  let lastErr: unknown = null;
-  for (let attempt = 1; attempt <= 3; attempt += 1) {
-    if (canceled) throw new MediaStorageError('Media Storage error: Upload canceled.');
-    try {
-      const token = await user.getIdToken();
-      const task = uploadSingleXhr(file, filename, purpose, token, onProgress);
-      abortCurrent = task.abort;
-      return await task.promise;
-    } catch (err) {
-      lastErr = err;
-      const msg = err instanceof Error ? err.message : '';
-      const transient = /Network error|timed out|\(5\d\d\)|storage upload failed/i.test(msg);
-      if (canceled || !transient || attempt === 3) break;
-      await new Promise((r) => setTimeout(r, 1000 * attempt));
-    }
+  const user = auth.currentUser;
+  if (!user) {
+    throw new MediaStorageError('Media Storage error: You must be signed in to upload files.');
   }
-  throw lastErr instanceof Error ? lastErr : new MediaStorageError('Media Storage error: Upload failed.');
+  const token = await user.getIdToken();
+  const first = uploadSingleXhr(file, filename, purpose, token, onProgress);
+  registerAbort(first.abort);
+  try {
+    return await first.promise;
+  } catch (err) {
+    const status = (err as { httpStatus?: number })?.httpStatus;
+    if (status === 401 && auth.currentUser) {
+      const freshToken = await auth.currentUser.getIdToken(true);
+      const retry = uploadSingleXhr(file, filename, purpose, freshToken, onProgress);
+      registerAbort(retry.abort);
+      return retry.promise;
+    }
+    throw err;
+  }
 }
 
 async function uploadChunkedExpress(
   file: Blob,
   filename: string,
   mimeType: string,
+  purpose: MediaUploadPurpose,
   uid: string,
   getToken: () => Promise<string>,
   onProgress: ProgressCallback | undefined,
-  registerCancel: (fn: () => void) => void,
-  purpose: 'chat' | 'status' = 'chat'
+  registerCancel: (fn: () => void) => void
 ): Promise<UploadedMediaResult> {
   const totalSize = file.size;
-  const limits = await getServerMediaLimits();
-  const useB2 = limits?.storage === 'b2';
-  const api = useB2 ? '/api/media/b2/upload' : '/api/media/upload';
-  let chunkSize = useB2 && limits?.chunkBytes ? limits.chunkBytes : CHUNK_SIZE_BYTES;
-  let totalChunks = Math.max(1, Math.ceil(totalSize / chunkSize));
-  const sessionKey = `waqas_chunk_sess:${useB2 ? 'b2:' : ''}${uid}:${filename}:${totalSize}`;
+  const totalChunks = Math.max(1, Math.ceil(totalSize / CHUNK_SIZE_BYTES));
+  const sessionKey = `waqas_chunk_sess:${uid}:${purpose}:${filename}:${totalSize}`;
 
   let canceled = false;
   let activeXhr: XMLHttpRequest | null = null;
-  let abortUrl = '';
   registerCancel(() => {
     canceled = true;
     activeXhr?.abort();
-    if (abortUrl) {
-      void getToken()
-        .then((t) => fetch(abortUrl, { method: 'DELETE', headers: { Authorization: `Bearer ${t}` } }))
-        .catch(() => {});
-      try {
-        sessionStorage.removeItem(sessionKey);
-      } catch {
-        // ignore
-      }
-    }
   });
 
   let token = await getToken();
@@ -243,7 +321,7 @@ async function uploadChunkedExpress(
   try {
     const savedId = sessionStorage.getItem(sessionKey);
     if (savedId) {
-      const statusRes = await fetch(`${api}/status/${encodeURIComponent(savedId)}`, {
+      const statusRes = await fetch(`/api/media/upload/status/${encodeURIComponent(savedId)}`, {
         headers: { Authorization: `Bearer ${token}` },
       });
       if (statusRes.ok) {
@@ -251,16 +329,9 @@ async function uploadChunkedExpress(
           uploadId: string;
           totalChunks: number;
           totalSize: number;
-          chunkSize?: number;
           receivedChunks: number[];
         };
-        const resumedChunkSize = statusData.chunkSize || chunkSize;
-        if (
-          statusData.totalSize === totalSize &&
-          statusData.totalChunks === Math.max(1, Math.ceil(totalSize / resumedChunkSize))
-        ) {
-          chunkSize = resumedChunkSize;
-          totalChunks = statusData.totalChunks;
+        if (statusData.totalSize === totalSize && statusData.totalChunks === totalChunks) {
           uploadId = statusData.uploadId;
           statusData.receivedChunks.forEach((idx) => receivedSet.add(idx));
         }
@@ -273,7 +344,7 @@ async function uploadChunkedExpress(
   }
 
   if (!uploadId) {
-    const initRes = await fetch(`${api}/init`, {
+    let initRes = await fetch('/api/media/upload/init', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -282,15 +353,30 @@ async function uploadChunkedExpress(
       body: JSON.stringify({
         filename,
         mimeType,
+        purpose,
         totalSize,
         totalChunks,
-        purpose,
       }),
     });
+    if (initRes.status === 401 && auth.currentUser) {
+      token = await auth.currentUser.getIdToken(true);
+      initRes = await fetch('/api/media/upload/init', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          filename,
+          mimeType,
+          purpose,
+          totalSize,
+          totalChunks,
+        }),
+      });
+    }
     const initJson = (await initRes.json().catch(() => ({}))) as {
       uploadId?: string;
-      chunkSize?: number;
-      totalChunks?: number;
       error?: string;
     };
     if (!initRes.ok || !initJson.uploadId) {
@@ -299,10 +385,6 @@ async function uploadChunkedExpress(
       );
     }
     uploadId = initJson.uploadId;
-    if (useB2 && initJson.chunkSize && initJson.totalChunks) {
-      chunkSize = initJson.chunkSize;
-      totalChunks = initJson.totalChunks;
-    }
     try {
       sessionStorage.setItem(sessionKey, uploadId);
     } catch {
@@ -310,13 +392,11 @@ async function uploadChunkedExpress(
     }
   }
 
-  if (useB2) abortUrl = `${api}/${encodeURIComponent(uploadId)}`;
-
   let completedBytes = 0;
   for (let i = 0; i < totalChunks; i += 1) {
     if (receivedSet.has(i)) {
-      const start = i * chunkSize;
-      const end = Math.min(totalSize, start + chunkSize);
+      const start = i * CHUNK_SIZE_BYTES;
+      const end = Math.min(totalSize, start + CHUNK_SIZE_BYTES);
       completedBytes += end - start;
     }
   }
@@ -328,15 +408,15 @@ async function uploadChunkedExpress(
     if (canceled) throw new MediaStorageError('Upload canceled.');
     if (receivedSet.has(idx)) continue;
 
-    const start = idx * chunkSize;
-    const end = Math.min(totalSize, start + chunkSize);
+    const start = idx * CHUNK_SIZE_BYTES;
+    const end = Math.min(totalSize, start + CHUNK_SIZE_BYTES);
     const slice = file.slice(start, end);
 
     let attempt = 0;
     let uploadedChunk = false;
     let lastChunkErr: unknown = null;
 
-    while (attempt < MAX_CHUNK_ATTEMPTS && !uploadedChunk) {
+    while (attempt < 3 && !uploadedChunk) {
       if (canceled) throw new MediaStorageError('Upload canceled.');
       attempt += 1;
       try {
@@ -346,7 +426,7 @@ async function uploadChunkedExpress(
           activeXhr = xhr;
           xhr.open(
             'PUT',
-            `${api}/${useB2 ? 'part' : 'chunk'}/${encodeURIComponent(uploadId)}/${idx}`,
+            `/api/media/upload/chunk/${encodeURIComponent(uploadId)}/${idx}`,
             true
           );
           xhr.setRequestHeader('Authorization', `Bearer ${token}`);
@@ -375,8 +455,7 @@ async function uploadChunkedExpress(
               } catch {
                 // ignore
               }
-              const fatal = xhr.status >= 400 && xhr.status < 500 && xhr.status !== 408 && xhr.status !== 429;
-              reject(Object.assign(new MediaStorageError(`Media Storage error: ${msg}`), { fatal }));
+              reject(new MediaStorageError(`Media Storage error: ${msg}`));
             }
           };
           xhr.onerror = () => {
@@ -402,24 +481,8 @@ async function uploadChunkedExpress(
       } catch (err) {
         lastChunkErr = err;
         if (canceled) throw err;
-        if ((err as { fatal?: boolean }).fatal) {
-          // Session gone or chunk rejected: retrying the same bytes cannot succeed; start fresh next time.
-          try {
-            sessionStorage.removeItem(sessionKey);
-          } catch {
-            // ignore
-          }
-          throw err;
-        }
-        if (attempt < MAX_CHUNK_ATTEMPTS) {
-          // Exponential backoff; when the phone is offline, wait for the connection before retrying.
-          if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-            await new Promise<void>((resolve) => {
-              const t = window.setTimeout(resolve, 30_000);
-              window.addEventListener('online', () => { window.clearTimeout(t); resolve(); }, { once: true });
-            });
-          }
-          await new Promise((r) => setTimeout(r, Math.min(15_000, 800 * 2 ** (attempt - 1))));
+        if (attempt < 3) {
+          await new Promise((r) => setTimeout(r, 800 * attempt));
         }
       }
     }
@@ -433,34 +496,18 @@ async function uploadChunkedExpress(
 
   if (canceled) throw new MediaStorageError('Upload canceled.');
 
-  type CompleteBody = (UploadedMediaResult & { error?: undefined }) | { error?: string };
-  let completeJson: CompleteBody = {};
-  let completeOk = false;
-  for (let attempt = 1; attempt <= 3 && !completeOk; attempt += 1) {
-    if (canceled) throw new MediaStorageError('Upload canceled.');
-    try {
-      token = await getToken();
-      const completeRes = await fetch(`${api}/complete/${encodeURIComponent(uploadId)}`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      completeJson = (await completeRes.json().catch(() => ({}))) as CompleteBody;
-      completeOk = completeRes.ok && 'mediaUrl' in completeJson;
-      if (!completeOk) {
-        const err = new MediaStorageError(
-          `Media Storage error: ${(completeJson as { error?: string }).error || `Assembly failed (${completeRes.status})`}`
-        );
-        // Only server-side (5xx) failures are worth retrying; the server keeps the uploaded chunks.
-        if (completeRes.status < 500 || attempt === 3) throw err;
-      }
-    } catch (err) {
-      if (err instanceof MediaStorageError || attempt === 3) throw err;
-      // network failure: fall through to retry
-    }
-    if (!completeOk) await new Promise((r) => setTimeout(r, 1500 * attempt));
-  }
-  if (!completeOk || !('mediaUrl' in completeJson)) {
-    throw new MediaStorageError('Media Storage error: Upload could not be completed.');
+  token = await getToken();
+  const completeRes = await fetch(`/api/media/upload/complete/${encodeURIComponent(uploadId)}`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const completeJson = (await completeRes.json().catch(() => ({}))) as
+    | (UploadedMediaResult & { error?: undefined })
+    | { error?: string };
+  if (!completeRes.ok || !('mediaUrl' in completeJson)) {
+    throw new MediaStorageError(
+      `Media Storage error: ${(completeJson as { error?: string }).error || `Assembly failed (${completeRes.status})`}`
+    );
   }
 
   try {
@@ -469,11 +516,11 @@ async function uploadChunkedExpress(
     // ignore
   }
   onProgress?.(100, totalSize, totalSize);
-  return completeJson as UploadedMediaResult;
+  return completeJson;
 }
 
 export function validateProfilePhotoFile(file: File): void {
-  const baseMime = (file.type || '').split(';')[0].trim().toLowerCase();
+  const baseMime = resolveAvatarMime(file);
   if (!AVATAR_ALLOWED_MIME_TYPES.has(baseMime)) {
     throw new MediaStorageError(
       `Media Storage error: Invalid profile photo type (${baseMime || 'unknown'}). Please choose a JPEG, PNG, WebP, or GIF image.`
@@ -482,34 +529,10 @@ export function validateProfilePhotoFile(file: File): void {
   if (file.size <= 0) {
     throw new MediaStorageError('Media Storage error: Selected image file is empty.');
   }
-  if (file.size > AVATAR_MAX_SOURCE_BYTES) {
+  if (file.size > AVATAR_MAX_BYTES) {
     throw new MediaStorageError(
-      'Media Storage error: Profile photo is too large. Please choose a smaller image.'
+      'Media Storage error: Profile photo exceeds the 5 MB maximum size limit.'
     );
-  }
-}
-
-// Resize large phone photos to 1024px JPEG in the browser; falls back to the original if the browser can't decode it.
-async function prepareAvatarFile(file: File): Promise<File> {
-  const baseMime = (file.type || '').split(';')[0].toLowerCase();
-  if (baseMime === 'image/gif' || (file.size <= 1024 * 1024 && baseMime !== 'image/heic' && baseMime !== 'image/heif')) {
-    return file;
-  }
-  try {
-    const bitmap = await createImageBitmap(file);
-    const scale = Math.min(1, 1024 / Math.max(bitmap.width, bitmap.height));
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
-    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return file;
-    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-    bitmap.close?.();
-    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.88));
-    if (!blob || blob.size === 0) return file;
-    return new File([blob], file.name.replace(/\.[^.]+$/, '') + '.jpg', { type: 'image/jpeg' });
-  } catch {
-    return file;
   }
 }
 
@@ -527,6 +550,7 @@ export function uploadProfilePhoto(
     };
   }
 
+  let canceled = false;
   let activeCancel: () => void = () => {};
 
   const promise = (async (): Promise<UploadedMediaResult> => {
@@ -537,32 +561,92 @@ export function uploadProfilePhoto(
       );
     }
     await ensureFreshVerifiedToken(user);
-    const prepared = await prepareAvatarFile(file);
-    if (prepared.size > AVATAR_MAX_BYTES) {
-      throw new MediaStorageError(
-        'Media Storage error: Profile photo exceeds the 5 MB maximum size limit.'
-      );
+    const baseMime = resolveAvatarMime(file);
+    const serverInfo = await getServerMediaLimits();
+
+    // When backend Cloudinary is configured (Railway / production), upload directly to Cloudinary
+    if (serverInfo?.cloudinaryConfigured || serverInfo?.mediaStorageProvider === 'unconfigured') {
+      const typedFile = file.type === baseMime ? file : file.slice(0, file.size, baseMime);
+      return uploadSingleXhrWithRetry(typedFile, file.name, 'avatar', onProgress, (abortFn) => {
+        activeCancel = abortFn;
+      });
     }
-    const xhrTask = uploadWithRetry(prepared, prepared.name, 'avatar', user, onProgress, (fn) => {
-      activeCancel = fn;
+
+    // Primary persistent storage fallback: Firebase Storage (`profile_photos/{uid}/...`) when bucket exists
+    if (storage && !firebaseStorageUnavailable) {
+      const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80) || 'avatar.jpg';
+      const storageRef = ref(storage, `profile_photos/${expectedUid}/${Date.now()}_${safeName}`);
+      try {
+        return await new Promise<UploadedMediaResult>((resolve, reject) => {
+          const uploadTask = uploadBytesResumable(storageRef, file, {
+            contentType: baseMime,
+            cacheControl: 'public, max-age=31536000',
+          });
+          activeCancel = () => uploadTask.cancel();
+          uploadTask.on(
+            'state_changed',
+            (snap) => {
+              if (snap.totalBytes > 0 && onProgress) {
+                onProgress(
+                  Math.round((snap.bytesTransferred / snap.totalBytes) * 100),
+                  snap.bytesTransferred,
+                  snap.totalBytes
+                );
+              }
+            },
+            (err) => reject(err),
+            async () => {
+              try {
+                const url = await getDownloadURL(uploadTask.snapshot.ref);
+                resolve({
+                  mediaUrl: url,
+                  mediaName: file.name.slice(0, 255),
+                  mediaSize: file.size,
+                  mediaMime: baseMime,
+                });
+              } catch (err) {
+                reject(err);
+              }
+            }
+          );
+        });
+      } catch (err: unknown) {
+        if (canceled) throw new MediaStorageError('Upload canceled.');
+        const code = (err as { code?: string })?.code || '';
+        if (
+          code === 'storage/unauthorized' ||
+          code === 'storage/canceled' ||
+          code === 'storage/quota-exceeded'
+        ) {
+          throw err;
+        }
+        if (isBucketUnavailableError(err)) {
+          firebaseStorageUnavailable = true;
+        }
+        console.warn('Firebase Storage profile photo upload fell back to Express avatar storage:', err);
+      }
+    }
+
+    const typedFile = file.type === baseMime ? file : file.slice(0, file.size, baseMime);
+    return uploadSingleXhrWithRetry(typedFile, file.name, 'avatar', onProgress, (abortFn) => {
+      activeCancel = abortFn;
     });
-    return xhrTask;
   })();
 
   return {
     promise,
     cancel: () => {
+      canceled = true;
       activeCancel();
     },
   };
 }
 
 export function uploadStatusMedia(
-  rawFile: File,
+  file: File,
   expectedUid: string,
   onProgress?: ProgressCallback
 ): UploadTaskHandle {
-  const file = withInferredMime(rawFile);
   const baseMime = resolveStatusMediaMime(file);
   if (!STATUS_ALLOWED_MIME_TYPES.has(baseMime)) {
     return {
@@ -577,12 +661,13 @@ export function uploadStatusMedia(
   if (file.size <= 0 || file.size > MAX_MEDIA_UPLOAD_BYTES) {
     return {
       promise: Promise.reject(
-        new MediaStorageError('Status media file must be at least 1 byte and within the server limit.')
+        new MediaStorageError('Status media file must be between 1 byte and 500 MB.')
       ),
       cancel: () => {},
     };
   }
 
+  let canceled = false;
   let activeCancel: () => void = () => {};
 
   const promise = (async (): Promise<UploadedMediaResult> => {
@@ -591,15 +676,85 @@ export function uploadStatusMedia(
       throw new MediaStorageError('You must be signed in to upload a status.');
     }
     await ensureFreshVerifiedToken(user);
+    const serverInfo = await getServerMediaLimits();
 
-    const handle = uploadMediaFile(file, file.name, onProgress, 'status');
-    activeCancel = handle.cancel;
-    return handle.promise;
+    // When backend Cloudinary is configured (or explicitly required on Railway), upload directly with purpose=status
+    // so the URL matches firestore.rules (waqas-chat/status/{uid}/...) and is stored permanently in Cloudinary.
+    if (serverInfo?.cloudinaryConfigured || serverInfo?.mediaStorageProvider === 'unconfigured') {
+      const typedBlob = file.type === baseMime ? file : file.slice(0, file.size, baseMime);
+      const handle = uploadMediaFile(typedBlob, file.name, onProgress, 'status', true);
+      activeCancel = handle.cancel;
+      const uploaded = await handle.promise;
+      return {
+        ...uploaded,
+        mediaMime: baseMime,
+      };
+    }
+
+    if (storage && !firebaseStorageUnavailable) {
+      const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80) || 'status';
+      const storageRef = ref(storage, `status_media/${expectedUid}/${Date.now()}_${safeName}`);
+      try {
+        const result = await new Promise<UploadedMediaResult>((resolve, reject) => {
+          const uploadTask = uploadBytesResumable(storageRef, file, {
+            contentType: baseMime,
+          });
+          activeCancel = () => uploadTask.cancel();
+          uploadTask.on(
+            'state_changed',
+            (snap) => {
+              if (snap.totalBytes > 0 && onProgress) {
+                onProgress(
+                  Math.round((snap.bytesTransferred / snap.totalBytes) * 100),
+                  snap.bytesTransferred,
+                  snap.totalBytes
+                );
+              }
+            },
+            (err) => reject(err),
+            async () => {
+              try {
+                const url = await getDownloadURL(uploadTask.snapshot.ref);
+                resolve({
+                  mediaUrl: url,
+                  mediaName: file.name.slice(0, 255),
+                  mediaSize: file.size,
+                  mediaMime: baseMime,
+                });
+              } catch (err) {
+                reject(err);
+              }
+            }
+          );
+        });
+        return result;
+      } catch (err: unknown) {
+        if (canceled) throw new MediaStorageError('Upload canceled.');
+        const code = (err as { code?: string })?.code || '';
+        if (code === 'storage/canceled') {
+          throw err;
+        }
+        if (isBucketUnavailableError(err)) {
+          firebaseStorageUnavailable = true;
+        }
+        console.warn('Firebase Storage status upload fell back to signed Express storage:', err);
+      }
+    }
+
+    const typedBlob = file.type === baseMime ? file : file.slice(0, file.size, baseMime);
+    const fallbackHandle = uploadMediaFile(typedBlob, file.name, onProgress, 'status', true);
+    activeCancel = fallbackHandle.cancel;
+    const uploaded = await fallbackHandle.promise;
+    return {
+      ...uploaded,
+      mediaMime: baseMime,
+    };
   })();
 
   return {
     promise,
     cancel: () => {
+      canceled = true;
       activeCancel();
     },
   };
@@ -609,7 +764,8 @@ export function uploadMediaFile(
   file: Blob,
   filename: string,
   onProgress?: ProgressCallback,
-  purpose: 'chat' | 'avatar' | 'status' = 'chat'
+  purpose: MediaUploadPurpose = 'chat',
+  skipFirebaseStorage = false
 ): UploadTaskHandle {
   const maxBytes = purpose === 'avatar' ? AVATAR_MAX_BYTES : MAX_MEDIA_UPLOAD_BYTES;
   if (file.size <= 0) {
@@ -628,6 +784,7 @@ export function uploadMediaFile(
     };
   }
 
+  let canceled = false;
   let activeCancel: () => void = () => {};
 
   const promise = (async (): Promise<UploadedMediaResult> => {
@@ -636,15 +793,84 @@ export function uploadMediaFile(
       throw new MediaStorageError('Media Storage error: You must be signed in to upload files.');
     }
     await ensureFreshVerifiedToken(user);
+    const rawMime = (file.type || '').split(';')[0].trim().toLowerCase();
     const baseMime =
-      (file.type || '').split(';')[0].trim().toLowerCase() || 'application/octet-stream';
-    await assertWithinServerLimit(file, baseMime, purpose);
+      rawMime === 'image/jpg'
+        ? 'image/jpeg'
+        : rawMime || inferMimeFromFilename(filename) || 'application/octet-stream';
 
-    // Chunked server upload (resumable, retried) for large files; single request for small ones.
-    // The backend validates the file and uploads it to Cloudinary with its own credentials.
-    if (file.size <= CHUNK_SIZE_BYTES || purpose === 'avatar') {
-      return uploadWithRetry(file, filename, purpose, user, onProgress, (fn) => {
-        activeCancel = fn;
+    if (purpose === 'avatar') {
+      const typedFile = file.type === baseMime ? file : file.slice(0, file.size, baseMime);
+      return uploadSingleXhrWithRetry(typedFile, filename, 'avatar', onProgress, (abortFn) => {
+        activeCancel = abortFn;
+      });
+    }
+
+    const serverInfo = await getServerMediaLimits();
+    const useBackendStorage =
+      skipFirebaseStorage ||
+      Boolean(serverInfo?.cloudinaryConfigured) ||
+      serverInfo?.mediaStorageProvider === 'unconfigured';
+
+    // Primary for large/standard chat files when backend Cloudinary is not active
+    if (storage && !useBackendStorage && !firebaseStorageUnavailable) {
+      const safeName = filename.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80) || 'attachment';
+      const storageRef = ref(storage, `chat_media/${user.uid}/${Date.now()}_${safeName}`);
+      try {
+        return await new Promise<UploadedMediaResult>((resolve, reject) => {
+          const uploadTask = uploadBytesResumable(storageRef, file, {
+            contentType: baseMime,
+          });
+          activeCancel = () => uploadTask.cancel();
+          uploadTask.on(
+            'state_changed',
+            (snap) => {
+              if (snap.totalBytes > 0 && onProgress) {
+                onProgress(
+                  Math.round((snap.bytesTransferred / snap.totalBytes) * 100),
+                  snap.bytesTransferred,
+                  snap.totalBytes
+                );
+              }
+            },
+            (err) => reject(err),
+            async () => {
+              try {
+                const url = await getDownloadURL(uploadTask.snapshot.ref);
+                resolve({
+                  mediaUrl: url,
+                  mediaName: filename.slice(0, 255),
+                  mediaSize: file.size,
+                  mediaMime: baseMime,
+                });
+              } catch (err) {
+                reject(err);
+              }
+            }
+          );
+        });
+      } catch (err: unknown) {
+        if (canceled) throw new MediaStorageError('Upload canceled.');
+        const code = (err as { code?: string })?.code || '';
+        if (
+          code === 'storage/unauthorized' ||
+          code === 'storage/canceled' ||
+          code === 'storage/quota-exceeded'
+        ) {
+          throw err;
+        }
+        if (isBucketUnavailableError(err)) {
+          firebaseStorageUnavailable = true;
+        }
+        console.warn('Firebase Storage chat upload fell back to Express chunked storage:', err);
+      }
+    }
+
+    // Backend upload (Cloudinary on Railway/production, or local fallback in dev preview)
+    if (file.size <= CHUNK_SIZE_BYTES) {
+      const typedFile = file.type === baseMime ? file : file.slice(0, file.size, baseMime);
+      return uploadSingleXhrWithRetry(typedFile, filename, purpose, onProgress, (abortFn) => {
+        activeCancel = abortFn;
       });
     }
 
@@ -652,6 +878,7 @@ export function uploadMediaFile(
       file,
       filename,
       baseMime,
+      purpose,
       user.uid,
       async () => {
         const u = auth.currentUser;
@@ -661,14 +888,14 @@ export function uploadMediaFile(
       onProgress,
       (fn) => {
         activeCancel = fn;
-      },
-      purpose === 'status' ? 'status' : 'chat'
+      }
     );
   })();
 
   return {
     promise,
     cancel: () => {
+      canceled = true;
       activeCancel();
     },
   };
@@ -749,54 +976,41 @@ function triggerBlobDownload(blob: Blob, filename: string): void {
   window.setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
-export async function deleteUploadedMediaFile(mediaUrl?: string, scope?: 'status'): Promise<void> {
+export async function deleteUploadedMediaFile(
+  mediaUrl?: string,
+  purpose?: MediaUploadPurpose
+): Promise<void> {
   if (!mediaUrl) return;
+  if (purpose === 'status' && mediaUrl.startsWith('https://res.cloudinary.com/')) {
+    try {
+      const token = await auth.currentUser?.getIdToken();
+      if (!token) return;
+      await fetch('/api/media/status-asset', {
+        method: 'DELETE',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ mediaUrl }),
+      });
+    } catch {
+      // Ignore cleanup errors; hourly Cloudinary sweeper is the backstop
+    }
+    return;
+  }
+  if (!mediaUrl.startsWith('/api/media/') || mediaUrl.startsWith('/api/media/avatars/')) {
+    return;
+  }
   try {
     const token = await auth.currentUser?.getIdToken();
     if (!token) return;
-    if (mediaUrl.startsWith('/api/media/b2/')) {
-      await fetch('/api/media/b2/delete', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ mediaUrl, ...(scope ? { scope } : {}) }),
-      });
-      return;
-    }
-    if (mediaUrl.startsWith('https://res.cloudinary.com/')) {
-      // Server enforces that the caller owns the asset; others' media is left untouched.
-      await fetch('/api/media/cloudinary/delete', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ mediaUrl, ...(scope ? { scope } : {}) }),
-      });
-      return;
-    }
-    if (!mediaUrl.startsWith('/api/media/') || mediaUrl.startsWith('/api/media/avatars/')) return;
     await fetch(mediaUrl, {
       method: 'DELETE',
-      headers: { Authorization: `Bearer ${token}` },
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
     });
   } catch {
     // Ignore cleanup errors if already removed
-  }
-}
-
-/** Duplicate a Cloudinary chat asset so a forwarded message is independent of the original. Falls back to the same URL. */
-export async function copyMediaForForward(mediaUrl: string): Promise<string> {
-  const isB2 = mediaUrl.startsWith('/api/media/b2/');
-  if (!isB2 && !mediaUrl.startsWith('https://res.cloudinary.com/')) return mediaUrl;
-  try {
-    const token = await auth.currentUser?.getIdToken();
-    if (!token) return mediaUrl;
-    const res = await fetch(isB2 ? '/api/media/b2/copy' : '/api/media/cloudinary/copy', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-      body: JSON.stringify({ mediaUrl }),
-    });
-    if (!res.ok) return mediaUrl;
-    const json = (await res.json()) as { mediaUrl?: string };
-    return json.mediaUrl || mediaUrl;
-  } catch {
-    return mediaUrl;
   }
 }

@@ -956,8 +956,14 @@ export default function App() {
   useEffect(() => {
     if (!myProfile?.uid) return;
     if (contacts.length === 0 && directPeerUids.length === 0) return;
+    const contactCandidateUids = contacts.filter((c) => !c.blocked).map((c) => c.contactUid);
+    const contactBlockedUids = contacts.filter((c) => c.blocked).map((c) => c.contactUid);
     syncAllowedViewersFromContacts(myProfile.uid, contacts, directPeerUids).catch(() => {});
-    syncMyActiveStatusesAudience(myProfile.uid).catch(() => {});
+    syncMyActiveStatusesAudience(
+      myProfile.uid,
+      [...contactCandidateUids, ...directPeerUids],
+      contactBlockedUids
+    ).catch(() => {});
   }, [myProfile?.uid, contacts, directPeerKey]);
 
   // Live onSnapshot subscriptions for active direct chat peers (up to 100)
