@@ -335,6 +335,7 @@ async function walkShareDirectory(params: {
  * 4. Existing WAQAS CHAT Photo/Video/Audio libraries + cached chat Documents/Voice Notes/Downloads
  */
 export async function scanAllPhoneContentIncremental(params?: {
+  myUid?: string | null;
   onProgress?: (p: ShareScanProgress) => void;
 }): Promise<ShareScanSummary> {
   if (activeShareScanPromise) return activeShareScanPromise;
