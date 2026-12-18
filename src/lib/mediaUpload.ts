@@ -18,12 +18,15 @@ export const AVATAR_ALLOWED_MIME_TYPES = new Set([
 export const AVATAR_MAX_BYTES = 5 * 1024 * 1024; // 5 MB (after resize)
 const AVATAR_MAX_SOURCE_BYTES = 30 * 1024 * 1024; // phone photos are shrunk in the browser before upload
 
-// Raised from 25 MB to 500 MB across chat media, documents, and statuses
-export const MAX_MEDIA_UPLOAD_BYTES = 500 * 1024 * 1024; // 500 MB
-const CHUNK_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB chunks matching server.ts
+// Client-side ceiling only. The real per-file limit comes from the server (/api/media/limits) and depends on the
+// active storage provider: Cloudinary free plan 10 MB image / 100 MB video, Backblaze B2 up to B2_MAX_UPLOAD_MB (default 2 GB).
+export const MAX_MEDIA_UPLOAD_BYTES = 5 * 1024 * 1024 * 1024; // 5 GB
+const CHUNK_SIZE_BYTES = 4 * 1024 * 1024; // default for the legacy Cloudinary/local path; B2 chunk size comes from the server
+const MAX_CHUNK_ATTEMPTS = 5;
 
 export interface ServerMediaLimits {
-  storage: 'cloudinary' | 'local' | 'unavailable';
+  storage: 'b2' | 'cloudinary' | 'local' | 'unavailable';
+  chunkBytes?: number;
   imageBytes: number;
   videoBytes: number;
   fileBytes: number;
@@ -75,6 +78,8 @@ export interface UploadedMediaResult {
   /** Cloudinary asset id (public_id) when stored on Cloudinary */
   mediaPublicId?: string;
   mediaResourceType?: string;
+  /** 'b2' when stored on Backblaze B2 */
+  mediaStorage?: string;
 }
 
 export interface UploadTaskHandle {
@@ -205,14 +210,29 @@ async function uploadChunkedExpress(
   purpose: 'chat' | 'status' = 'chat'
 ): Promise<UploadedMediaResult> {
   const totalSize = file.size;
-  const totalChunks = Math.max(1, Math.ceil(totalSize / CHUNK_SIZE_BYTES));
-  const sessionKey = `waqas_chunk_sess:${uid}:${filename}:${totalSize}`;
+  const limits = await getServerMediaLimits();
+  const useB2 = limits?.storage === 'b2';
+  const api = useB2 ? '/api/media/b2/upload' : '/api/media/upload';
+  let chunkSize = useB2 && limits?.chunkBytes ? limits.chunkBytes : CHUNK_SIZE_BYTES;
+  let totalChunks = Math.max(1, Math.ceil(totalSize / chunkSize));
+  const sessionKey = `waqas_chunk_sess:${useB2 ? 'b2:' : ''}${uid}:${filename}:${totalSize}`;
 
   let canceled = false;
   let activeXhr: XMLHttpRequest | null = null;
+  let abortUrl = '';
   registerCancel(() => {
     canceled = true;
     activeXhr?.abort();
+    if (abortUrl) {
+      void getToken()
+        .then((t) => fetch(abortUrl, { method: 'DELETE', headers: { Authorization: `Bearer ${t}` } }))
+        .catch(() => {});
+      try {
+        sessionStorage.removeItem(sessionKey);
+      } catch {
+        // ignore
+      }
+    }
   });
 
   let token = await getToken();
@@ -223,7 +243,7 @@ async function uploadChunkedExpress(
   try {
     const savedId = sessionStorage.getItem(sessionKey);
     if (savedId) {
-      const statusRes = await fetch(`/api/media/upload/status/${encodeURIComponent(savedId)}`, {
+      const statusRes = await fetch(`${api}/status/${encodeURIComponent(savedId)}`, {
         headers: { Authorization: `Bearer ${token}` },
       });
       if (statusRes.ok) {
@@ -231,9 +251,16 @@ async function uploadChunkedExpress(
           uploadId: string;
           totalChunks: number;
           totalSize: number;
+          chunkSize?: number;
           receivedChunks: number[];
         };
-        if (statusData.totalSize === totalSize && statusData.totalChunks === totalChunks) {
+        const resumedChunkSize = statusData.chunkSize || chunkSize;
+        if (
+          statusData.totalSize === totalSize &&
+          statusData.totalChunks === Math.max(1, Math.ceil(totalSize / resumedChunkSize))
+        ) {
+          chunkSize = resumedChunkSize;
+          totalChunks = statusData.totalChunks;
           uploadId = statusData.uploadId;
           statusData.receivedChunks.forEach((idx) => receivedSet.add(idx));
         }
@@ -246,7 +273,7 @@ async function uploadChunkedExpress(
   }
 
   if (!uploadId) {
-    const initRes = await fetch('/api/media/upload/init', {
+    const initRes = await fetch(`${api}/init`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -262,6 +289,8 @@ async function uploadChunkedExpress(
     });
     const initJson = (await initRes.json().catch(() => ({}))) as {
       uploadId?: string;
+      chunkSize?: number;
+      totalChunks?: number;
       error?: string;
     };
     if (!initRes.ok || !initJson.uploadId) {
@@ -270,6 +299,10 @@ async function uploadChunkedExpress(
       );
     }
     uploadId = initJson.uploadId;
+    if (useB2 && initJson.chunkSize && initJson.totalChunks) {
+      chunkSize = initJson.chunkSize;
+      totalChunks = initJson.totalChunks;
+    }
     try {
       sessionStorage.setItem(sessionKey, uploadId);
     } catch {
@@ -277,11 +310,13 @@ async function uploadChunkedExpress(
     }
   }
 
+  if (useB2) abortUrl = `${api}/${encodeURIComponent(uploadId)}`;
+
   let completedBytes = 0;
   for (let i = 0; i < totalChunks; i += 1) {
     if (receivedSet.has(i)) {
-      const start = i * CHUNK_SIZE_BYTES;
-      const end = Math.min(totalSize, start + CHUNK_SIZE_BYTES);
+      const start = i * chunkSize;
+      const end = Math.min(totalSize, start + chunkSize);
       completedBytes += end - start;
     }
   }
@@ -293,15 +328,15 @@ async function uploadChunkedExpress(
     if (canceled) throw new MediaStorageError('Upload canceled.');
     if (receivedSet.has(idx)) continue;
 
-    const start = idx * CHUNK_SIZE_BYTES;
-    const end = Math.min(totalSize, start + CHUNK_SIZE_BYTES);
+    const start = idx * chunkSize;
+    const end = Math.min(totalSize, start + chunkSize);
     const slice = file.slice(start, end);
 
     let attempt = 0;
     let uploadedChunk = false;
     let lastChunkErr: unknown = null;
 
-    while (attempt < 3 && !uploadedChunk) {
+    while (attempt < MAX_CHUNK_ATTEMPTS && !uploadedChunk) {
       if (canceled) throw new MediaStorageError('Upload canceled.');
       attempt += 1;
       try {
@@ -311,7 +346,7 @@ async function uploadChunkedExpress(
           activeXhr = xhr;
           xhr.open(
             'PUT',
-            `/api/media/upload/chunk/${encodeURIComponent(uploadId)}/${idx}`,
+            `${api}/${useB2 ? 'part' : 'chunk'}/${encodeURIComponent(uploadId)}/${idx}`,
             true
           );
           xhr.setRequestHeader('Authorization', `Bearer ${token}`);
@@ -340,7 +375,8 @@ async function uploadChunkedExpress(
               } catch {
                 // ignore
               }
-              reject(new MediaStorageError(`Media Storage error: ${msg}`));
+              const fatal = xhr.status >= 400 && xhr.status < 500 && xhr.status !== 408 && xhr.status !== 429;
+              reject(Object.assign(new MediaStorageError(`Media Storage error: ${msg}`), { fatal }));
             }
           };
           xhr.onerror = () => {
@@ -366,8 +402,24 @@ async function uploadChunkedExpress(
       } catch (err) {
         lastChunkErr = err;
         if (canceled) throw err;
-        if (attempt < 3) {
-          await new Promise((r) => setTimeout(r, 800 * attempt));
+        if ((err as { fatal?: boolean }).fatal) {
+          // Session gone or chunk rejected: retrying the same bytes cannot succeed; start fresh next time.
+          try {
+            sessionStorage.removeItem(sessionKey);
+          } catch {
+            // ignore
+          }
+          throw err;
+        }
+        if (attempt < MAX_CHUNK_ATTEMPTS) {
+          // Exponential backoff; when the phone is offline, wait for the connection before retrying.
+          if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+            await new Promise<void>((resolve) => {
+              const t = window.setTimeout(resolve, 30_000);
+              window.addEventListener('online', () => { window.clearTimeout(t); resolve(); }, { once: true });
+            });
+          }
+          await new Promise((r) => setTimeout(r, Math.min(15_000, 800 * 2 ** (attempt - 1))));
         }
       }
     }
@@ -388,7 +440,7 @@ async function uploadChunkedExpress(
     if (canceled) throw new MediaStorageError('Upload canceled.');
     try {
       token = await getToken();
-      const completeRes = await fetch(`/api/media/upload/complete/${encodeURIComponent(uploadId)}`, {
+      const completeRes = await fetch(`${api}/complete/${encodeURIComponent(uploadId)}`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -525,7 +577,7 @@ export function uploadStatusMedia(
   if (file.size <= 0 || file.size > MAX_MEDIA_UPLOAD_BYTES) {
     return {
       promise: Promise.reject(
-        new MediaStorageError('Status media file must be between 1 byte and 500 MB.')
+        new MediaStorageError('Status media file must be at least 1 byte and within the server limit.')
       ),
       cancel: () => {},
     };
@@ -702,6 +754,14 @@ export async function deleteUploadedMediaFile(mediaUrl?: string, scope?: 'status
   try {
     const token = await auth.currentUser?.getIdToken();
     if (!token) return;
+    if (mediaUrl.startsWith('/api/media/b2/')) {
+      await fetch('/api/media/b2/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ mediaUrl, ...(scope ? { scope } : {}) }),
+      });
+      return;
+    }
     if (mediaUrl.startsWith('https://res.cloudinary.com/')) {
       // Server enforces that the caller owns the asset; others' media is left untouched.
       await fetch('/api/media/cloudinary/delete', {
@@ -723,11 +783,12 @@ export async function deleteUploadedMediaFile(mediaUrl?: string, scope?: 'status
 
 /** Duplicate a Cloudinary chat asset so a forwarded message is independent of the original. Falls back to the same URL. */
 export async function copyMediaForForward(mediaUrl: string): Promise<string> {
-  if (!mediaUrl.startsWith('https://res.cloudinary.com/')) return mediaUrl;
+  const isB2 = mediaUrl.startsWith('/api/media/b2/');
+  if (!isB2 && !mediaUrl.startsWith('https://res.cloudinary.com/')) return mediaUrl;
   try {
     const token = await auth.currentUser?.getIdToken();
     if (!token) return mediaUrl;
-    const res = await fetch('/api/media/cloudinary/copy', {
+    const res = await fetch(isB2 ? '/api/media/b2/copy' : '/api/media/cloudinary/copy', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
       body: JSON.stringify({ mediaUrl }),

@@ -939,7 +939,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             <div className="space-y-4 text-xs">
               <p className="font-semibold text-sm">Local Cache & Large Media Storage</p>
               <p className="text-slate-500">
-                Media attachments, videos, voice notes, and documents up to 500 MB are stored persistently in Firebase Storage with resumable 4 MB chunked Express fallback and automatic chunk retry on interruption.
+                Media attachments, videos, voice notes, and documents are stored persistently in cloud media storage (Backblaze B2 or Cloudinary) with resumable chunked uploads, progress and automatic retry on interruption. The maximum file size depends on the active storage provider.
               </p>
               <button
                 type="button"
