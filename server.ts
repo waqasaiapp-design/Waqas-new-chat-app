@@ -28,6 +28,8 @@ import {
   sizeLimitMessage,
   sniffMediaKind,
   sweepExpiredStatusMedia,
+  checkCloudinaryAuth,
+  getCloudinaryAuthStatus,
   TMP_UPLOADS_DIR,
   UploadPurpose,
 } from './server/cloudinaryMedia';
@@ -336,6 +338,11 @@ if (CLOUDINARY_ENABLED) {
     void sweepExpiredStatusMedia();
   }, 6 * 60 * 60 * 1000);
   statusSweepInterval.unref?.();
+  // Verify credentials against Cloudinary at startup and hourly (status only, no secrets) so
+  // a rejected key shows up in logs and /api/health instead of only in user-facing upload errors.
+  void checkCloudinaryAuth();
+  const authInterval = setInterval(() => void checkCloudinaryAuth(), 60 * 60 * 1000);
+  authInterval.unref?.();
 }
 
 function signMediaFilename(filename: string): string {
@@ -861,6 +868,7 @@ async function startServer(): Promise<void> {
       mediaStorageProvider: MEDIA_STORAGE_PROVIDER,
       cloudinaryConfigured: CLOUDINARY_ENABLED,
       cloudinaryReason: CLOUDINARY_CONFIG_REASON,
+      cloudinaryAuth: getCloudinaryAuthStatus(),
       persistentMediaStorageRequired: REQUIRE_PERSISTENT_MEDIA_STORAGE,
       cloudinaryLimitsBytes: CLOUDINARY_ENABLED ? CLOUDINARY_LIMITS_BYTES : null,
       mediaLimits: {
