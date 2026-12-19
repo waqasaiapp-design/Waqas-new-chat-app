@@ -20,6 +20,7 @@ import {
   Image as ImageIcon,
   Info,
   Lock,
+  MessageCircle,
   Mic,
   MoreVertical,
   Palette,
@@ -89,7 +90,14 @@ import { flushOfflineOutbox } from '../lib/offlineSync';
 import { presenceService } from '../lib/presenceService';
 import { canSeeUserProfilePhoto, resolveVisiblePresence } from '../lib/presenceUtils';
 import { dispatchServerPush } from '../lib/pushService';
+import {
+  buildVideoNoteFilename,
+  isVideoNoteMessage,
+  normalizeVideoMime,
+} from '../lib/videoNoteUtils';
 import { wsClient } from '../lib/wsClient';
+import { VideoNoteBubble } from './VideoNoteBubble';
+import { VideoNoteRecorder } from './VideoNoteRecorder';
 import {
   ChatMessage,
   Conversation,
@@ -103,6 +111,10 @@ import {
 import { CameraCaptureModal } from './CameraCaptureModal';
 import { useSyncStatus } from './PWAControls';
 import { WallpaperPickerModal } from './WallpaperPickerModal';
+import {
+  ShareableWhatsAppPayload,
+  WhatsAppShareModal,
+} from './WhatsAppShareModal';
 
 interface ChatThreadProps {
   myProfile: UserProfile;
@@ -222,6 +234,8 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const [replyTo, setReplyTo] = useState<ChatMessage | null>(null);
   const [editingMsg, setEditingMsg] = useState<ChatMessage | null>(null);
   const [forwardingMsg, setForwardingMsg] = useState<ChatMessage | null>(null);
+  const [whatsAppSharePayload, setWhatsAppSharePayload] =
+    useState<ShareableWhatsAppPayload | null>(null);
   const [deleteTargetMsg, setDeleteTargetMsg] = useState<ChatMessage | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteError, setDeleteError] = useState('');
@@ -291,6 +305,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
   const [playingVoiceId, setPlayingVoiceId] = useState<string | null>(null);
   const [voiceSpeed, setVoiceSpeed] = useState<number>(1);
   const [voiceProgress, setVoiceProgress] = useState<Record<string, number>>({});
+  const [showVideoNoteRecorder, setShowVideoNoteRecorder] = useState(false);
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordChunksRef = useRef<Blob[]>([]);
@@ -996,6 +1011,57 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
     });
     if (viewOnce) setViewOnceArmed(false);
     const body = viewOnce ? 'Sent a View Once voice message' : 'Sent a voice message';
+    wsClient.send({
+      type: 'notify:event',
+      targetUids: memberUids,
+      convId,
+      title: myProfile.fullName,
+      body,
+      kind: inboxEntry.type === 'group' ? 'group' : 'message',
+    });
+    dispatchServerPush({
+      targetUids: memberUids,
+      kind: inboxEntry.type === 'group' ? 'group' : 'message',
+      convId,
+      title: myProfile.fullName,
+      body,
+      lockedChat: Boolean(inboxEntry.locked),
+    });
+  };
+
+  const uploadAndSendVideoNoteBlob = async (
+    blob: Blob,
+    durationSec: number,
+    mime: string,
+    onProgress: (percent: number) => void
+  ) => {
+    const cleanMime = normalizeVideoMime(mime || blob.type);
+    const filename = buildVideoNoteFilename(cleanMime);
+    const typedBlob = blob.type === cleanMime ? blob : blob.slice(0, blob.size, cleanMime);
+    const handle = uploadMediaFile(typedBlob, filename, (pct) => onProgress(pct), 'chat');
+    const uploaded = await handle.promise;
+    const useViewOnce = viewOnceArmed;
+
+    await sendChatMessage({
+      convId,
+      convType: inboxEntry.type,
+      convTitle: inboxEntry.title,
+      convPhoto: inboxEntry.photoUrl,
+      senderProfile: myProfile,
+      memberUids,
+      type: 'video',
+      text: '',
+      isEncrypted: false,
+      mediaUrl: uploaded.mediaUrl,
+      mediaName: filename,
+      mediaSize: uploaded.mediaSize || typedBlob.size,
+      mediaMime: uploaded.mediaMime || cleanMime,
+      audioDuration: durationSec,
+      viewOnce: useViewOnce,
+    });
+    if (useViewOnce) setViewOnceArmed(false);
+
+    const body = useViewOnce ? 'Sent a View Once video note' : 'Sent a video note';
     wsClient.send({
       type: 'notify:event',
       targetUids: memberUids,
@@ -2012,56 +2078,64 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                     )}
 
                     {msg.type === 'video' && msg.mediaUrl && (
-                      <div className="mb-1 space-y-1">
-                        {brokenVideoIds[msg.id] ? (
-                          <div className="rounded-lg bg-slate-900 text-slate-200 border border-slate-700 px-3.5 py-4 flex flex-col items-center justify-center gap-2 text-center min-w-[220px]">
-                            <Film className="w-6 h-6 text-amber-400" />
-                            <p className="text-[11px] leading-snug text-slate-300">
-                              Video unavailable inline (file expired on server or format not supported).
-                            </p>
+                      isVideoNoteMessage(msg) ? (
+                        <VideoNoteBubble
+                          mediaUrl={msg.mediaUrl}
+                          durationSec={msg.audioDuration}
+                          isMine={isMine}
+                        />
+                      ) : (
+                        <div className="mb-1 space-y-1">
+                          {brokenVideoIds[msg.id] ? (
+                            <div className="rounded-lg bg-slate-900 text-slate-200 border border-slate-700 px-3.5 py-4 flex flex-col items-center justify-center gap-2 text-center min-w-[220px]">
+                              <Film className="w-6 h-6 text-amber-400" />
+                              <p className="text-[11px] leading-snug text-slate-300">
+                                Video unavailable inline (file expired on server or format not supported).
+                              </p>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setBrokenVideoIds((prev) => ({ ...prev, [msg.id]: false }));
+                                  setMediaRetryNonce((prev) => ({
+                                    ...prev,
+                                    [msg.id]: (prev[msg.id] || 0) + 1,
+                                  }));
+                                }}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold"
+                              >
+                                <RotateCcw className="w-3 h-3" /> Retry video
+                              </button>
+                            </div>
+                          ) : (
+                            <video
+                              key={`${msg.id}_${mediaRetryNonce[msg.id] || 0}`}
+                              src={msg.mediaUrl}
+                              controls
+                              playsInline
+                              preload="metadata"
+                              onError={() =>
+                                setBrokenVideoIds((prev) => ({ ...prev, [msg.id]: true }))
+                              }
+                              className="max-h-72 rounded-lg w-full bg-black"
+                            />
+                          )}
+                          {onOpenInVideoPlayer && (
                             <button
                               type="button"
-                              onClick={() => {
-                                setBrokenVideoIds((prev) => ({ ...prev, [msg.id]: false }));
-                                setMediaRetryNonce((prev) => ({
-                                  ...prev,
-                                  [msg.id]: (prev[msg.id] || 0) + 1,
-                                }));
-                              }}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold"
+                              onClick={() =>
+                                onOpenInVideoPlayer({
+                                  url: msg.mediaUrl!,
+                                  fileName: msg.mediaName || `chat_video_${msg.id}.mp4`,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 hover:underline"
                             >
-                              <RotateCcw className="w-3 h-3" /> Retry video
+                              <Play className="w-3 h-3" />
+                              <span>Open in WAQAS VIDEO PLAYER</span>
                             </button>
-                          </div>
-                        ) : (
-                          <video
-                            key={`${msg.id}_${mediaRetryNonce[msg.id] || 0}`}
-                            src={msg.mediaUrl}
-                            controls
-                            playsInline
-                            preload="metadata"
-                            onError={() =>
-                              setBrokenVideoIds((prev) => ({ ...prev, [msg.id]: true }))
-                            }
-                            className="max-h-72 rounded-lg w-full bg-black"
-                          />
-                        )}
-                        {onOpenInVideoPlayer && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onOpenInVideoPlayer({
-                                url: msg.mediaUrl!,
-                                fileName: msg.mediaName || `chat_video_${msg.id}.mp4`,
-                              })
-                            }
-                            className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 hover:underline"
-                          >
-                            <Play className="w-3 h-3" />
-                            <span>Open in WAQAS VIDEO PLAYER</span>
-                          </button>
-                        )}
-                      </div>
+                          )}
+                        </div>
+                      )
                     )}
 
                     {(msg.type === 'voice' || msg.type === 'audio') && msg.mediaUrl && (
@@ -2221,6 +2295,32 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                           className="px-2.5 py-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-[#182229] flex items-center gap-1"
                         >
                           <Forward className="w-3.5 h-3.5" /> {t(language, 'forward')}
+                        </button>
+                      )}
+                      {!msg.viewOnce && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const allowedType =
+                              msg.type === 'image' ||
+                              msg.type === 'video' ||
+                              msg.type === 'voice' ||
+                              msg.type === 'audio' ||
+                              msg.type === 'file'
+                                ? msg.type
+                                : 'text';
+                            setWhatsAppSharePayload({
+                              type: allowedType,
+                              text: msg.type === 'text' ? displayText : '',
+                              mediaUrl: msg.mediaUrl,
+                              mediaName: msg.mediaName,
+                              mediaMime: msg.mediaMime,
+                            });
+                            setActiveActionMsgId(null);
+                          }}
+                          className="px-2.5 py-1.5 rounded-lg hover:bg-emerald-50 dark:hover:bg-emerald-950/40 text-[#00A884] flex items-center gap-1"
+                        >
+                          <MessageCircle className="w-3.5 h-3.5" /> WhatsApp
                         </button>
                       )}
                       {msg.type === 'text' && (
@@ -2604,6 +2704,23 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                     aria-label="Toggle View Once media"
                   >
                     1
+                  </button>
+                )}
+
+                {/* Video Note (circular message) button */}
+                {!draft.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowEmojiPicker(false);
+                      setShowAttachMenu(false);
+                      setShowVideoNoteRecorder(true);
+                    }}
+                    className="min-h-[40px] min-w-[36px] flex items-center justify-center rounded-full hover:bg-slate-100 dark:hover:bg-slate-700/60 text-[#54656F] dark:text-[#8696A0] shrink-0"
+                    title="Record video message"
+                    aria-label="Record video message"
+                  >
+                    <Video className="w-[21px] h-[21px]" />
                   </button>
                 )}
 
@@ -3028,6 +3145,25 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
             Access to this file has already been removed from the server. Note: Browser/PWA cannot block device screenshots or external camera capture.
           </p>
         </div>
+      )}
+
+      {/* WhatsApp-style Circular Video Message (Video Note) Recorder */}
+      {showVideoNoteRecorder && (
+        <VideoNoteRecorder
+          language={language}
+          onClose={() => setShowVideoNoteRecorder(false)}
+          onSend={uploadAndSendVideoNoteBlob}
+        />
+      )}
+
+      {/* Share Message / Media to WhatsApp Modal */}
+      {whatsAppSharePayload && (
+        <WhatsAppShareModal
+          myUid={myProfile.uid}
+          language={language}
+          payload={whatsAppSharePayload}
+          onClose={() => setWhatsAppSharePayload(null)}
+        />
       )}
     </div>
   );

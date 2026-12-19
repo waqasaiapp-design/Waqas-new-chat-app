@@ -33,6 +33,11 @@ import {
   TMP_UPLOADS_DIR,
   UploadPurpose,
 } from './server/cloudinaryMedia';
+import {
+  downloadSocialVideoToTempFile,
+  inspectSocialVideoSource,
+} from './server/socialVideoResolver';
+import { whatsappBridge } from './server/whatsappService';
 
 dotenv.config();
 
@@ -824,7 +829,17 @@ function detectDeviceMeta(uaRaw: string, requestedOs?: unknown, requestedName?: 
 async function startServer(): Promise<void> {
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '1mb' }));
+  app.use(
+    express.json({
+      limit: '1mb',
+      verify: (req, _res, buf) => {
+        const reqUrl = (req as express.Request).originalUrl || (req as express.Request).url || '';
+        if (reqUrl.startsWith('/api/whatsapp/webhook')) {
+          (req as express.Request & { rawBody?: Buffer }).rawBody = Buffer.from(buf);
+        }
+      },
+    })
+  );
 
   const apiLimiter = rateLimit({
     windowMs: 60 * 1000,
@@ -1681,6 +1696,727 @@ async function startServer(): Promise<void> {
       res.json({ ok: false, sent: 0, reason: 'fcm_admin_credentials_unavailable' });
     }
   });
+
+  // --- WAQAS CHANNELS: Server-side mute sync, deduplicated notifications, & invite validation ---
+  const mutedChannelsByUid = new Map<string, Set<string>>();
+  const recentChannelNotifyKeys = new Map<string, number>();
+  const CHANNEL_NOTIFY_DEDUPE_MS = 10 * 60 * 1000;
+  const channelNotifyLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 30,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Too many channel notification requests. Please wait a moment.' },
+  });
+
+  function pruneChannelNotifyKeys(): void {
+    const now = Date.now();
+    for (const [k, expiresAt] of recentChannelNotifyKeys.entries()) {
+      if (expiresAt <= now) recentChannelNotifyKeys.delete(k);
+    }
+  }
+
+  app.post('/api/channels/mute-sync', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const uid = req.authUid!;
+    const rawIds = Array.isArray(req.body?.mutedChannelIds) ? req.body.mutedChannelIds : [];
+    const safeIds = rawIds
+      .filter((id: unknown): id is string => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(id))
+      .slice(0, 500);
+    mutedChannelsByUid.set(uid, new Set(safeIds));
+    res.json({ ok: true, count: safeIds.length });
+  });
+
+  app.get('/api/channels/invite-check/:code', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const code = typeof req.params.code === 'string' ? req.params.code.trim() : '';
+    const valid = /^[a-zA-Z0-9_-]{6,32}$/.test(code);
+    if (!valid) {
+      res.status(400).json({ ok: false, valid: false, error: 'Invalid channel invite code format.' });
+      return;
+    }
+    res.json({ ok: true, valid: true, inviteCode: code });
+  });
+
+  app.post(
+    '/api/channels/notify',
+    channelNotifyLimiter,
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      pruneChannelNotifyKeys();
+      const senderUid = req.authUid!;
+      const { channelId, postId, channelName, preview, targetUids } = req.body || {};
+
+      if (
+        typeof channelId !== 'string' ||
+        !/^[a-zA-Z0-9_-]{1,128}$/.test(channelId) ||
+        typeof postId !== 'string' ||
+        !/^[a-zA-Z0-9_-]{1,128}$/.test(postId)
+      ) {
+        res.status(400).json({ ok: false, error: 'Invalid channelId or postId.' });
+        return;
+      }
+
+      const safeChannelName =
+        typeof channelName === 'string' && channelName.trim()
+          ? channelName.trim().slice(0, 80)
+          : 'WAQAS Channel';
+      const safePreview =
+        typeof preview === 'string' && preview.trim()
+          ? preview.trim().slice(0, 200)
+          : 'New channel update';
+
+      const targets = Array.isArray(targetUids)
+        ? Array.from(
+            new Set(
+              targetUids.filter(
+                (id: unknown): id is string =>
+                  typeof id === 'string' &&
+                  /^[a-zA-Z0-9_-]{1,128}$/.test(id) &&
+                  id !== senderUid
+              )
+            )
+          ).slice(0, 200)
+        : [];
+
+      if (targets.length === 0) {
+        res.json({ ok: true, sent: 0, skipped: 0, reason: 'no_targets' });
+        return;
+      }
+
+      const now = Date.now();
+      const eligibleTokens: string[] = [];
+      let skipped = 0;
+
+      for (const targetUid of targets) {
+        if (isBlockedPair(senderUid, targetUid)) {
+          skipped += 1;
+          continue;
+        }
+        if (mutedChannelsByUid.get(targetUid)?.has(channelId)) {
+          skipped += 1;
+          continue;
+        }
+        const dedupeKey = `${channelId}:${postId}:${targetUid}`;
+        if ((recentChannelNotifyKeys.get(dedupeKey) || 0) > now) {
+          skipped += 1;
+          continue;
+        }
+        recentChannelNotifyKeys.set(dedupeKey, now + CHANNEL_NOTIFY_DEDUPE_MS);
+
+        const set = fcmTokensByUid.get(targetUid);
+        if (set) {
+          for (const tkn of set.values()) {
+            eligibleTokens.push(tkn);
+          }
+        }
+      }
+
+      if (eligibleTokens.length === 0 || !runtimeEnv.fcmServerEnabled) {
+        res.json({
+          ok: true,
+          sent: 0,
+          skipped,
+          reason: eligibleTokens.length === 0 ? 'no_registered_tokens' : 'fcm_admin_disabled',
+        });
+        return;
+      }
+
+      try {
+        const response = await adminMessaging.sendEachForMulticast({
+          tokens: eligibleTokens.slice(0, 500),
+          data: {
+            kind: 'channel',
+            channelId,
+            postId,
+            title: safeChannelName,
+            body: safePreview,
+          },
+          webpush: {
+            headers: {
+              Urgency: 'normal',
+            },
+          },
+        });
+        res.json({
+          ok: true,
+          sent: response.successCount,
+          failed: response.failureCount,
+          skipped,
+        });
+      } catch (err) {
+        console.warn('[WAQAS CHANNELS] FCM send failed:', err);
+        res.json({ ok: false, sent: 0, skipped, reason: 'fcm_admin_credentials_unavailable' });
+      }
+    }
+  );
+
+  // ---------------------------------------------------------------------------
+  // Social Video Link Conversion for existing 24-Hour Status composer
+  // Strictly authenticated, rate-limited, SSRF-protected, and honest about
+  // platform access restrictions (never bypasses login or private videos).
+  // ---------------------------------------------------------------------------
+  const socialVideoLimiter = rateLimit({
+    windowMs: 10 * 60 * 1000,
+    max: 20,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+      ok: false,
+      code: 'blocked_by_platform',
+      message: 'Too many video conversion attempts. Please wait a few minutes and try again.',
+      canPickFromPhone: true,
+    },
+  });
+
+  app.post(
+    '/api/status/social-video/inspect',
+    requireFirebaseAuth,
+    socialVideoLimiter,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+      if (!rawUrl || rawUrl.length > 2048) {
+        res.status(400).json({
+          ok: false,
+          code: 'invalid_url',
+          resolvable: false,
+          message: 'Please paste a valid public video link.',
+        });
+        return;
+      }
+
+      const ac = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) ac.abort();
+      };
+      res.on('close', onClose);
+      try {
+        const result = await inspectSocialVideoSource(rawUrl, ac.signal);
+        if (!res.writableEnded) {
+          res.json(result);
+        }
+      } catch {
+        if (!res.writableEnded) {
+          res.status(502).json({
+            ok: false,
+            code: 'network_error',
+            resolvable: false,
+            message: 'Could not inspect this video link right now.',
+          });
+        }
+      } finally {
+        res.off('close', onClose);
+      }
+    }
+  );
+
+  app.post(
+    '/api/status/social-video/download',
+    requireFirebaseAuth,
+    socialVideoLimiter,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+      if (!rawUrl || rawUrl.length > 2048) {
+        res.status(400).json({
+          ok: false,
+          code: 'invalid_url',
+          message: 'Please paste a valid public video link.',
+          canPickFromPhone: true,
+        });
+        return;
+      }
+
+      const ac = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) ac.abort();
+      };
+      res.on('close', onClose);
+
+      let tempFilePath = '';
+      try {
+        const result = await downloadSocialVideoToTempFile(rawUrl, ac.signal);
+        if (!result.ok) {
+          if (!res.writableEnded) {
+            res.status(result.httpStatus).json({
+              ok: false,
+              code: result.code,
+              platform: result.platform,
+              isReel: result.isReel,
+              title: result.title || '',
+              thumbnailUrl: result.thumbnailUrl || '',
+              message: result.message,
+              canPickFromPhone: true,
+            });
+          }
+          return;
+        }
+
+        tempFilePath = result.tempFilePath;
+        const resolved = path.resolve(tempFilePath);
+        if (!resolved.startsWith(TMP_UPLOADS_DIR + path.sep)) {
+          safeUnlink(tempFilePath);
+          if (!res.writableEnded) {
+            res.status(500).json({
+              ok: false,
+              code: 'network_error',
+              message: 'Failed to read verified video file.',
+              canPickFromPhone: true,
+            });
+          }
+          return;
+        }
+
+        res.setHeader('Content-Type', result.mimeType);
+        res.setHeader('Content-Length', String(result.sizeBytes));
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('X-Video-Filename', encodeURIComponent(result.filename));
+        res.setHeader('X-Video-Mime', result.mimeType);
+        res.setHeader('X-Video-Platform', result.platform);
+        if (result.title) {
+          res.setHeader('X-Video-Title', encodeURIComponent(result.title));
+        }
+        if (result.thumbnailUrl) {
+          res.setHeader('X-Video-Thumbnail', encodeURIComponent(result.thumbnailUrl));
+        }
+
+        const stream = fs.createReadStream(resolved);
+        const cleanup = () => {
+          safeUnlink(resolved);
+        };
+        stream.on('close', cleanup);
+        stream.on('error', () => {
+          cleanup();
+          if (!res.headersSent) {
+            res.status(500).json({
+              ok: false,
+              code: 'network_error',
+              message: 'Failed while streaming video file.',
+              canPickFromPhone: true,
+            });
+          } else {
+            res.end();
+          }
+        });
+        res.on('close', () => {
+          if (!res.writableEnded) {
+            stream.destroy();
+            cleanup();
+          }
+        });
+        stream.pipe(res);
+        tempFilePath = '';
+      } catch {
+        if (tempFilePath) safeUnlink(tempFilePath);
+        if (!res.writableEnded && !res.headersSent) {
+          res.status(502).json({
+            ok: false,
+            code: 'network_error',
+            message: 'Could not convert this video link right now.',
+            canPickFromPhone: true,
+          });
+        }
+      } finally {
+        res.off('close', onClose);
+      }
+    }
+  );
+
+  // --- Official WhatsApp ↔ WAQAS CHAT Cross-App Messaging Gateway ---
+  const whatsappWebhookLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 180,
+    standardHeaders: true,
+    legacyHeaders: false,
+  });
+
+  const whatsappSendLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 30,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { ok: false, error: 'Too many WhatsApp send requests. Please wait a moment.' },
+  });
+
+  const requireWhatsAppAdmin = (
+    req: AuthenticatedRequest,
+    res: Response,
+    next: NextFunction
+  ): void => {
+    const uid = req.authUid;
+    if (!uid || !whatsappBridge.isAuthorizedOwner(uid)) {
+      res.status(403).json({
+        ok: false,
+        code: 'forbidden_admin',
+        error: 'Only the authorized WhatsApp gateway admin can perform this action.',
+      });
+      return;
+    }
+    next();
+  };
+
+  // Meta webhook verification handshake (public, verify_token constant-time checked)
+  app.get('/api/whatsapp/webhook', whatsappWebhookLimiter, (req: Request, res: Response) => {
+    const mode = typeof req.query['hub.mode'] === 'string' ? req.query['hub.mode'] : undefined;
+    const token =
+      typeof req.query['hub.verify_token'] === 'string'
+        ? req.query['hub.verify_token']
+        : undefined;
+    const challenge =
+      typeof req.query['hub.challenge'] === 'string' ? req.query['hub.challenge'] : undefined;
+    const result = whatsappBridge.verifyWebhookChallenge(mode, token, challenge);
+    res.status(result.status).type('text/plain').send(result.body);
+  });
+
+  // Meta incoming webhook events & delivery statuses (public, HMAC-SHA256 verified)
+  app.post('/api/whatsapp/webhook', whatsappWebhookLimiter, (req: Request, res: Response) => {
+    const rawBody = (req as Request & { rawBody?: Buffer }).rawBody;
+    const sigHeader = req.headers['x-hub-signature-256'];
+    const signature = typeof sigHeader === 'string' ? sigHeader : undefined;
+    const check = whatsappBridge.verifyWebhookSignature(rawBody, signature);
+    if (!check.ok) {
+      res.status(check.status).json({ ok: false, error: check.error || 'Unauthorized webhook.' });
+      return;
+    }
+    try {
+      const summary = whatsappBridge.processWebhookPayload(req.body);
+      // Real-time push strictly to the matched WAQAS CHAT recipient UID (never broadcast!)
+      for (const ev of summary.incomingEvents) {
+        if (!ev.ownerUid) continue;
+        sendToUid(ev.ownerUid, {
+          type: 'whatsapp:incoming',
+          waId: ev.waId,
+          displayName: ev.displayName,
+          preview: ev.preview,
+          messageId: ev.messageId,
+          timestampMs: ev.timestampMs,
+        });
+        sendToUid(ev.ownerUid, {
+          type: 'notify:event',
+          kind: 'whatsapp',
+          convId: `wa:${ev.waId}`,
+          title: `WhatsApp · ${ev.displayName}`,
+          body: ev.preview,
+        });
+      }
+      for (const st of summary.statusEvents) {
+        if (!st.ownerUid) continue;
+        sendToUid(st.ownerUid, {
+          type: 'whatsapp:status',
+          waId: st.waId,
+          messageId: st.messageId,
+          status: st.status,
+          errorMessage: st.errorMessage,
+        });
+      }
+      res.status(200).json({
+        ok: true,
+        processedMessages: summary.processedMessages,
+        processedStatuses: summary.processedStatuses,
+        ignoredDuplicates: summary.ignoredDuplicates,
+      });
+    } catch {
+      res.status(200).json({ ok: true, warning: 'Event received.' });
+    }
+  });
+
+  // Authenticated status check (returns non-secret readiness diagnostics only)
+  app.get('/api/whatsapp/status', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    res.json(whatsappBridge.getConfigStatus(req.authUid));
+  });
+
+  // Connect & verify gateway directly against Meta Graph API (never fakes connected status)
+  app.post(
+    '/api/whatsapp/connect',
+    requireFirebaseAuth,
+    whatsappSendLimiter,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUid;
+      if (!uid) {
+        res.status(401).json({ ok: false, error: 'Authentication required.' });
+        return;
+      }
+      const result = await whatsappBridge.connectAndVerify(uid);
+      if (!result.ok) {
+        const httpStatus =
+          result.code === 'forbidden_owner'
+            ? 403
+            : result.code === 'missing_credentials'
+              ? 503
+              : 400;
+        res.status(httpStatus).json(result);
+        return;
+      }
+      res.json(result);
+    }
+  );
+
+  // Disconnect active Business API gateway session (admin only)
+  app.post('/api/whatsapp/disconnect', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const uid = req.authUid;
+    if (!uid) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const result = whatsappBridge.disconnect(uid);
+    if (!result.ok) {
+      res.status(403).json(result);
+      return;
+    }
+    res.json({ ok: true, status: whatsappBridge.getConfigStatus(uid) });
+  });
+
+  // --- Per-User Gateway Routing Registration (any signed-in WAQAS CHAT user) ---
+  app.get('/api/whatsapp/registration', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const uid = req.authUid;
+    if (!uid) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const defaultLabel = typeof req.authEmail === 'string' ? req.authEmail.split('@')[0] : 'WAQAS CHAT User';
+    res.json({ ok: true, registration: whatsappBridge.getOrCreateUserRegistration(uid, defaultLabel) });
+  });
+
+  app.put('/api/whatsapp/registration', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const uid = req.authUid;
+    if (!uid) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const result = whatsappBridge.updateUserRegistration(uid, {
+      routingCode: typeof req.body?.routingCode === 'string' ? req.body.routingCode : undefined,
+      displayLabel: typeof req.body?.displayLabel === 'string' ? req.body.displayLabel : undefined,
+      ownWhatsAppPhone:
+        typeof req.body?.ownWhatsAppPhone === 'string' ? req.body.ownWhatsAppPhone : undefined,
+    });
+    res.status(result.statusCode).json(result);
+  });
+
+  // --- Per-User Linked External WhatsApp Contacts (conflict-protected) ---
+  app.get('/api/whatsapp/contacts', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const uid = req.authUid;
+    if (!uid) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    res.json({ ok: true, contacts: whatsappBridge.listLinkedContactsForUser(uid) });
+  });
+
+  app.post('/api/whatsapp/contacts', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const uid = req.authUid;
+    if (!uid) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const phone = typeof req.body?.phone === 'string' ? req.body.phone : '';
+    const displayName = typeof req.body?.displayName === 'string' ? req.body.displayName : undefined;
+    const result = whatsappBridge.linkExternalContact(uid, { phone, displayName });
+    res.status(result.statusCode).json(result);
+  });
+
+  app.delete('/api/whatsapp/contacts/:waId', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const uid = req.authUid;
+    if (!uid) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const result = whatsappBridge.unlinkExternalContact(uid, String(req.params.waId || ''));
+    res.status(result.ok ? 200 : 404).json(result);
+  });
+
+  // --- Admin-only Unrouted Queue (prevents misdelivery to unrelated users) ---
+  app.get(
+    '/api/whatsapp/unrouted',
+    requireFirebaseAuth,
+    requireWhatsAppAdmin,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUid!;
+      res.json({ ok: true, conversations: whatsappBridge.listUnroutedConversationsForAdmin(uid) });
+    }
+  );
+
+  app.post(
+    '/api/whatsapp/unrouted/assign',
+    requireFirebaseAuth,
+    requireWhatsAppAdmin,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUid!;
+      const waId = typeof req.body?.waId === 'string' ? req.body.waId : '';
+      const target = typeof req.body?.targetRoutingCode === 'string' ? req.body.targetRoutingCode : '';
+      const result = whatsappBridge.assignUnroutedConversation(uid, waId, target);
+      res.status(result.statusCode).json(result);
+    }
+  );
+
+  // --- Strictly User-Scoped Conversations & Messaging ---
+  app.get(
+    '/api/whatsapp/conversations',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUid;
+      if (!uid) {
+        res.status(401).json({ ok: false, error: 'Authentication required.' });
+        return;
+      }
+      const includeUnrouted = req.query.includeUnrouted === 'true';
+      res.json({
+        ok: true,
+        conversations: whatsappBridge.listConversationsForUser(uid, {
+          includeUnroutedForAdmin: includeUnrouted,
+        }),
+      });
+    }
+  );
+
+  app.get(
+    '/api/whatsapp/conversations/:waId/messages',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUid;
+      if (!uid) {
+        res.status(401).json({ ok: false, error: 'Authentication required.' });
+        return;
+      }
+      const waId = String(req.params.waId || '').replace(/\D/g, '');
+      if (!waId || waId.length < 7 || waId.length > 15) {
+        res.status(400).json({ ok: false, error: 'Invalid WhatsApp phone ID.' });
+        return;
+      }
+      const result = whatsappBridge.getMessagesForUser(uid, waId);
+      res.status(result.statusCode).json(result);
+    }
+  );
+
+  app.post(
+    '/api/whatsapp/conversations/:waId/read',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUid;
+      if (!uid) {
+        res.status(401).json({ ok: false, error: 'Authentication required.' });
+        return;
+      }
+      const waId = String(req.params.waId || '').replace(/\D/g, '');
+      if (!waId) {
+        res.status(400).json({ ok: false, error: 'Invalid WhatsApp phone ID.' });
+        return;
+      }
+      const result = whatsappBridge.markConversationReadForUser(uid, waId);
+      res.status(result.ok ? 200 : 403).json(result);
+    }
+  );
+
+  app.get(
+    '/api/whatsapp/templates',
+    requireFirebaseAuth,
+    async (_req: AuthenticatedRequest, res: Response) => {
+      const result = await whatsappBridge.fetchTemplates();
+      res.status(result.ok ? 200 : 400).json(result);
+    }
+  );
+
+  app.post(
+    '/api/whatsapp/messages/send',
+    requireFirebaseAuth,
+    whatsappSendLimiter,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUid;
+      if (!uid) {
+        res.status(401).json({ ok: false, error: 'Authentication required.' });
+        return;
+      }
+      const kind = req.body?.kind === 'template' ? 'template' : 'text';
+      const to = typeof req.body?.to === 'string' ? req.body.to : '';
+      const displayName =
+        typeof req.body?.displayName === 'string' ? req.body.displayName.slice(0, 80) : undefined;
+
+      if (kind === 'template') {
+        const templateName = typeof req.body?.templateName === 'string' ? req.body.templateName : '';
+        const languageCode =
+          typeof req.body?.languageCode === 'string' ? req.body.languageCode : 'en_US';
+        const bodyParams = Array.isArray(req.body?.bodyParams) ? req.body.bodyParams : [];
+        const result = await whatsappBridge.sendTemplateMessage({
+          senderUid: uid,
+          to,
+          templateName,
+          languageCode,
+          bodyParams,
+          displayName,
+        });
+        res.status(result.statusCode).json(result);
+        return;
+      }
+
+      const text = typeof req.body?.text === 'string' ? req.body.text : '';
+      const result = await whatsappBridge.sendTextMessage({ senderUid: uid, to, text, displayName });
+      res.status(result.statusCode).json(result);
+    }
+  );
+
+  app.post(
+    '/api/whatsapp/messages/send-media',
+    requireFirebaseAuth,
+    whatsappSendLimiter,
+    (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+      upload.single('file')(req, res, (err) => {
+        if (err) {
+          res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Invalid file upload.' });
+          return;
+        }
+        next();
+      });
+    },
+    async (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUid;
+      if (!uid) {
+        res.status(401).json({ ok: false, error: 'Authentication required.' });
+        return;
+      }
+      const file = req.file;
+      if (!file) {
+        res.status(400).json({ ok: false, error: 'Please select a file to send.' });
+        return;
+      }
+      try {
+        const to = typeof req.body?.to === 'string' ? req.body.to : '';
+        const caption = typeof req.body?.caption === 'string' ? req.body.caption : '';
+        const displayName =
+          typeof req.body?.displayName === 'string' ? req.body.displayName.slice(0, 80) : undefined;
+        const result = await whatsappBridge.sendMediaMessage({
+          senderUid: uid,
+          to,
+          filePath: file.path,
+          mimeType: file.mimetype,
+          originalName: file.originalname,
+          caption,
+          displayName,
+        });
+        res.status(result.statusCode).json(result);
+      } finally {
+        safeUnlink(file.path);
+      }
+    }
+  );
+
+  app.get(
+    '/api/whatsapp/media/:mediaId',
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUid;
+      const mediaId = String(req.params.mediaId || '');
+      if (!uid || !whatsappBridge.canUserAccessMedia(uid, mediaId)) {
+        res.status(403).json({ ok: false, error: 'You do not have permission to view this media.' });
+        return;
+      }
+      const result = await whatsappBridge.fetchMediaBytes(mediaId);
+      if (!result.ok || !result.buffer) {
+        res.status(result.statusCode).json({ ok: false, error: result.error || 'Media unavailable.' });
+        return;
+      }
+      res.setHeader('Content-Type', result.mimeType || 'application/octet-stream');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.send(result.buffer);
+    }
+  );
 
   const pairingCreateLimiter = rateLimit({
     windowMs: 5 * 60 * 1000,

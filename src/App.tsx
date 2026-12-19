@@ -8,7 +8,10 @@ import {
   Headphones,
   Image as ImageIcon,
   Link2,
+  Loader2,
   Lock,
+  Megaphone,
+  MessageCircle,
   MessageSquare,
   Phone,
   Pin,
@@ -46,9 +49,17 @@ import { ProfileSetupView } from './components/ProfileSetupView';
 import { OfflineIndicator, PWAInstallButton, useSyncStatus } from './components/PWAControls';
 import { PhotoGalleryPage } from './components/PhotoGalleryPage';
 import { SettingsPanel, SettingsSection } from './components/SettingsPanel';
+import { ChannelsPanel } from './components/ChannelsPanel';
 import { UpdatesPanel } from './components/UpdatesPanel';
 import { VideoPlayerPage } from './components/VideoPlayerPage';
 import { WaqasSharePanel } from './components/WaqasSharePanel';
+import { WhatsAppExternalThread } from './components/WhatsAppExternalThread';
+import {
+  fetchWhatsAppConversations,
+  linkExternalWhatsAppContact,
+} from './lib/whatsappService';
+import { formatWhatsAppPhone, normalizeWhatsAppPhone } from './lib/whatsappUtils';
+import type { WhatsAppConversation } from './types/whatsapp';
 import { t } from './i18n/translations';
 import {
   addOrUpdateContact,
@@ -127,6 +138,19 @@ import {
   UserProfile,
 } from './types/chat';
 
+function toTimestampMs(ts: unknown): number {
+  if (!ts) return 0;
+  if (typeof ts === 'number') return Number.isFinite(ts) ? ts : 0;
+  if (typeof (ts as { toMillis?: () => number })?.toMillis === 'function') {
+    return (ts as { toMillis: () => number }).toMillis();
+  }
+  const d =
+    typeof (ts as { toDate?: () => Date })?.toDate === 'function'
+      ? (ts as { toDate: () => Date }).toDate()
+      : new Date(ts as string);
+  return Number.isNaN(d.getTime()) ? 0 : d.getTime();
+}
+
 function formatInboxTime(ts: unknown): string {
   if (!ts) return '';
   const d =
@@ -183,6 +207,14 @@ export default function App() {
   const [chatSearch, setChatSearch] = useState('');
   const [chatFilter, setChatFilter] = useState<'all' | 'unread' | 'archived'>('all');
   const [selectedConvId, setSelectedConvId] = useState<string | null>(null);
+  const [waConversations, setWaConversations] = useState<WhatsAppConversation[]>([]);
+  const [selectedWaId, setSelectedWaId] = useState<string | null>(null);
+  const [waRefreshTick, setWaRefreshTick] = useState(0);
+  const [showNewWaChat, setShowNewWaChat] = useState(false);
+  const [newWaPhone, setNewWaPhone] = useState('');
+  const [newWaName, setNewWaName] = useState('');
+  const [newWaBusy, setNewWaBusy] = useState(false);
+  const [newWaError, setNewWaError] = useState('');
   const [peerProfiles, setPeerProfiles] = useState<Record<string, UserProfile>>({});
   const [peerAllowedMap, setPeerAllowedMap] = useState<Record<string, boolean>>({});
   const [, setPresenceTick] = useState(0);
@@ -211,6 +243,7 @@ export default function App() {
   const [securityAlert, setSecurityAlert] = useState('');
   const [actionAlert, setActionAlert] = useState('');
   const [pendingOpenConvId, setPendingOpenConvId] = useState<string | null>(null);
+  const [pendingChannelInvite, setPendingChannelInvite] = useState<string | null>(null);
   const [initialVideoRequest, setInitialVideoRequest] = useState<{
     url: string;
     fileName: string;
@@ -639,6 +672,7 @@ export default function App() {
     if (!myProfile) return;
     const params = new URLSearchParams(window.location.search);
     const openConv = params.get('openConv');
+    const channelInvite = params.get('channel');
     const incomingCall = params.get('incomingCall');
     const callAction = params.get('callAction');
     const callerId = params.get('callerId');
@@ -646,6 +680,11 @@ export default function App() {
     if (openConv) {
       setActiveTab('chats');
       setPendingOpenConvId(openConv);
+    }
+
+    if (channelInvite) {
+      setActiveTab('channels');
+      setPendingChannelInvite(channelInvite);
     }
 
     if (incomingCall) {
@@ -664,7 +703,7 @@ export default function App() {
       }
     }
 
-    if (openConv || incomingCall) {
+    if (openConv || channelInvite || incomingCall) {
       window.history.replaceState({}, '', window.location.pathname);
     }
   }, [myProfile?.uid]);
@@ -916,6 +955,8 @@ export default function App() {
             notifyVibrate: vibrateOn,
           });
         }
+      } else if (evt.type === 'whatsapp:incoming' || evt.type === 'whatsapp:status') {
+        setWaRefreshTick((t) => t + 1);
       }
     });
 
@@ -1129,6 +1170,127 @@ export default function App() {
       });
   }, [inbox, lockedInboxEntries, viewingLockedDrawer, chatSearch, chatFilter]);
 
+  useEffect(() => {
+    if (!myProfile?.uid) {
+      setWaConversations([]);
+      return;
+    }
+    let active = true;
+    fetchWhatsAppConversations()
+      .then((list) => {
+        if (active) setWaConversations(list);
+      })
+      .catch(() => {
+        // Gateway may not be configured yet; keep WAQAS CHAT direct chats unaffected
+      });
+    return () => {
+      active = false;
+    };
+  }, [myProfile?.uid, waRefreshTick]);
+
+  const waTotalUnread = useMemo(
+    () => waConversations.reduce((acc, item) => acc + item.unreadCount, 0),
+    [waConversations]
+  );
+
+  const selectedWaConv = useMemo(
+    () => waConversations.find((c) => c.waId === selectedWaId) || null,
+    [waConversations, selectedWaId]
+  );
+
+  const filteredWaConversations = useMemo(() => {
+    if (viewingLockedDrawer || chatFilter === 'archived') return [];
+    const q = chatSearch.trim().toLowerCase();
+    return waConversations.filter((c) => {
+      if (chatFilter === 'unread' && c.unreadCount <= 0) return false;
+      if (!q) return true;
+      return (
+        c.displayName.toLowerCase().includes(q) ||
+        c.phoneNumber.toLowerCase().includes(q) ||
+        c.lastMessagePreview.toLowerCase().includes(q)
+      );
+    });
+  }, [waConversations, viewingLockedDrawer, chatFilter, chatSearch]);
+
+  const searchPhoneCandidate = useMemo(() => {
+    if (viewingLockedDrawer) return null;
+    const raw = chatSearch.trim();
+    if (!raw || !/^[\s+()\-.\d]+$/.test(raw)) return null;
+    const digitCount = raw.replace(/\D/g, '').length;
+    if (digitCount < 7) return null;
+    const normalized = normalizeWhatsAppPhone(raw);
+    if (!normalized.valid) return null;
+    if (waConversations.some((c) => c.waId === normalized.digits)) return null;
+    return normalized;
+  }, [chatSearch, viewingLockedDrawer, waConversations]);
+
+  type UnifiedChatRow =
+    | { kind: 'waqas'; sortTimeMs: number; pinned: boolean; entry: InboxEntry }
+    | { kind: 'whatsapp'; sortTimeMs: number; pinned: boolean; waConv: WhatsAppConversation };
+
+  const unifiedChatRows = useMemo<UnifiedChatRow[]>(() => {
+    const rows: UnifiedChatRow[] = [
+      ...filteredInbox.map((entry) => ({
+        kind: 'waqas' as const,
+        sortTimeMs: toTimestampMs(entry.lastMessageAt),
+        pinned: Boolean(entry.pinned),
+        entry,
+      })),
+      ...filteredWaConversations.map((waConv) => ({
+        kind: 'whatsapp' as const,
+        sortTimeMs: waConv.lastMessageAtMs || 0,
+        pinned: false,
+        waConv,
+      })),
+    ];
+    rows.sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      return b.sortTimeMs - a.sortTimeMs;
+    });
+    return rows;
+  }, [filteredInbox, filteredWaConversations]);
+
+  const handleStartWhatsAppChat = async (phoneInput: string, displayNameInput?: string) => {
+    const normalized = normalizeWhatsAppPhone(phoneInput);
+    if (!normalized.valid) {
+      setNewWaError(normalized.error || 'Please enter a valid international phone number.');
+      return;
+    }
+    setNewWaBusy(true);
+    setNewWaError('');
+    try {
+      const res = await linkExternalWhatsAppContact({
+        phone: normalized.e164,
+        displayName: displayNameInput?.trim() || undefined,
+      });
+      if (!res.ok || !res.conversation) {
+        setNewWaError(
+          res.error ||
+            (language === 'ur'
+              ? 'WhatsApp رابطہ شامل نہیں ہو سکا۔'
+              : 'Could not start WhatsApp conversation.')
+        );
+        return;
+      }
+      const nextConv = res.conversation;
+      setWaConversations((prev) => {
+        const rest = prev.filter((c) => c.waId !== nextConv.waId);
+        return [nextConv, ...rest];
+      });
+      setSelectedConvId(null);
+      setSelectedWaId(nextConv.waId);
+      setShowNewWaChat(false);
+      setNewWaPhone('');
+      setNewWaName('');
+      setChatSearch('');
+      setWaRefreshTick((t) => t + 1);
+    } catch (err) {
+      setNewWaError(err instanceof Error ? err.message : 'Unable to start WhatsApp conversation.');
+    } finally {
+      setNewWaBusy(false);
+    }
+  };
+
   const selectedEntry = useMemo(
     () => inbox.find((e) => e.convId === selectedConvId) || null,
     [inbox, selectedConvId]
@@ -1256,12 +1418,15 @@ export default function App() {
       id: 'chats',
       label: t(language, 'chats'),
       icon: <MessageSquare className="w-5 h-5" />,
-      badge: inbox.reduce((acc, item) => acc + (item.archived ? 0 : item.unreadCount), 0),
+      badge:
+        inbox.reduce((acc, item) => acc + (item.archived ? 0 : item.unreadCount), 0) +
+        waTotalUnread,
     },
     { id: 'online', label: t(language, 'onlineTab'), icon: <Activity className="w-5 h-5" /> },
     { id: 'nearby', label: t(language, 'nearby'), icon: <Wifi className="w-5 h-5" /> },
     { id: 'share', label: t(language, 'shareNav'), icon: <Share2 className="w-5 h-5" /> },
     { id: 'updates', label: t(language, 'updates'), icon: <Radio className="w-5 h-5" /> },
+    { id: 'channels', label: t(language, 'channelsNav'), icon: <Megaphone className="w-5 h-5" /> },
     { id: 'calls', label: t(language, 'calls'), icon: <Phone className="w-5 h-5" /> },
     { id: 'contacts', label: t(language, 'contacts'), icon: <Users className="w-5 h-5" /> },
     { id: 'videos', label: t(language, 'videoPlayerNav'), icon: <Film className="w-5 h-5" /> },
@@ -1270,7 +1435,7 @@ export default function App() {
     { id: 'settings', label: t(language, 'settings'), icon: <Settings className="w-5 h-5" /> },
   ];
 
-  const isMobileChatOpen = activeTab === 'chats' && Boolean(selectedEntry);
+  const isMobileChatOpen = activeTab === 'chats' && Boolean(selectedEntry || selectedWaConv);
 
   const infoModalEntry = infoModal
     ? inbox.find((e) => e.convId === infoModal.conv.convId) || null
@@ -1466,6 +1631,18 @@ export default function App() {
                         </button>
                         <button
                           type="button"
+                          onClick={() => {
+                            setNewWaError('');
+                            setShowNewWaChat(true);
+                          }}
+                          className="p-2 rounded-xl border border-[#00A884]/40 text-[#00A884] hover:bg-emerald-50 dark:hover:bg-emerald-950/30"
+                          title={language === 'ur' ? 'نئی WhatsApp چیٹ' : 'New WhatsApp Chat'}
+                          aria-label="New WhatsApp Chat"
+                        >
+                          <MessageCircle className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => setActiveTab('contacts')}
                           className="p-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white"
                           title={t(language, 'newChat')}
@@ -1545,7 +1722,32 @@ export default function App() {
                       </button>
                     )}
 
-                  {filteredInbox.length === 0 ? (
+                  {searchPhoneCandidate && (
+                    <button
+                      type="button"
+                      disabled={newWaBusy}
+                      onClick={() => void handleStartWhatsAppChat(searchPhoneCandidate.e164)}
+                      className="w-full p-3.5 text-left flex items-center gap-3 bg-emerald-50/70 dark:bg-emerald-950/30 hover:bg-emerald-100/70 dark:hover:bg-emerald-950/50 transition-colors"
+                    >
+                      <div className="w-11 h-11 rounded-full bg-[#00A884] text-white flex items-center justify-center shrink-0">
+                        <MessageCircle className="w-5 h-5" />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm font-semibold text-emerald-800 dark:text-emerald-300 truncate">
+                          {language === 'ur'
+                            ? `${formatWhatsAppPhone(searchPhoneCandidate.digits)} پر WhatsApp چیٹ شروع کریں`
+                            : `Chat with ${formatWhatsAppPhone(searchPhoneCandidate.digits)} on WhatsApp`}
+                        </p>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                          {language === 'ur'
+                            ? 'آفیشل Meta Business API کے ذریعے اسی چیٹ اسکرین میں'
+                            : 'Official Meta Business API · Opens in this chat view'}
+                        </p>
+                      </div>
+                    </button>
+                  )}
+
+                  {unifiedChatRows.length === 0 && !searchPhoneCandidate ? (
                     <div className="p-8 text-center space-y-3">
                       <p className="text-sm font-semibold">
                         {viewingLockedDrawer ? 'No locked chats' : t(language, 'noChatsTitle')}
@@ -1556,17 +1758,81 @@ export default function App() {
                           : t(language, 'noChatsHint')}
                       </p>
                       {!viewingLockedDrawer && (
-                        <button
-                          type="button"
-                          onClick={() => setActiveTab('contacts')}
-                          className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-semibold"
-                        >
-                          {t(language, 'newChat')}
-                        </button>
+                        <div className="flex flex-wrap items-center justify-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setActiveTab('contacts')}
+                            className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-semibold"
+                          >
+                            {t(language, 'newChat')}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setNewWaError('');
+                              setShowNewWaChat(true);
+                            }}
+                            className="px-4 py-2 rounded-xl border border-[#00A884]/50 text-[#00A884] text-xs font-semibold inline-flex items-center gap-1.5"
+                          >
+                            <MessageCircle className="w-3.5 h-3.5" />
+                            <span>{language === 'ur' ? 'WhatsApp نمبر' : 'WhatsApp Number'}</span>
+                          </button>
+                        </div>
                       )}
                     </div>
                   ) : (
-                    filteredInbox.map((entry) => {
+                    unifiedChatRows.map((row) => {
+                      if (row.kind === 'whatsapp') {
+                        const waConv = row.waConv;
+                        const isWaActive = selectedWaId === waConv.waId && !selectedConvId;
+                        return (
+                          <button
+                            key={`wa:${waConv.waId}`}
+                            type="button"
+                            onClick={() => {
+                              setSelectedConvId(null);
+                              setSelectedWaId(waConv.waId);
+                            }}
+                            className={`w-full p-3.5 text-left flex items-center gap-3 transition-colors ${
+                              isWaActive
+                                ? 'bg-emerald-50 dark:bg-emerald-950/40'
+                                : 'hover:bg-slate-50 dark:hover:bg-slate-900'
+                            }`}
+                          >
+                            <div className="relative w-11 h-11 rounded-full bg-[#00A884] text-white font-semibold flex items-center justify-center shrink-0">
+                              {waConv.displayName.slice(0, 1).toUpperCase()}
+                              <span className="absolute -bottom-0.5 -right-0.5 w-4 h-4 rounded-full bg-white dark:bg-[#111B21] flex items-center justify-center">
+                                <MessageCircle className="w-3 h-3 text-[#00A884]" />
+                              </span>
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <p className="text-sm font-semibold truncate">{waConv.displayName}</p>
+                                  <span className="px-1.5 py-0.5 rounded-full bg-[#00A884]/15 text-[#00A884] text-[9px] font-bold shrink-0">
+                                    WhatsApp
+                                  </span>
+                                </div>
+                                <span className="text-[11px] text-slate-400 tabular-nums shrink-0">
+                                  {formatInboxTime(waConv.lastMessageAtMs)}
+                                </span>
+                              </div>
+                              <div className="flex items-center justify-between gap-2 mt-0.5">
+                                <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                                  {waConv.lastMessagePreview || waConv.phoneNumber}
+                                </p>
+                                {waConv.unreadCount > 0 && (
+                                  <span className="px-1.5 min-w-[18px] h-[18px] rounded-full bg-[#00A884] text-white text-[10px] font-bold flex items-center justify-center tabular-nums shrink-0">
+                                    {waConv.unreadCount}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      }
+
+                      const entry = row.entry;
                       const active = entry.convId === selectedConvId;
                       const peerProf =
                         entry.type === 'direct' && entry.peerUid
@@ -1598,6 +1864,7 @@ export default function App() {
                           key={entry.convId}
                           type="button"
                           onClick={() => {
+                            setSelectedWaId(null);
                             if (entry.locked && !lockedDrawerUnlocked) {
                               setVerifyPinModal({
                                 title: t(language, 'lockedChats'),
@@ -1662,7 +1929,23 @@ export default function App() {
               </section>
 
               {/* Active Chat Thread */}
-              {selectedEntry ? (
+              {selectedWaConv ? (
+                <WhatsAppExternalThread
+                  conversation={selectedWaConv}
+                  language={language}
+                  refreshTrigger={waRefreshTick}
+                  onBack={() => setSelectedWaId(null)}
+                  onConversationUpdated={() => setWaRefreshTick((t) => t + 1)}
+                  onUnlinked={() => {
+                    setSelectedWaId(null);
+                    setWaRefreshTick((t) => t + 1);
+                  }}
+                  onOpenSettings={() => {
+                    setSettingsInitialSection('whatsapp');
+                    setActiveTab('settings');
+                  }}
+                />
+              ) : selectedEntry ? (
                 <ChatThread
                   myProfile={myProfile}
                   inboxEntry={selectedEntry}
@@ -1744,6 +2027,15 @@ export default function App() {
               onProfileUpdated={async () => {
                 if (firebaseUser) await loadAccountDocs(firebaseUser, { silent: true });
               }}
+            />
+          )}
+
+          {activeTab === 'channels' && (
+            <ChannelsPanel
+              myProfile={myProfile}
+              language={language}
+              initialInviteCode={pendingChannelInvite}
+              onConsumedInviteCode={() => setPendingChannelInvite(null)}
             />
           )}
 
@@ -1920,6 +2212,95 @@ export default function App() {
             language={language}
             onClose={() => setActiveCall(null)}
           />
+        )}
+
+        {showNewWaChat && (
+          <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleStartWhatsAppChat(newWaPhone, newWaName);
+              }}
+              className="w-full max-w-sm rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-800 p-5 space-y-4 shadow-2xl"
+            >
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <div className="w-8 h-8 rounded-lg bg-[#00A884]/15 text-[#00A884] flex items-center justify-center">
+                    <MessageCircle className="w-4 h-4" />
+                  </div>
+                  <h3 className="text-sm font-semibold">
+                    {language === 'ur' ? 'نئی WhatsApp چیٹ' : 'New WhatsApp Chat'}
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowNewWaChat(false)}
+                  aria-label="Close"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                {language === 'ur'
+                  ? 'WhatsApp صارف کا نمبر لکھیں۔ چیٹ اسی WAQAS CHAT اسکرین میں کھل جائے گی (آفیشل Meta Business API کے ذریعے)۔'
+                  : 'Enter a WhatsApp phone number. It opens right here inside the existing WAQAS CHAT conversation screen via official Meta Business API.'}
+              </p>
+              <div className="space-y-3 text-xs">
+                <div>
+                  <label className="font-medium block mb-1">
+                    {language === 'ur' ? 'فون نمبر (Country Code کے ساتھ)' : 'Phone Number (with country code)'}
+                  </label>
+                  <input
+                    type="tel"
+                    required
+                    dir="ltr"
+                    value={newWaPhone}
+                    onChange={(e) => setNewWaPhone(e.target.value)}
+                    placeholder="+923001234567"
+                    className="w-full px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0B141A] font-mono focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                </div>
+                <div>
+                  <label className="font-medium block mb-1">
+                    {language === 'ur' ? 'نام (اختیاری)' : 'Display Name (optional)'}
+                  </label>
+                  <input
+                    type="text"
+                    value={newWaName}
+                    onChange={(e) => setNewWaName(e.target.value)}
+                    placeholder="Ali Khan"
+                    className="w-full px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0B141A] focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                </div>
+                {newWaError && (
+                  <p className="text-[11px] text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/40 px-3 py-2 rounded-lg">
+                    {newWaError}
+                  </p>
+                )}
+              </div>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowNewWaChat(false)}
+                  className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs"
+                >
+                  {language === 'ur' ? 'منسوخ' : 'Cancel'}
+                </button>
+                <button
+                  type="submit"
+                  disabled={newWaBusy}
+                  className="px-4 py-2 rounded-xl bg-[#00A884] hover:bg-[#008f72] disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5"
+                >
+                  {newWaBusy ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <MessageCircle className="w-3.5 h-3.5" />
+                  )}
+                  <span>{language === 'ur' ? 'چیٹ کھولیں' : 'Open Chat'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
         )}
 
         {actionAlert && (

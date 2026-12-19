@@ -40,6 +40,7 @@ import {
   ensureFreshVerifiedToken,
   handleFirestoreError,
   isConnectivityOrOfflineError,
+  isTransientFirestoreStreamError,
   OperationType,
 } from './firebase';
 import { deleteUploadedMediaFile } from './mediaUpload';
@@ -49,6 +50,7 @@ import {
   getEffectiveStatusPrivacyMode,
   parseDirectPeerUid,
 } from './statusVisibility';
+import { isVideoNoteMessage } from './videoNoteUtils';
 
 function handleSnapshotError(err: unknown, op: OperationType, path: string): void {
   if (isConnectivityOrOfflineError(err)) {
@@ -57,6 +59,15 @@ function handleSnapshotError(err: unknown, op: OperationType, path: string): voi
       mode: isOnline ? 'sync-error' : 'offline',
       isOnline,
       lastError: isOnline ? 'Online sync unavailable right now.' : '',
+    });
+    return;
+  }
+  if (isTransientFirestoreStreamError(err)) {
+    console.warn(`Transient Firestore watch stream conflict during ${op} on "${path}":`, err);
+    setSyncStatusPatch({
+      mode: 'sync-error',
+      isOnline: typeof navigator !== 'undefined' ? navigator.onLine : true,
+      lastError: 'Realtime sync interrupted. Refresh if updates pause.',
     });
     return;
   }
@@ -1189,11 +1200,14 @@ export async function sendChatMessage(params: {
     viewOnce && (type === 'image' || type === 'video' || type === 'voice' || type === 'audio')
   );
   const messageId = customMessageId || `msg_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
+  const isVideoNote = isVideoNoteMessage({ type, mediaName });
   const previewText = isViewOnce
     ? type === 'image'
       ? 'View Once Photo'
       : type === 'video'
-        ? 'View Once Video'
+        ? isVideoNote
+          ? 'View Once Video Note'
+          : 'View Once Video'
         : 'View Once Voice'
     : type === 'text'
       ? isEncrypted
@@ -1202,7 +1216,9 @@ export async function sendChatMessage(params: {
       : type === 'image'
         ? 'Photo'
         : type === 'video'
-          ? 'Video'
+          ? isVideoNote
+            ? 'Video note'
+            : 'Video'
           : type === 'voice'
             ? 'Voice message'
             : mediaName || 'Attachment';

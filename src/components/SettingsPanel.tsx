@@ -18,6 +18,7 @@ import {
   KeyRound,
   Lock,
   LogOut,
+  MessageCircle,
   Moon,
   Palette,
   Shield,
@@ -29,6 +30,7 @@ import {
 import { LinkedDevicesSection } from './LinkedDevicesSection';
 import { PWAInstallButton } from './PWAControls';
 import { WallpaperPickerModal } from './WallpaperPickerModal';
+import { WhatsAppConnectSection } from './WhatsAppConnectSection';
 import { t } from '../i18n/translations';
 import {
   clearLocalBiometricCredential,
@@ -76,6 +78,7 @@ export type SettingsSection =
   | 'profile'
   | 'account'
   | 'linkedDevices'
+  | 'whatsapp'
   | 'privacy'
   | 'security'
   | 'notifications'
@@ -369,6 +372,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     { id: 'profile', label: t(language, 'profile'), icon: <User className="w-4 h-4" /> },
     { id: 'account', label: t(language, 'account'), icon: <KeyRound className="w-4 h-4" /> },
     { id: 'linkedDevices', label: t(language, 'linkedDevices'), icon: <Smartphone className="w-4 h-4" /> },
+    { id: 'whatsapp', label: t(language, 'whatsappConnect'), icon: <MessageCircle className="w-4 h-4 text-[#00A884]" /> },
     { id: 'privacy', label: t(language, 'privacy'), icon: <Shield className="w-4 h-4" /> },
     { id: 'security', label: t(language, 'security'), icon: <Lock className="w-4 h-4" /> },
     { id: 'notifications', label: t(language, 'notifications'), icon: <Bell className="w-4 h-4" /> },
@@ -607,6 +611,13 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
               privateInfo={privateInfo}
               onNotify={notify}
               onError={(msg) => fail(msg)}
+            />
+          )}
+
+          {section === 'whatsapp' && (
+            <WhatsAppConnectSection
+              myUid={myProfile.uid}
+              language={language}
             />
           )}
 

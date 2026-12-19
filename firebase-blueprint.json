@@ -331,6 +331,151 @@
         "lastActiveAt": { "type": "string", "format": "date-time" }
       },
       "required": ["deviceId", "deviceName", "osType", "browserName", "status", "linkedAt", "lastActiveAt"]
+    },
+    "Channel": {
+      "title": "Channel",
+      "description": "One-way broadcast channel metadata with zero follower PII.",
+      "type": "object",
+      "properties": {
+        "channelId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "nameLower": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 500 },
+        "photoUrl": { "type": "string", "maxLength": 1000 },
+        "category": { "type": "string", "enum": ["general", "news", "tech", "business", "education", "entertainment", "sports", "lifestyle", "community"] },
+        "visibility": { "type": "string", "enum": ["public", "private"] },
+        "inviteCode": { "type": "string", "minLength": 6, "maxLength": 32, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "inviteEnabled": { "type": "boolean" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "followerCount": { "type": "number" },
+        "postCount": { "type": "number" },
+        "totalReactions": { "type": "number" },
+        "totalPollVotes": { "type": "number" },
+        "lastPostPreview": { "type": "string", "maxLength": 200 },
+        "lastPostAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["channelId", "name", "nameLower", "description", "photoUrl", "category", "visibility", "inviteCode", "inviteEnabled", "ownerUid", "followerCount", "postCount", "totalReactions", "totalPollVotes", "lastPostPreview", "lastPostAt", "createdAt", "updatedAt"]
+    },
+    "ChannelAdmin": {
+      "title": "ChannelAdmin",
+      "description": "Authorized channel owner or administrator record (zero email/phone PII).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "photoUrl": { "type": "string", "maxLength": 1000 },
+        "role": { "type": "string", "enum": ["owner", "admin"] },
+        "addedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "addedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "photoUrl", "role", "addedBy", "addedAt"]
+    },
+    "ChannelFollower": {
+      "title": "ChannelFollower",
+      "description": "Anonymous channel follower membership record (no email, phone, or profile PII).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "muted": { "type": "boolean" },
+        "joinedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "muted", "joinedAt", "updatedAt"]
+    },
+    "FollowedChannelEntry": {
+      "title": "FollowedChannelEntry",
+      "description": "Per-user private index of followed channels for fast paginated listing.",
+      "type": "object",
+      "properties": {
+        "channelId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "photoUrl": { "type": "string", "maxLength": 1000 },
+        "category": { "type": "string", "enum": ["general", "news", "tech", "business", "education", "entertainment", "sports", "lifestyle", "community"] },
+        "visibility": { "type": "string", "enum": ["public", "private"] },
+        "inviteCode": { "type": "string", "minLength": 6, "maxLength": 32 },
+        "role": { "type": "string", "enum": ["owner", "admin", "follower"] },
+        "muted": { "type": "boolean" },
+        "lastPostPreview": { "type": "string", "maxLength": 200 },
+        "lastPostAt": { "type": "string", "format": "date-time" },
+        "unreadCount": { "type": "number" },
+        "lastReadAtMs": { "type": "number" },
+        "followedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["channelId", "name", "photoUrl", "category", "visibility", "inviteCode", "role", "muted", "lastPostPreview", "lastPostAt", "unreadCount", "lastReadAtMs", "followedAt", "updatedAt"]
+    },
+    "ChannelInvite": {
+      "title": "ChannelInvite",
+      "description": "Shareable invite link preview lookup for public or private channels without exposing posts or followers.",
+      "type": "object",
+      "properties": {
+        "inviteCode": { "type": "string", "minLength": 6, "maxLength": 32, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channelId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 500 },
+        "photoUrl": { "type": "string", "maxLength": 1000 },
+        "category": { "type": "string", "enum": ["general", "news", "tech", "business", "education", "entertainment", "sports", "lifestyle", "community"] },
+        "visibility": { "type": "string", "enum": ["public", "private"] },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "enabled": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["inviteCode", "channelId", "name", "description", "photoUrl", "category", "visibility", "ownerUid", "enabled", "createdAt", "updatedAt"]
+    },
+    "ChannelPost": {
+      "title": "ChannelPost",
+      "description": "One-way broadcast update posted by a channel owner or admin.",
+      "type": "object",
+      "properties": {
+        "postId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channelId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "type": { "type": "string", "enum": ["text", "image", "video", "audio", "voice", "poll", "sticker"] },
+        "text": { "type": "string", "maxLength": 4000 },
+        "mediaUrl": { "type": "string", "maxLength": 1000 },
+        "mediaName": { "type": "string", "maxLength": 255 },
+        "mediaSize": { "type": "number" },
+        "mediaMime": { "type": "string", "maxLength": 120 },
+        "audioDuration": { "type": "number" },
+        "stickerEmoji": { "type": "string", "maxLength": 32 },
+        "pollQuestion": { "type": "string", "maxLength": 300 },
+        "pollOptions": { "type": "array" },
+        "pollMultiple": { "type": "boolean" },
+        "pollCounts": { "type": "array" },
+        "totalVotes": { "type": "number" },
+        "reactionCounts": { "type": "object" },
+        "totalReactions": { "type": "number" },
+        "edited": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["postId", "channelId", "authorUid", "authorName", "type", "text", "mediaUrl", "mediaName", "mediaSize", "mediaMime", "audioDuration", "stickerEmoji", "pollQuestion", "pollOptions", "pollMultiple", "pollCounts", "totalVotes", "reactionCounts", "totalReactions", "edited", "createdAt", "updatedAt"]
+    },
+    "ChannelReaction": {
+      "title": "ChannelReaction",
+      "description": "Single emoji reaction per user per channel post.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "emoji": { "type": "string", "enum": ["👍", "❤️", "🔥", "😂", "😮", "👏", "😢", "🙏"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "emoji", "updatedAt"]
+    },
+    "ChannelPollVote": {
+      "title": "ChannelPollVote",
+      "description": "Single immutable poll vote record per user per poll post.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "optionIndexes": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "optionIndexes", "createdAt"]
     }
   },
   "firestore": {
@@ -374,6 +519,10 @@
       "schema": { "$ref": "#/entities/InboxEntry" },
       "description": "Per-user inbox entries for secure conversation listing."
     },
+    "/users/{userId}/followedChannels/{channelId}": {
+      "schema": { "$ref": "#/entities/FollowedChannelEntry" },
+      "description": "Owner-only list of followed channels."
+    },
     "/conversations/{convId}": {
       "schema": { "$ref": "#/entities/Conversation" },
       "description": "Conversation metadata protected by member subcollection."
@@ -405,6 +554,34 @@
     "/reports/{reportId}": {
       "schema": { "$ref": "#/entities/AbuseReport" },
       "description": "User-submitted safety reports."
+    },
+    "/channels/{channelId}": {
+      "schema": { "$ref": "#/entities/Channel" },
+      "description": "Broadcast channels (public discoverable, private restricted to owner/admins/followers)."
+    },
+    "/channels/{channelId}/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/ChannelAdmin" },
+      "description": "Channel administrators (Master Gate for publish permissions)."
+    },
+    "/channels/{channelId}/followers/{followerUid}": {
+      "schema": { "$ref": "#/entities/ChannelFollower" },
+      "description": "Non-PII follower records for channel access and mute preferences."
+    },
+    "/channels/{channelId}/posts/{postId}": {
+      "schema": { "$ref": "#/entities/ChannelPost" },
+      "description": "One-way channel updates, media posts, polls, and stickers."
+    },
+    "/channels/{channelId}/posts/{postId}/reactions/{uid}": {
+      "schema": { "$ref": "#/entities/ChannelReaction" },
+      "description": "One reaction per user per channel post."
+    },
+    "/channels/{channelId}/posts/{postId}/pollVotes/{uid}": {
+      "schema": { "$ref": "#/entities/ChannelPollVote" },
+      "description": "One immutable poll vote per user per poll post."
+    },
+    "/channelInvites/{inviteCode}": {
+      "schema": { "$ref": "#/entities/ChannelInvite" },
+      "description": "Shareable channel invite link metadata."
     }
   }
 }

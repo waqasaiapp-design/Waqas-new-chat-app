@@ -6,6 +6,7 @@ import {
   getDocFromServer,
   getFirestore,
   initializeFirestore,
+  memoryLocalCache,
   persistentLocalCache,
   persistentMultipleTabManager,
 } from 'firebase/firestore';
@@ -38,7 +39,7 @@ export const db = (() => {
     return initializeFirestore(
       app,
       {
-        experimentalForceLongPolling: true,
+        experimentalAutoDetectLongPolling: true,
         localCache: persistentLocalCache({
           tabManager: persistentMultipleTabManager(),
         }),
@@ -50,13 +51,24 @@ export const db = (() => {
       return initializeFirestore(
         app,
         {
-          experimentalForceLongPolling: true,
+          experimentalAutoDetectLongPolling: true,
           localCache: persistentLocalCache(),
         },
         firebaseConfig.firestoreDatabaseId
       );
     } catch {
-      return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+      try {
+        return initializeFirestore(
+          app,
+          {
+            experimentalAutoDetectLongPolling: true,
+            localCache: memoryLocalCache(),
+          },
+          firebaseConfig.firestoreDatabaseId
+        );
+      } catch {
+        return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+      }
     }
   }
 })();
@@ -124,6 +136,23 @@ export function isConnectivityOrOfflineError(err: unknown): boolean {
     msg.includes('failed to fetch') ||
     msg.includes('timed out')
   );
+}
+
+/**
+ * Matches recoverable Firestore Watch stream target-ID collisions
+ * (e.g. "Target ID already exists: 1012") caused by reconnect races or
+ * stale IndexedDB tab leases. Never matches permission-denied or rule errors.
+ */
+export function isTransientFirestoreStreamError(err: unknown): boolean {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code || '').toLowerCase()
+      : '';
+  const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+  if (code === 'permission-denied' || msg.includes('missing or insufficient permissions')) {
+    return false;
+  }
+  return msg.includes('target id already exists');
 }
 
 export enum OperationType {
@@ -268,27 +297,50 @@ export function formatAppError(
   return rawMessage;
 }
 
+let activeConnectionCheck: Promise<boolean> | null = null;
+
 export async function testConnection(): Promise<boolean> {
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
     return false;
   }
-  try {
-    await withTimeout(getDocFromServer(doc(db, 'test', 'connection')), 4000, 'Firestore reachability check timed out.');
-    return true;
-  } catch (error) {
-    if (
-      error instanceof Error &&
-      !isConnectivityOrOfflineError(error) &&
-      error.message.includes('the client is offline')
-    ) {
-      console.error('Please check your Firebase configuration.');
-    }
-    return false;
+  if (activeConnectionCheck) {
+    return activeConnectionCheck;
   }
+  activeConnectionCheck = (async () => {
+    try {
+      await withTimeout(
+        getDocFromServer(doc(db, 'test', 'connection')),
+        8000,
+        'Firestore reachability check timed out.'
+      );
+      return true;
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        !isConnectivityOrOfflineError(error) &&
+        error.message.includes('the client is offline')
+      ) {
+        console.error('Please check your Firebase configuration.');
+      }
+      return false;
+    } finally {
+      activeConnectionCheck = null;
+    }
+  })();
+  return activeConnectionCheck;
 }
 
-if (typeof window !== 'undefined' && navigator.onLine) {
-  testConnection();
+if (typeof window !== 'undefined') {
+  const runInitialCheck = () => {
+    if (navigator.onLine && document.visibilityState !== 'hidden') {
+      testConnection().catch(() => {});
+    }
+  };
+  if (document.readyState === 'complete') {
+    window.setTimeout(runInitialCheck, 300);
+  } else {
+    window.addEventListener('load', () => window.setTimeout(runInitialCheck, 300), { once: true });
+  }
 }
 
 

@@ -640,6 +640,34 @@ service cloud.firestore {
           ]);
         allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(deviceId) && isOwner(userId);
       }
+
+      // Per-user private followed channels index
+      match /followedChannels/{channelId} {
+        allow get: if isVerifiedUser() && isValidId(userId) && isValidId(channelId) && isOwner(userId);
+        allow list: if isVerifiedUser() && isOwner(userId) && request.query.limit <= 100;
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(channelId) &&
+          isOwner(userId) &&
+          isValidFollowedChannelEntry(incoming()) &&
+          incoming().channelId == channelId &&
+          incoming().followedAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(channelId) &&
+          isOwner(userId) &&
+          isValidFollowedChannelEntry(incoming()) &&
+          incoming().channelId == existing().channelId &&
+          incoming().followedAt == existing().followedAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'photoUrl', 'category', 'visibility', 'inviteCode',
+            'role', 'muted', 'lastPostPreview', 'lastPostAt',
+            'unreadCount', 'lastReadAtMs', 'updatedAt'
+          ]);
+        allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(channelId) && isOwner(userId);
+      }
     }
 
     // Unique username reservation registry
@@ -980,6 +1008,525 @@ service cloud.firestore {
         isValidReport(incoming()) &&
         incoming().reporterId == request.auth.uid &&
         incoming().createdAt == request.time;
+    }
+
+    // --- WAQAS CHANNELS Helpers & Validation Blueprints ---
+    function isChannelOwner(channelId) {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/channels/$(channelId)) &&
+        get(/databases/$(database)/documents/channels/$(channelId)).data.ownerUid == request.auth.uid;
+    }
+
+    function isChannelAdmin(channelId) {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/channels/$(channelId)/admins/$(request.auth.uid));
+    }
+
+    function isChannelOwnerOrAdmin(channelId) {
+      return isChannelOwner(channelId) || isChannelAdmin(channelId);
+    }
+
+    function isChannelFollower(channelId) {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/channels/$(channelId)/followers/$(request.auth.uid));
+    }
+
+    function canReadChannelById(channelId) {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/channels/$(channelId)) &&
+        (
+          get(/databases/$(database)/documents/channels/$(channelId)).data.visibility == 'public' ||
+          get(/databases/$(database)/documents/channels/$(channelId)).data.ownerUid == request.auth.uid ||
+          isChannelAdmin(channelId) ||
+          isChannelFollower(channelId)
+        );
+    }
+
+    function isValidChannelCategory(cat) {
+      return cat in ['general', 'news', 'tech', 'business', 'education', 'entertainment', 'sports', 'lifestyle', 'community'];
+    }
+
+    function isValidChannel(data) {
+      return data.keys().hasAll([
+          'channelId', 'name', 'nameLower', 'description', 'photoUrl', 'category',
+          'visibility', 'inviteCode', 'inviteEnabled', 'ownerUid', 'followerCount',
+          'postCount', 'totalReactions', 'totalPollVotes', 'lastPostPreview',
+          'lastPostAt', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'channelId', 'name', 'nameLower', 'description', 'photoUrl', 'category',
+          'visibility', 'inviteCode', 'inviteEnabled', 'ownerUid', 'followerCount',
+          'postCount', 'totalReactions', 'totalPollVotes', 'lastPostPreview',
+          'lastPostAt', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.channelId) &&
+        isStringBounded(data.name, 1, 80) &&
+        isStringBounded(data.nameLower, 1, 80) &&
+        isStringBounded(data.description, 0, 500) &&
+        isStringBounded(data.photoUrl, 0, 1000) &&
+        isValidChannelCategory(data.category) &&
+        data.visibility in ['public', 'private'] &&
+        isValidId(data.inviteCode) &&
+        data.inviteCode.size() >= 6 && data.inviteCode.size() <= 32 &&
+        data.inviteEnabled is bool &&
+        isValidId(data.ownerUid) &&
+        data.followerCount is number && data.followerCount >= 0 && data.followerCount <= 10000000 &&
+        data.postCount is number && data.postCount >= 0 && data.postCount <= 1000000 &&
+        data.totalReactions is number && data.totalReactions >= 0 && data.totalReactions <= 100000000 &&
+        data.totalPollVotes is number && data.totalPollVotes >= 0 && data.totalPollVotes <= 100000000 &&
+        isStringBounded(data.lastPostPreview, 0, 200) &&
+        data.lastPostAt is timestamp &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidChannelAdmin(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'photoUrl', 'role', 'addedBy', 'addedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'photoUrl', 'role', 'addedBy', 'addedAt']) &&
+        isValidId(data.uid) &&
+        isStringBounded(data.displayName, 1, 80) &&
+        isStringBounded(data.photoUrl, 0, 1000) &&
+        data.role in ['owner', 'admin'] &&
+        isValidId(data.addedBy) &&
+        data.addedAt is timestamp;
+    }
+
+    function isValidChannelFollower(data) {
+      return data.keys().hasAll(['uid', 'muted', 'joinedAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'muted', 'joinedAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.muted is bool &&
+        data.joinedAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidFollowedChannelEntry(data) {
+      return data.keys().hasAll([
+          'channelId', 'name', 'photoUrl', 'category', 'visibility', 'inviteCode',
+          'role', 'muted', 'lastPostPreview', 'lastPostAt', 'unreadCount',
+          'lastReadAtMs', 'followedAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'channelId', 'name', 'photoUrl', 'category', 'visibility', 'inviteCode',
+          'role', 'muted', 'lastPostPreview', 'lastPostAt', 'unreadCount',
+          'lastReadAtMs', 'followedAt', 'updatedAt'
+        ]) &&
+        isValidId(data.channelId) &&
+        isStringBounded(data.name, 1, 80) &&
+        isStringBounded(data.photoUrl, 0, 1000) &&
+        isValidChannelCategory(data.category) &&
+        data.visibility in ['public', 'private'] &&
+        isStringBounded(data.inviteCode, 6, 32) &&
+        data.role in ['owner', 'admin', 'follower'] &&
+        data.muted is bool &&
+        isStringBounded(data.lastPostPreview, 0, 200) &&
+        data.lastPostAt is timestamp &&
+        data.unreadCount is number && data.unreadCount >= 0 && data.unreadCount <= 100000 &&
+        data.lastReadAtMs is number && data.lastReadAtMs >= 0 &&
+        data.followedAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidChannelInvite(data) {
+      return data.keys().hasAll([
+          'inviteCode', 'channelId', 'name', 'description', 'photoUrl',
+          'category', 'visibility', 'ownerUid', 'enabled', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'inviteCode', 'channelId', 'name', 'description', 'photoUrl',
+          'category', 'visibility', 'ownerUid', 'enabled', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.inviteCode) &&
+        data.inviteCode.size() >= 6 && data.inviteCode.size() <= 32 &&
+        isValidId(data.channelId) &&
+        isStringBounded(data.name, 1, 80) &&
+        isStringBounded(data.description, 0, 500) &&
+        isStringBounded(data.photoUrl, 0, 1000) &&
+        isValidChannelCategory(data.category) &&
+        data.visibility in ['public', 'private'] &&
+        isValidId(data.ownerUid) &&
+        data.enabled is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidChannelReactionMap(m) {
+      return m is map &&
+        m.keys().hasOnly(['👍', '❤️', '🔥', '😂', '😮', '👏', '😢', '🙏']);
+    }
+
+    function isValidChannelPost(data) {
+      return data.keys().hasAll([
+          'postId', 'channelId', 'authorUid', 'authorName', 'type', 'text',
+          'mediaUrl', 'mediaName', 'mediaSize', 'mediaMime', 'audioDuration',
+          'stickerEmoji', 'pollQuestion', 'pollOptions', 'pollMultiple',
+          'pollCounts', 'totalVotes', 'reactionCounts', 'totalReactions',
+          'edited', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'postId', 'channelId', 'authorUid', 'authorName', 'type', 'text',
+          'mediaUrl', 'mediaName', 'mediaSize', 'mediaMime', 'audioDuration',
+          'stickerEmoji', 'pollQuestion', 'pollOptions', 'pollMultiple',
+          'pollCounts', 'totalVotes', 'reactionCounts', 'totalReactions',
+          'edited', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.postId) &&
+        isValidId(data.channelId) &&
+        isValidId(data.authorUid) &&
+        isStringBounded(data.authorName, 1, 80) &&
+        data.type in ['text', 'image', 'video', 'audio', 'voice', 'poll', 'sticker'] &&
+        isStringBounded(data.text, 0, 4000) &&
+        isStringBounded(data.mediaUrl, 0, 1000) &&
+        isStringBounded(data.mediaName, 0, 255) &&
+        data.mediaSize is number && data.mediaSize >= 0 &&
+        isStringBounded(data.mediaMime, 0, 120) &&
+        data.audioDuration is number && data.audioDuration >= 0 &&
+        isStringBounded(data.stickerEmoji, 0, 32) &&
+        isStringBounded(data.pollQuestion, 0, 300) &&
+        isListOfStrings(data.pollOptions, 10) &&
+        data.pollMultiple is bool &&
+        data.pollCounts is list && data.pollCounts.size() <= 10 &&
+        data.totalVotes is number && data.totalVotes >= 0 && data.totalVotes <= 100000000 &&
+        isValidChannelReactionMap(data.reactionCounts) &&
+        data.totalReactions is number && data.totalReactions >= 0 && data.totalReactions <= 100000000 &&
+        data.edited is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidChannelReaction(data) {
+      return data.keys().hasAll(['uid', 'emoji', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'emoji', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.emoji in ['👍', '❤️', '🔥', '😂', '😮', '👏', '😢', '🙏'] &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidChannelPollVote(data) {
+      return data.keys().hasAll(['uid', 'optionIndexes', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'optionIndexes', 'createdAt']) &&
+        isValidId(data.uid) &&
+        data.optionIndexes is list &&
+        data.optionIndexes.size() >= 1 &&
+        data.optionIndexes.size() <= 10 &&
+        data.optionIndexes[0] is number &&
+        data.createdAt is timestamp;
+    }
+
+    // Channel Invite Preview Registry (no posts, no follower PII)
+    match /channelInvites/{inviteCode} {
+      allow get: if isVerifiedUser() &&
+        isValidId(inviteCode) &&
+        (resource == null || existing().enabled == true || existing().ownerUid == request.auth.uid);
+      allow list: if false;
+      allow create: if isVerifiedUser() &&
+        isValidId(inviteCode) &&
+        isValidChannelInvite(incoming()) &&
+        incoming().inviteCode == inviteCode &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          getAfter(/databases/$(database)/documents/channels/$(incoming().channelId)).data.ownerUid == request.auth.uid ||
+          isChannelOwnerOrAdmin(incoming().channelId)
+        );
+      allow update: if isVerifiedUser() &&
+        isValidId(inviteCode) &&
+        isValidChannelInvite(incoming()) &&
+        incoming().inviteCode == existing().inviteCode &&
+        incoming().channelId == existing().channelId &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        isChannelOwnerOrAdmin(existing().channelId) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'description', 'photoUrl', 'category', 'visibility', 'enabled', 'updatedAt'
+        ]);
+      allow delete: if isVerifiedUser() && isValidId(inviteCode) && isChannelOwner(existing().channelId);
+    }
+
+    // Broadcast Channels
+    match /channels/{channelId} {
+      allow get: if isVerifiedUser() &&
+        isValidId(channelId) &&
+        (
+          resource == null ||
+          existing().visibility == 'public' ||
+          existing().ownerUid == request.auth.uid ||
+          isChannelAdmin(channelId) ||
+          isChannelFollower(channelId)
+        );
+      allow list: if isVerifiedUser() &&
+        request.query.limit <= 50 &&
+        existing().visibility == 'public';
+      allow create: if isVerifiedUser() &&
+        isValidId(channelId) &&
+        isValidChannel(incoming()) &&
+        incoming().channelId == channelId &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().followerCount == 1 &&
+        incoming().postCount == 0 &&
+        incoming().totalReactions == 0 &&
+        incoming().totalPollVotes == 0 &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        existsAfter(/databases/$(database)/documents/channels/$(channelId)/admins/$(request.auth.uid)) &&
+        existsAfter(/databases/$(database)/documents/channels/$(channelId)/followers/$(request.auth.uid));
+      allow update: if isVerifiedUser() &&
+        isValidId(channelId) &&
+        isValidChannel(incoming()) &&
+        incoming().channelId == existing().channelId &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          // Owner updates channel metadata
+          (
+            existing().ownerUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'nameLower', 'description', 'photoUrl', 'category',
+              'visibility', 'inviteCode', 'inviteEnabled', 'updatedAt'
+            ])
+          ) ||
+          // Owner/admin updates post counters on publish or delete
+          (
+            isChannelOwnerOrAdmin(channelId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'postCount', 'lastPostPreview', 'lastPostAt', 'updatedAt'
+            ])
+          ) ||
+          // Atomic follow (+1) or unfollow (-1) by caller
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['followerCount', 'updatedAt']) &&
+            (
+              (
+                incoming().followerCount == existing().followerCount + 1 &&
+                !exists(/databases/$(database)/documents/channels/$(channelId)/followers/$(request.auth.uid)) &&
+                existsAfter(/databases/$(database)/documents/channels/$(channelId)/followers/$(request.auth.uid)) &&
+                (existing().visibility == 'public' || existing().inviteEnabled == true)
+              ) ||
+              (
+                incoming().followerCount == existing().followerCount - 1 &&
+                exists(/databases/$(database)/documents/channels/$(channelId)/followers/$(request.auth.uid)) &&
+                !existsAfter(/databases/$(database)/documents/channels/$(channelId)/followers/$(request.auth.uid))
+              )
+            )
+          ) ||
+          // Reaction count delta (-1, 0, or +1) by user who can read channel
+          (
+            canReadChannelById(channelId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['totalReactions', 'updatedAt']) &&
+            incoming().totalReactions >= existing().totalReactions - 1 &&
+            incoming().totalReactions <= existing().totalReactions + 1
+          ) ||
+          // Poll vote count delta (+1) by user who can read channel
+          (
+            canReadChannelById(channelId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['totalPollVotes', 'updatedAt']) &&
+            incoming().totalPollVotes == existing().totalPollVotes + 1
+          )
+        );
+      allow delete: if isVerifiedUser() && isValidId(channelId) && existing().ownerUid == request.auth.uid;
+
+      // Channel Administrators (Master Gate)
+      match /admins/{adminUid} {
+        allow get: if isVerifiedUser() &&
+          isValidId(channelId) &&
+          isValidId(adminUid) &&
+          (adminUid == request.auth.uid || isChannelOwnerOrAdmin(channelId));
+        allow list: if isVerifiedUser() &&
+          request.query.limit <= 50 &&
+          isChannelOwnerOrAdmin(channelId);
+        allow create: if isVerifiedUser() &&
+          isValidId(channelId) &&
+          isValidId(adminUid) &&
+          isValidChannelAdmin(incoming()) &&
+          incoming().uid == adminUid &&
+          incoming().addedBy == request.auth.uid &&
+          incoming().addedAt == request.time &&
+          (
+            (
+              adminUid == request.auth.uid &&
+              incoming().role == 'owner' &&
+              getAfter(/databases/$(database)/documents/channels/$(channelId)).data.ownerUid == request.auth.uid
+            ) ||
+            (
+              isChannelOwner(channelId) &&
+              incoming().role == 'admin'
+            )
+          );
+        allow update: if false;
+        allow delete: if isVerifiedUser() &&
+          isValidId(channelId) &&
+          isValidId(adminUid) &&
+          isChannelOwner(channelId);
+      }
+
+      // Channel Followers (zero PII; followers cannot list or inspect others)
+      match /followers/{followerUid} {
+        allow get: if isVerifiedUser() &&
+          isValidId(channelId) &&
+          isValidId(followerUid) &&
+          (followerUid == request.auth.uid || isChannelOwner(channelId));
+        allow list: if isVerifiedUser() &&
+          request.query.limit <= 500 &&
+          isChannelOwner(channelId);
+        allow create: if isVerifiedUser() &&
+          isValidId(channelId) &&
+          isValidId(followerUid) &&
+          followerUid == request.auth.uid &&
+          isValidChannelFollower(incoming()) &&
+          incoming().uid == request.auth.uid &&
+          incoming().joinedAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (
+            getAfter(/databases/$(database)/documents/channels/$(channelId)).data.ownerUid == request.auth.uid ||
+            getAfter(/databases/$(database)/documents/channels/$(channelId)).data.visibility == 'public' ||
+            getAfter(/databases/$(database)/documents/channels/$(channelId)).data.inviteEnabled == true
+          );
+        allow update: if isVerifiedUser() &&
+          isValidId(channelId) &&
+          isValidId(followerUid) &&
+          followerUid == request.auth.uid &&
+          isValidChannelFollower(incoming()) &&
+          incoming().uid == existing().uid &&
+          incoming().joinedAt == existing().joinedAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['muted', 'updatedAt']);
+        allow delete: if isVerifiedUser() &&
+          isValidId(channelId) &&
+          isValidId(followerUid) &&
+          (followerUid == request.auth.uid || isChannelOwner(channelId));
+      }
+
+      // Channel Broadcast Posts (one-way: only owner/admin can publish/edit/delete)
+      match /posts/{postId} {
+        allow get: if isVerifiedUser() &&
+          isValidId(channelId) &&
+          isValidId(postId) &&
+          canReadChannelById(channelId);
+        allow list: if isVerifiedUser() &&
+          request.query.limit <= 50 &&
+          canReadChannelById(channelId);
+        allow create: if isVerifiedUser() &&
+          isValidId(channelId) &&
+          isValidId(postId) &&
+          isChannelOwnerOrAdmin(channelId) &&
+          isValidChannelPost(incoming()) &&
+          incoming().postId == postId &&
+          incoming().channelId == channelId &&
+          incoming().authorUid == request.auth.uid &&
+          incoming().totalVotes == 0 &&
+          incoming().totalReactions == 0 &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isVerifiedUser() &&
+          isValidId(channelId) &&
+          isValidId(postId) &&
+          isValidChannelPost(incoming()) &&
+          incoming().postId == existing().postId &&
+          incoming().channelId == existing().channelId &&
+          incoming().authorUid == existing().authorUid &&
+          incoming().type == existing().type &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            // Author or channel owner edits own post
+            (
+              (existing().authorUid == request.auth.uid || isChannelOwner(channelId)) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'text', 'mediaUrl', 'mediaName', 'mediaSize', 'mediaMime',
+                'audioDuration', 'stickerEmoji', 'pollQuestion', 'edited', 'updatedAt'
+              ])
+            ) ||
+            // Follower/reader emoji reaction delta (-1, 0, or +1)
+            (
+              canReadChannelById(channelId) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'reactionCounts', 'totalReactions', 'updatedAt'
+              ]) &&
+              incoming().totalReactions >= existing().totalReactions - 1 &&
+              incoming().totalReactions <= existing().totalReactions + 1
+            ) ||
+            // Follower/reader atomic single poll vote (+1)
+            (
+              canReadChannelById(channelId) &&
+              existing().type == 'poll' &&
+              !exists(/databases/$(database)/documents/channels/$(channelId)/posts/$(postId)/pollVotes/$(request.auth.uid)) &&
+              existsAfter(/databases/$(database)/documents/channels/$(channelId)/posts/$(postId)/pollVotes/$(request.auth.uid)) &&
+              incoming().totalVotes == existing().totalVotes + 1 &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'pollCounts', 'totalVotes', 'updatedAt'
+              ])
+            )
+          );
+        allow delete: if isVerifiedUser() &&
+          isValidId(channelId) &&
+          isValidId(postId) &&
+          (existing().authorUid == request.auth.uid || isChannelOwner(channelId));
+
+        // Reactions (1 doc per user per post, private to user & owner/admin)
+        match /reactions/{uid} {
+          allow get: if isVerifiedUser() &&
+            isValidId(channelId) &&
+            isValidId(postId) &&
+            isValidId(uid) &&
+            (uid == request.auth.uid || isChannelOwnerOrAdmin(channelId));
+          allow list: if isVerifiedUser() &&
+            request.query.limit <= 200 &&
+            isChannelOwnerOrAdmin(channelId);
+          allow create: if isVerifiedUser() &&
+            isValidId(channelId) &&
+            isValidId(postId) &&
+            isValidId(uid) &&
+            uid == request.auth.uid &&
+            canReadChannelById(channelId) &&
+            isValidChannelReaction(incoming()) &&
+            incoming().uid == request.auth.uid &&
+            incoming().updatedAt == request.time;
+          allow update: if isVerifiedUser() &&
+            isValidId(channelId) &&
+            isValidId(postId) &&
+            isValidId(uid) &&
+            uid == request.auth.uid &&
+            canReadChannelById(channelId) &&
+            isValidChannelReaction(incoming()) &&
+            incoming().uid == existing().uid &&
+            incoming().updatedAt == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['emoji', 'updatedAt']);
+          allow delete: if isVerifiedUser() &&
+            isValidId(channelId) &&
+            isValidId(postId) &&
+            isValidId(uid) &&
+            (uid == request.auth.uid || isChannelOwner(channelId));
+        }
+
+        // Poll Votes (1 immutable vote per user per poll -> prevents duplicate voting)
+        match /pollVotes/{uid} {
+          allow get: if isVerifiedUser() &&
+            isValidId(channelId) &&
+            isValidId(postId) &&
+            isValidId(uid) &&
+            (uid == request.auth.uid || isChannelOwner(channelId));
+          allow list: if isVerifiedUser() &&
+            request.query.limit <= 200 &&
+            isChannelOwner(channelId);
+          allow create: if isVerifiedUser() &&
+            isValidId(channelId) &&
+            isValidId(postId) &&
+            isValidId(uid) &&
+            uid == request.auth.uid &&
+            canReadChannelById(channelId) &&
+            !exists(/databases/$(database)/documents/channels/$(channelId)/posts/$(postId)/pollVotes/$(request.auth.uid)) &&
+            isValidChannelPollVote(incoming()) &&
+            incoming().uid == request.auth.uid &&
+            incoming().createdAt == request.time;
+          allow update: if false;
+          allow delete: if isVerifiedUser() &&
+            isValidId(channelId) &&
+            isValidId(postId) &&
+            isChannelOwner(channelId);
+        }
+      }
     }
   }
 }

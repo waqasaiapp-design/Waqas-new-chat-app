@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Eye,
   Image as ImageIcon,
+  Link2,
   Loader2,
   Lock,
   Pause,
@@ -18,6 +19,7 @@ import {
   Trash2,
   Type,
   Users,
+  Video,
   Volume2,
   VolumeX,
   X,
@@ -39,7 +41,7 @@ import {
   syncMyActiveStatusesAudience,
   updateUserProfile,
 } from '../lib/chatService';
-import { formatAppError } from '../lib/firebase';
+import { auth, formatAppError } from '../lib/firebase';
 import {
   deleteUploadedMediaFile,
   getServerMediaLimits,
@@ -50,6 +52,17 @@ import {
   withInferredMime,
 } from '../lib/mediaUpload';
 import { loadCachedStatuses, saveCachedStatuses } from '../lib/offlineStore';
+import {
+  buildSocialVideoFilename,
+  detectSocialVideoLink,
+  extractYouTubeVideoId,
+  formatVideoBytes,
+  getYouTubeEmbedUrl,
+  getYouTubeThumbnailUrl,
+  isUnsupportedVideoPlatformUrl,
+  safeThumbnailUrl,
+  SocialVideoPlatform,
+} from '../lib/socialVideoLink';
 import { canViewerSeeStatus } from '../lib/statusVisibility';
 import {
   ContactRecord,
@@ -239,6 +252,26 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
   const [privacyError, setPrivacyError] = useState('');
   const [deleteError, setDeleteError] = useState('');
   const [feedError, setFeedError] = useState('');
+
+  // Inline social video link conversion state (lives inside existing Text Status composer)
+  const [convertingLink, setConvertingLink] = useState(false);
+  const [convertPercent, setConvertPercent] = useState<number | null>(null);
+  const [convertError, setConvertError] = useState('');
+  const [convertMeta, setConvertMeta] = useState<{
+    url: string;
+    platform: SocialVideoPlatform;
+    title: string;
+    thumbnailUrl: string;
+    sizeBytes?: number;
+  } | null>(null);
+  const [convertedPreviewMeta, setConvertedPreviewMeta] = useState<{
+    platform: SocialVideoPlatform;
+    title: string;
+    thumbnailUrl: string;
+    sizeBytes: number;
+  } | null>(null);
+  const convertAbortRef = useRef<AbortController | null>(null);
+  const phoneVideoInputRef = useRef<HTMLInputElement | null>(null);
 
   // Status Privacy Modal state
   const [showPrivacyModal, setShowPrivacyModal] = useState(false);
@@ -604,6 +637,10 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
   }, [contacts, directPeerUids, blockedUidSet, peerProfiles, myProfile.uid]);
 
   const activeStatus = viewerStack[viewerIndex] || null;
+  const activeYouTubeId = useMemo(
+    () => (activeStatus?.type === 'text' ? extractYouTubeVideoId(activeStatus.text) : null),
+    [activeStatus?.type, activeStatus?.text]
+  );
 
   // Record view, reset media state, and load viewers when activeStatus changes
   useEffect(() => {
@@ -661,10 +698,10 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
     }
   };
 
-  // Auto-advance timer for text and loaded image statuses
+  // Auto-advance timer for text and loaded image statuses (paused for videos and YouTube embeds)
   useEffect(() => {
     if (!activeStatus || viewerPaused || showViewersSheet) return;
-    if (activeStatus.type === 'video') return;
+    if (activeStatus.type === 'video' || activeYouTubeId) return;
     if (activeStatus.type === 'image' && (mediaLoading || mediaError)) return;
 
     setViewerProgress(0);
@@ -743,8 +780,192 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
     if (pending) void deleteUploadedMediaFile(pending.mediaUrl, 'status');
   };
 
+  const cancelVideoConversion = () => {
+    if (convertAbortRef.current) {
+      convertAbortRef.current.abort();
+      convertAbortRef.current = null;
+    }
+    setConvertingLink(false);
+    setConvertPercent(null);
+  };
+
+  const resetConversionState = () => {
+    cancelVideoConversion();
+    setConvertError('');
+    setConvertMeta(null);
+    setConvertedPreviewMeta(null);
+  };
+
+  const detectedVideoLink = useMemo(() => detectSocialVideoLink(statusText), [statusText]);
+  const detectedYouTubeId = useMemo(
+    () => (detectedVideoLink?.platform === 'youtube' ? extractYouTubeVideoId(detectedVideoLink.url) : null),
+    [detectedVideoLink]
+  );
+  const unsupportedVideoPlatform = useMemo(
+    () => (!detectedVideoLink ? isUnsupportedVideoPlatformUrl(statusText) : null),
+    [detectedVideoLink, statusText]
+  );
+
+  // Clear stale conversion errors/metadata when the user edits or removes the pasted link
+  useEffect(() => {
+    if (!detectedVideoLink) {
+      setConvertError('');
+      setConvertMeta(null);
+      return;
+    }
+    if (convertMeta && convertMeta.url !== detectedVideoLink.url) {
+      setConvertError('');
+      setConvertMeta(null);
+    }
+  }, [detectedVideoLink, convertMeta]);
+
+  const handleConvertSocialVideo = async () => {
+    if (!detectedVideoLink || convertingLink || publishingRef.current) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setConvertError('You are offline. Connect to the internet to convert this video link.');
+      return;
+    }
+    setComposerError('');
+    setConvertError('');
+    setConvertingLink(true);
+    setConvertPercent(null);
+
+    const controller = new AbortController();
+    convertAbortRef.current = controller;
+
+    try {
+      const idToken = await auth.currentUser?.getIdToken();
+      if (!idToken) {
+        setConvertError('Please sign in again to convert a video link.');
+        return;
+      }
+
+      const response = await fetch('/api/status/social-video/download', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({ url: detectedVideoLink.url }),
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        let payload: {
+          message?: string;
+          title?: string;
+          thumbnailUrl?: string;
+        } = {};
+        try {
+          payload = await response.json();
+        } catch {
+          payload = {};
+        }
+        const safeThumb = safeThumbnailUrl(payload.thumbnailUrl);
+        if (payload.title || safeThumb) {
+          setConvertMeta({
+            url: detectedVideoLink.url,
+            platform: detectedVideoLink.platform,
+            title: payload.title || '',
+            thumbnailUrl: safeThumb,
+          });
+        }
+        setConvertError(
+          payload.message ||
+            'Could not retrieve a playable video from this link. Save the video on your phone and pick it below.'
+        );
+        return;
+      }
+
+      const mimeHeader = (response.headers.get('X-Video-Mime') || response.headers.get('Content-Type') || 'video/mp4')
+        .split(';')[0]
+        .trim()
+        .toLowerCase();
+      if (!mimeHeader.startsWith('video/')) {
+        setConvertError('The link did not return a playable video file.');
+        return;
+      }
+
+      const rawTitle = response.headers.get('X-Video-Title');
+      const rawThumb = response.headers.get('X-Video-Thumbnail');
+      const rawFilename = response.headers.get('X-Video-Filename');
+      const decodeSafe = (v: string | null) => {
+        if (!v) return '';
+        try {
+          return decodeURIComponent(v);
+        } catch {
+          return '';
+        }
+      };
+
+      const title = decodeSafe(rawTitle);
+      const thumbnailUrl = safeThumbnailUrl(decodeSafe(rawThumb));
+      const filename =
+        decodeSafe(rawFilename) || buildSocialVideoFilename(detectedVideoLink.platform, mimeHeader, title);
+
+      const contentLength = Number(response.headers.get('Content-Length') || 0);
+      const chunks: Uint8Array[] = [];
+      let received = 0;
+
+      if (response.body && typeof response.body.getReader === 'function') {
+        const reader = response.body.getReader();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            chunks.push(value);
+            received += value.byteLength;
+            if (contentLength > 0) {
+              setConvertPercent(Math.min(99, Math.round((received / contentLength) * 100)));
+            }
+          }
+        }
+      } else {
+        const buf = new Uint8Array(await response.arrayBuffer());
+        chunks.push(buf);
+        received = buf.byteLength;
+      }
+
+      if (received <= 0) {
+        setConvertError('Downloaded video file was empty. Try again or select the video from your phone.');
+        return;
+      }
+
+      const blob = new Blob(chunks as BlobPart[], { type: mimeHeader });
+      const file = new File([blob], filename, { type: mimeHeader });
+      setConvertPercent(100);
+
+      const accepted = await pickStatusFile(file);
+      if (accepted) {
+        setConvertedPreviewMeta({
+          platform: detectedVideoLink.platform,
+          title,
+          thumbnailUrl,
+          sizeBytes: file.size,
+        });
+        setConvertError('');
+        setComposeType('media');
+      }
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') {
+        setConvertError('');
+        return;
+      }
+      setConvertError(
+        'Could not convert this video link right now. Please retry or select the video from your phone.'
+      );
+    } finally {
+      if (convertAbortRef.current === controller) {
+        convertAbortRef.current = null;
+      }
+      setConvertingLink(false);
+      setConvertPercent(null);
+    }
+  };
+
   const closeComposer = () => {
     if (publishingRef.current) return;
+    resetConversionState();
     discardPendingUpload();
     setShowComposer(false);
   };
@@ -823,6 +1044,7 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
       // Saved: the media now belongs to the status, so it must not be cleaned up as an orphan.
       pendingUploadRef.current = null;
       statusIdRef.current = null;
+      resetConversionState();
       setStatusText('');
       setCaption('');
       setMediaFile(null);
@@ -856,23 +1078,25 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
     });
   }, []);
 
-  const pickStatusFile = async (file: File | null) => {
-    if (!file) return;
+  const pickStatusFile = async (file: File | null, clearConvertedBadge = false): Promise<boolean> => {
+    if (!file) return false;
     const mime = inferMediaMime(file);
     const okType = /^(image\/(jpeg|png|webp|gif|heic|heif)|video\/(mp4|webm|quicktime|3gpp))$/.test(mime);
     if (!okType) {
       setComposerError(`Unsupported file type (${mime || 'unknown'}). Choose a photo or an MP4/WebM/MOV video.`);
-      return;
+      return false;
     }
     const limits = await getServerMediaLimits();
     const maxBytes = limits ? (mime.startsWith('video/') ? limits.videoBytes : limits.imageBytes) : 500 * 1024 * 1024;
     if (file.size <= 0 || file.size > maxBytes) {
       setComposerError(`This file is too large. Limit: ${Math.round(maxBytes / 1048576)} MB.`);
-      return;
+      return false;
     }
     setComposerError('');
+    if (clearConvertedBadge) setConvertedPreviewMeta(null);
     discardPendingUpload();
     setMediaFile(withInferredMime(file));
+    return true;
   };
 
   const handleDeleteCurrentStatus = async (statusId: string) => {
@@ -1118,13 +1342,24 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
                           className="w-full h-full object-cover"
                         />
                       )
+                    ) : st.type === 'text' && extractYouTubeVideoId(st.text) ? (
+                      <img
+                        src={getYouTubeThumbnailUrl(extractYouTubeVideoId(st.text)!)}
+                        alt=""
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover"
+                      />
                     ) : (
                       st.text.slice(0, 2).toUpperCase()
                     )}
                   </div>
                   <div className="min-w-0 flex-1">
                     <p className="text-xs font-semibold truncate">
-                      {st.type === 'text' ? st.text : st.caption || `${st.type.toUpperCase()} status`}
+                      {st.type === 'text'
+                        ? extractYouTubeVideoId(st.text)
+                          ? 'YouTube Video Status'
+                          : st.text
+                        : st.caption || `${st.type.toUpperCase()} status`}
                     </p>
                     <p className="text-[11px] text-slate-500">
                       {formatStatusTime(st.createdAt, st.expiresAtMs)} ·{' '}
@@ -1293,6 +1528,159 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
                   }`}
                 />
 
+                {/* Hidden direct phone video picker triggered by fallback button */}
+                <input
+                  ref={phoneVideoInputRef}
+                  type="file"
+                  accept="video/*"
+                  className="hidden"
+                  onChange={async (e) => {
+                    const picked = e.target.files?.[0] || null;
+                    e.target.value = '';
+                    if (!picked) return;
+                    const ok = await pickStatusFile(picked, true);
+                    if (ok) {
+                      setConvertError('');
+                      setComposeType('media');
+                    }
+                  }}
+                />
+
+                {/* Inline social video link detector & Convert to Video action */}
+                {detectedVideoLink && (
+                  <div className="p-2.5 rounded-xl border border-emerald-200 dark:border-emerald-800/80 bg-emerald-50/70 dark:bg-emerald-950/30 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        {convertMeta?.thumbnailUrl ? (
+                          <img
+                            src={convertMeta.thumbnailUrl}
+                            alt=""
+                            referrerPolicy="no-referrer"
+                            className="w-9 h-9 rounded-lg object-cover shrink-0 border border-emerald-200 dark:border-emerald-800"
+                          />
+                        ) : (
+                          <span className="w-8 h-8 rounded-lg bg-emerald-600/15 text-emerald-700 dark:text-emerald-300 flex items-center justify-center shrink-0">
+                            <Link2 className="w-4 h-4" />
+                          </span>
+                        )}
+                        <div className="min-w-0">
+                          <p className="text-[11px] font-semibold text-emerald-800 dark:text-emerald-200 truncate">
+                            {detectedVideoLink.label} detected
+                          </p>
+                          <p className="text-[10px] text-slate-600 dark:text-slate-400 truncate">
+                            {convertMeta?.title || detectedVideoLink.host}
+                          </p>
+                        </div>
+                      </div>
+                      {convertingLink ? (
+                        <button
+                          type="button"
+                          onClick={cancelVideoConversion}
+                          className="px-2.5 py-1.5 rounded-lg border border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-[11px] font-semibold shrink-0 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                        >
+                          Cancel
+                        </button>
+                      ) : !convertError ? (
+                        <button
+                          type="button"
+                          disabled={publishing}
+                          onClick={handleConvertSocialVideo}
+                          className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-[11px] font-semibold shrink-0 flex items-center gap-1"
+                        >
+                          <Video className="w-3.5 h-3.5" />
+                          <span>Convert to Video</span>
+                        </button>
+                      ) : null}
+                    </div>
+
+                    {convertingLink && (
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[10px] text-emerald-800 dark:text-emerald-300">
+                          <span className="flex items-center gap-1.5">
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                            {convertPercent !== null
+                              ? `Downloading video... ${convertPercent}%`
+                              : 'Checking public video link...'}
+                          </span>
+                        </div>
+                        <div className="w-full h-1.5 rounded-full bg-emerald-200/70 dark:bg-emerald-900/60 overflow-hidden">
+                          <div
+                            className={`h-full bg-emerald-600 transition-all ${
+                              convertPercent === null ? 'w-1/3 animate-pulse' : ''
+                            }`}
+                            style={convertPercent !== null ? { width: `${convertPercent}%` } : undefined}
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {convertError && !convertingLink && (
+                      detectedYouTubeId ? (
+                        <div className="p-2.5 rounded-xl bg-white dark:bg-[#0B141A] border border-emerald-200 dark:border-emerald-800 space-y-2">
+                          <div className={`w-full overflow-hidden rounded-lg bg-black ${detectedVideoLink.isReel ? 'aspect-[9/14] max-h-64 mx-auto max-w-[200px]' : 'aspect-video'}`}>
+                            <iframe
+                              src={getYouTubeEmbedUrl(detectedYouTubeId)}
+                              title={convertMeta?.title || 'YouTube video preview'}
+                              className="w-full h-full border-0"
+                              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                              referrerPolicy="strict-origin-when-cross-origin"
+                              allowFullScreen
+                            />
+                          </div>
+                          <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-snug">
+                            YouTube blocks direct MP4 downloads from servers, so this publishes as a <strong>playable official YouTube Status</strong> (24h expiry &amp; same privacy).
+                          </p>
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <button
+                              type="submit"
+                              disabled={publishing}
+                              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-[11px] font-semibold flex items-center gap-1"
+                            >
+                              <Play className="w-3.5 h-3.5" />
+                              <span>Publish YouTube Status</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => phoneVideoInputRef.current?.click()}
+                              className="px-2.5 py-1.5 rounded-lg border border-emerald-300 dark:border-emerald-700 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/50"
+                            >
+                              Select MP4 from Phone
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="p-2 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/80 space-y-2">
+                          <p className="text-[11px] text-rose-700 dark:text-rose-300 leading-snug">
+                            {convertError}
+                          </p>
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <button
+                              type="button"
+                              onClick={handleConvertSocialVideo}
+                              className="px-2.5 py-1 rounded-lg border border-rose-300 dark:border-rose-800 text-[11px] font-semibold text-rose-700 dark:text-rose-200 hover:bg-rose-100/70 dark:hover:bg-rose-900/40"
+                            >
+                              Retry
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => phoneVideoInputRef.current?.click()}
+                              className="px-2.5 py-1 rounded-lg bg-white dark:bg-[#0B141A] border border-emerald-300 dark:border-emerald-700 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/50"
+                            >
+                              Select Video from Phone
+                            </button>
+                          </div>
+                        </div>
+                      )
+                    )}
+                  </div>
+                )}
+
+                {!detectedVideoLink && unsupportedVideoPlatform && (
+                  <p className="text-[11px] text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70 rounded-xl px-2.5 py-1.5">
+                    {unsupportedVideoPlatform} links cannot be converted directly. Paste a public TikTok, Facebook video/Reel, or direct MP4/WebM link, or pick a video from Photo / Video.
+                  </p>
+                )}
+
                 {/* Emoji bar + Font selector */}
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <div className="flex items-center gap-1 flex-wrap">
@@ -1338,14 +1726,28 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
                 <div className="p-4 rounded-2xl border-2 border-dashed border-emerald-300 dark:border-emerald-800 text-center space-y-3">
                   {mediaPreviewUrl && mediaFile ? (
                     isVideoMediaFile(mediaFile) ? (
-                      <video
-                        key={mediaPreviewUrl}
-                        src={mediaPreviewUrl}
-                        controls
-                        playsInline
-                        preload="metadata"
-                        className="max-h-48 mx-auto rounded-xl"
-                      />
+                      <div className="space-y-2">
+                        {convertedPreviewMeta && (
+                          <div className="flex items-center justify-center gap-1.5 text-[11px] text-emerald-700 dark:text-emerald-300 font-medium">
+                            <Video className="w-3.5 h-3.5 shrink-0" />
+                            <span className="truncate max-w-[260px]">
+                              {convertedPreviewMeta.title || `Converted from ${convertedPreviewMeta.platform}`}
+                            </span>
+                            <span className="text-slate-500 shrink-0">
+                              · {formatVideoBytes(convertedPreviewMeta.sizeBytes)}
+                            </span>
+                          </div>
+                        )}
+                        <video
+                          key={mediaPreviewUrl}
+                          src={mediaPreviewUrl}
+                          poster={convertedPreviewMeta?.thumbnailUrl || undefined}
+                          controls
+                          playsInline
+                          preload="metadata"
+                          className="max-h-48 mx-auto rounded-xl"
+                        />
+                      </div>
                     ) : (
                       <img
                         src={mediaPreviewUrl}
@@ -1367,7 +1769,7 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
                         accept="image/*,video/*"
                         className="hidden"
                         onChange={(e) => {
-                          pickStatusFile(e.target.files?.[0] || null);
+                          pickStatusFile(e.target.files?.[0] || null, true);
                           e.target.value = '';
                         }}
                       />
@@ -1380,7 +1782,7 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
                         capture="environment"
                         className="hidden"
                         onChange={(e) => {
-                          pickStatusFile(e.target.files?.[0] || null);
+                          pickStatusFile(e.target.files?.[0] || null, true);
                           e.target.value = '';
                         }}
                       />
@@ -1393,7 +1795,7 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
                         capture="environment"
                         className="hidden"
                         onChange={(e) => {
-                          pickStatusFile(e.target.files?.[0] || null);
+                          pickStatusFile(e.target.files?.[0] || null, true);
                           e.target.value = '';
                         }}
                       />
@@ -1675,21 +2077,46 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
           <div className="relative flex-1 my-3 max-w-2xl w-full mx-auto flex items-center justify-center overflow-hidden rounded-2xl">
             <div
               onMouseDown={(e) => {
-                if ((e.target as HTMLElement)?.closest('video, button, input')) return;
+                if ((e.target as HTMLElement)?.closest('video, iframe, button, input')) return;
                 setViewerPaused(true);
               }}
               onMouseUp={() => setViewerPaused(false)}
               onTouchStart={(e) => {
-                if ((e.target as HTMLElement)?.closest('video, button, input')) return;
+                if ((e.target as HTMLElement)?.closest('video, iframe, button, input')) return;
                 setViewerPaused(true);
               }}
               onTouchEnd={() => setViewerPaused(false)}
-              className="relative w-full h-full flex items-center justify-center p-6 rounded-2xl"
+              className="relative w-full h-full flex items-center justify-center p-4 sm:p-6 rounded-2xl"
               style={{
-                backgroundColor: activeStatus.type === 'text' ? activeStatus.bgColor : '#090D10',
+                backgroundColor: activeStatus.type === 'text' && !activeYouTubeId ? activeStatus.bgColor : '#090D10',
               }}
             >
-              {activeStatus.type === 'text' && (
+              {activeStatus.type === 'text' && activeYouTubeId ? (
+                <div className="w-full h-full flex flex-col items-center justify-center gap-3">
+                  <div
+                    className={`w-full overflow-hidden rounded-2xl bg-black shadow-2xl ${
+                      /\/shorts\//i.test(activeStatus.text)
+                        ? 'aspect-[9/16] max-h-[65vh] max-w-[360px]'
+                        : 'aspect-video max-w-xl'
+                    }`}
+                  >
+                    <iframe
+                      key={activeStatus.id}
+                      src={getYouTubeEmbedUrl(activeYouTubeId)}
+                      title="YouTube status video"
+                      className="w-full h-full border-0"
+                      allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                      referrerPolicy="strict-origin-when-cross-origin"
+                      allowFullScreen
+                    />
+                  </div>
+                  {activeStatus.text.replace(/https?:\/\/\S+/gi, '').trim() && (
+                    <p className="text-sm sm:text-base text-white/95 text-center max-w-md px-3">
+                      {activeStatus.text.replace(/https?:\/\/\S+/gi, '').trim()}
+                    </p>
+                  )}
+                </div>
+              ) : activeStatus.type === 'text' ? (
                 <p
                   className={`text-2xl sm:text-3xl text-center max-w-xl whitespace-pre-wrap leading-relaxed ${
                     activeStatus.fontStyle === 'serif'
@@ -1701,7 +2128,7 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
                 >
                   {activeStatus.text}
                 </p>
-              )}
+              ) : null}
               {activeStatus.type === 'image' && activeStatus.mediaUrl && !mediaError && (
                 <img
                   key={`${activeStatus.id}_${mediaRetryNonce}`}
