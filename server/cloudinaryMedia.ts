@@ -330,6 +330,38 @@ export async function deleteStatusAssetByUrl(mediaUrl: string, ownerUid?: string
   return true;
 }
 
+// Live credential check against the Cloudinary Admin API (api.ping). Never exposes secrets.
+export type CloudinaryAuthState = 'unchecked' | 'ok' | 'rejected' | 'unreachable' | 'disabled';
+let cloudinaryAuthState: CloudinaryAuthState = CLOUDINARY_ENABLED ? 'unchecked' : 'disabled';
+let cloudinaryAuthCheckedAt = 0;
+
+export function getCloudinaryAuthStatus() {
+  return {
+    state: cloudinaryAuthState,
+    checkedAt: cloudinaryAuthCheckedAt ? new Date(cloudinaryAuthCheckedAt).toISOString() : null,
+  };
+}
+
+export async function checkCloudinaryAuth(): Promise<CloudinaryAuthState> {
+  if (!CLOUDINARY_ENABLED) {
+    cloudinaryAuthState = 'disabled';
+    return cloudinaryAuthState;
+  }
+  try {
+    await cloudinary.api.ping();
+    cloudinaryAuthState = 'ok';
+    console.info(`[cloudinary] Credential check OK for cloud "${CLOUDINARY_CLOUD_NAME}".`);
+  } catch (err) {
+    const e = err as { http_code?: number; error?: { http_code?: number; message?: string }; message?: string };
+    const code = e?.http_code ?? e?.error?.http_code;
+    const msg = (e?.error?.message || e?.message || '').replace(/cloudinary:\/\/\S+/g, '[redacted]');
+    cloudinaryAuthState = code === 401 || code === 403 ? 'rejected' : 'unreachable';
+    console.error(`[cloudinary] Credential check ${cloudinaryAuthState} (http ${code ?? 'n/a'}): ${msg}`);
+  }
+  cloudinaryAuthCheckedAt = Date.now();
+  return cloudinaryAuthState;
+}
+
 export function getCloudinaryDiagnostic() {
   return {
     enabled: CLOUDINARY_ENABLED,
@@ -351,8 +383,9 @@ export function safeUnlink(p: string | undefined): void {
 
 // Turn a Cloudinary SDK failure into a message a user can act on (never includes credentials).
 export function describeCloudinaryError(err: unknown): string {
-  const e = err as { http_code?: number; message?: string } | undefined;
-  const msg = (e?.message || '').toLowerCase();
+  const raw = err as { http_code?: number; message?: string; error?: { http_code?: number; message?: string } } | undefined;
+  const e = { http_code: raw?.http_code ?? raw?.error?.http_code, message: raw?.message || raw?.error?.message };
+  const msg = (e.message || '').toLowerCase();
   if (e?.http_code === 401 || e?.http_code === 403 || /invalid api|invalid signature|unauthorized|must supply api/.test(msg)) {
     return 'Media storage rejected the server credentials. Please contact support.';
   }
@@ -372,9 +405,11 @@ export function describeCloudinaryError(err: unknown): string {
 }
 
 export function logCloudinaryError(context: string, err: unknown): string {
-  const msg = (err as { message?: string })?.message || 'Cloudinary request failed';
-  // Message only: never log request options/config which could include credentials.
-  console.error(`[cloudinary] ${context}: ${msg.replace(/cloudinary:\/\/\S+/g, '[redacted]')}`);
+  const er = err as { message?: string; http_code?: number; error?: { message?: string; http_code?: number } };
+  const msg = er?.message || er?.error?.message || 'Cloudinary request failed';
+  const code = er?.http_code ?? er?.error?.http_code;
+  // Message and HTTP status only: never log request options/config which could include credentials.
+  console.error(`[cloudinary] ${context} (http ${code ?? 'n/a'}): ${msg.replace(/cloudinary:\/\/\S+/g, '[redacted]')}`);
   return msg.replace(/cloudinary:\/\/\S+/g, '[redacted]');
 }
 

@@ -121,6 +121,12 @@ function statusVideoPoster(url: string): string {
     .replace(/\.[a-z0-9]+(\?.*)?$/i, '.jpg');
 }
 
+/** Fallback delivery URL when a transformed (f_mp4,vc_h264) Cloudinary video URL fails to load. */
+function statusVideoFallbackUrl(url: string): string {
+  if (!url.startsWith('https://res.cloudinary.com/') || !url.includes('/video/upload/f_mp4,vc_h264/')) return '';
+  return url.replace('/video/upload/f_mp4,vc_h264/', '/video/upload/');
+}
+
 interface SegmentedRingAvatarProps {
   photoUrl: string;
   name: string;
@@ -252,6 +258,7 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
   const [mediaLoading, setMediaLoading] = useState(false);
   const [mediaError, setMediaError] = useState(false);
   const [mediaRetryNonce, setMediaRetryNonce] = useState(0);
+  const [videoSrcOverride, setVideoSrcOverride] = useState<{ id: string; url: string } | null>(null);
   const [viewersList, setViewersList] = useState<StatusViewer[]>([]);
   const [showViewersSheet, setShowViewersSheet] = useState(false);
 
@@ -1716,7 +1723,7 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
                 <video
                   key={`${activeStatus.id}_${mediaRetryNonce}`}
                   ref={videoViewerRef}
-                  src={activeStatus.mediaUrl}
+                  src={videoSrcOverride && videoSrcOverride.id === activeStatus.id ? videoSrcOverride.url : activeStatus.mediaUrl}
                   poster={statusVideoPoster(activeStatus.mediaUrl) || undefined}
                   controls
                   autoPlay
@@ -1741,6 +1748,11 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
                     setMediaError(false);
                   }}
                   onError={() => {
+                    const fb = statusVideoFallbackUrl(activeStatus.mediaUrl);
+                    if (fb && !(videoSrcOverride && videoSrcOverride.id === activeStatus.id)) {
+                      setVideoSrcOverride({ id: activeStatus.id, url: fb });
+                      return;
+                    }
                     setMediaLoading(false);
                     setMediaError(true);
                   }}
