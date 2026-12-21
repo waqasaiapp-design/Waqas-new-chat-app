@@ -610,15 +610,20 @@ export const YouTubePlaybackPage: React.FC<YouTubePlaybackPageProps> = ({ langua
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
                   <button
                     type="button"
-                    onClick={yt.enableBackgroundPlay}
+                    onClick={yt.toggleBackgroundMode}
+                    aria-pressed={yt.backgroundModeActive}
+                    data-testid="background-playback-toggle"
                     className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-bold shadow-sm transition-colors ${
                       yt.backgroundModeActive
                         ? 'bg-emerald-700 text-white ring-2 ring-emerald-400/50'
-                        : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                        : 'bg-slate-600 hover:bg-slate-700 text-white'
                     }`}
                   >
                     <Headphones className="w-4 h-4" />
-                    <span>Background Play</span>
+                    <span>
+                      {isUr ? 'بیک گراؤنڈ پلے بیک: ' : 'Background Playback: '}
+                      {yt.backgroundModeActive ? (isUr ? 'آن (ON)' : 'ON') : isUr ? 'آف (OFF)' : 'OFF'}
+                    </span>
                   </button>
 
                   <button
