@@ -904,6 +904,7 @@ async function startServer(): Promise<void> {
     res.json({
       ok: true,
       service: 'waqas-chat-server',
+      commit: (process.env.RAILWAY_GIT_COMMIT_SHA || '').slice(0, 7) || null,
       firebaseConfigured: runtimeEnv.firebaseConfigured,
       hasTurn: runtimeEnv.turnStatus === 'configured',
       turnStatus: runtimeEnv.turnStatus,
