@@ -4,6 +4,8 @@ import {
   Activity,
   Archive,
   ArrowLeft,
+  BadgeCheck,
+  Download,
   Film,
   Headphones,
   Image as ImageIcon,
@@ -15,6 +17,7 @@ import {
   MessageSquare,
   Phone,
   Pin,
+  PlaySquare,
   Plus,
   Radio,
   Search,
@@ -26,6 +29,7 @@ import {
   Wifi,
   X,
 } from 'lucide-react';
+import { AllVideoDownloaderPage } from './components/AllVideoDownloaderPage';
 import { AudioPlayerPage } from './components/AudioPlayerPage';
 import { AuthView } from './components/AuthView';
 import { ActiveCallSession, CallOverlay } from './components/CallOverlay';
@@ -54,6 +58,17 @@ import { UpdatesPanel } from './components/UpdatesPanel';
 import { VideoPlayerPage } from './components/VideoPlayerPage';
 import { WaqasSharePanel } from './components/WaqasSharePanel';
 import { WhatsAppExternalThread } from './components/WhatsAppExternalThread';
+import { WaqasAiThread } from './components/WaqasAiThread';
+import { YouTubePlaybackProvider } from './components/YouTubePlaybackContext';
+import { YouTubePlaybackPage } from './components/YouTubePlaybackPage';
+import { subscribeAiConversations } from './lib/waqasAiService';
+import {
+  AiConversation,
+  WAQAS_AI_CONTACT_AVATAR,
+  WAQAS_AI_NAME,
+  WAQAS_AI_SUBTITLE_EN,
+  WAQAS_AI_SUBTITLE_UR,
+} from './types/ai';
 import {
   fetchWhatsAppConversations,
   linkExternalWhatsAppContact,
@@ -72,6 +87,8 @@ import {
   registerOrTouchCurrentDevice,
   startDirectConversation,
   subscribeContacts,
+  subscribeFriendRequests,
+  subscribeFriends,
   subscribeInbox,
   subscribeLinkedDevices,
   subscribeUserProfile,
@@ -130,6 +147,8 @@ import {
   ContactRecord,
   Conversation,
   ConversationMember,
+  FriendRecord,
+  FriendRequestRecord,
   InboxEntry,
   Language,
   MainTab,
@@ -204,9 +223,14 @@ export default function App() {
   const [settingsInitialSection, setSettingsInitialSection] = useState<SettingsSection>('profile');
   const [inbox, setInbox] = useState<InboxEntry[]>([]);
   const [contacts, setContacts] = useState<ContactRecord[]>([]);
+  const [friends, setFriends] = useState<FriendRecord[]>([]);
+  const [friendRequests, setFriendRequests] = useState<FriendRequestRecord[]>([]);
   const [chatSearch, setChatSearch] = useState('');
   const [chatFilter, setChatFilter] = useState<'all' | 'unread' | 'archived'>('all');
   const [selectedConvId, setSelectedConvId] = useState<string | null>(null);
+  const [selectedAiChat, setSelectedAiChat] = useState(false);
+  const [aiConversations, setAiConversations] = useState<AiConversation[]>([]);
+  const [aiUnreadCount, setAiUnreadCount] = useState(0);
   const [waConversations, setWaConversations] = useState<WhatsAppConversation[]>([]);
   const [selectedWaId, setSelectedWaId] = useState<string | null>(null);
   const [waRefreshTick, setWaRefreshTick] = useState(0);
@@ -486,6 +510,8 @@ export default function App() {
     setPrivateInfo(null);
     setInbox([]);
     setContacts([]);
+    setFriends([]);
+    setFriendRequests([]);
     setPinUnlocked(false);
     setLockedDrawerUnlocked(false);
     setViewingLockedDrawer(false);
@@ -873,6 +899,14 @@ export default function App() {
       }
     });
 
+    const unsubFriends = subscribeFriends(myProfile.uid, (list) => {
+      setFriends(list);
+    });
+
+    const unsubFriendRequests = subscribeFriendRequests(myProfile.uid, (list) => {
+      setFriendRequests(list);
+    });
+
     const unsubWs = wsClient.subscribe((evt) => {
       if (evt.type === 'device:revoked' && (!evt.deviceId || evt.deviceId === deviceMeta.deviceId)) {
         handleSafeSignOutRef.current().catch(() => {});
@@ -968,6 +1002,8 @@ export default function App() {
       unsubPresence();
       unsubInbox();
       unsubContacts();
+      unsubFriends();
+      unsubFriendRequests();
       unsubWs();
     };
   }, [
@@ -993,19 +1029,15 @@ export default function App() {
 
   const directPeerKey = directPeerUids.join(',');
 
-  // Sync allowedViewers & active status visibleTo audience for saved contacts and direct-chat friends
+  // Sync allowedViewers & active status visibleTo audience strictly from accepted mutual friends
   useEffect(() => {
     if (!myProfile?.uid) return;
-    if (contacts.length === 0 && directPeerUids.length === 0) return;
-    const contactCandidateUids = contacts.filter((c) => !c.blocked).map((c) => c.contactUid);
     const contactBlockedUids = contacts.filter((c) => c.blocked).map((c) => c.contactUid);
-    syncAllowedViewersFromContacts(myProfile.uid, contacts, directPeerUids).catch(() => {});
-    syncMyActiveStatusesAudience(
-      myProfile.uid,
-      [...contactCandidateUids, ...directPeerUids],
-      contactBlockedUids
-    ).catch(() => {});
-  }, [myProfile?.uid, contacts, directPeerKey]);
+    if (contacts.length > 0 || directPeerUids.length > 0) {
+      syncAllowedViewersFromContacts(myProfile.uid, contacts, directPeerUids).catch(() => {});
+    }
+    syncMyActiveStatusesAudience(myProfile.uid, [], contactBlockedUids).catch(() => {});
+  }, [myProfile?.uid, contacts, friends, directPeerKey]);
 
   // Live onSnapshot subscriptions for active direct chat peers (up to 100)
   useEffect(() => {
@@ -1188,6 +1220,40 @@ export default function App() {
     };
   }, [myProfile?.uid, waRefreshTick]);
 
+  // Subscribe to caller's strictly private WAQAS AI conversation history
+  useEffect(() => {
+    if (!myProfile?.uid) {
+      setAiConversations([]);
+      setSelectedAiChat(false);
+      setAiUnreadCount(0);
+      return;
+    }
+    const unsub = subscribeAiConversations(
+      myProfile.uid,
+      (list) => setAiConversations(list),
+      () => {
+        // Keep normal chats unaffected if AI rules are syncing
+      }
+    );
+    return () => unsub();
+  }, [myProfile?.uid]);
+
+  const latestAiConv = aiConversations[0] || null;
+  const showWaqasAiRow = useMemo(() => {
+    if (viewingLockedDrawer || chatFilter === 'archived') return false;
+    if (chatFilter === 'unread' && aiUnreadCount <= 0) return false;
+    const q = chatSearch.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      WAQAS_AI_NAME.toLowerCase().includes(q) ||
+      WAQAS_AI_SUBTITLE_EN.toLowerCase().includes(q) ||
+      (latestAiConv?.lastMessagePreview || '').toLowerCase().includes(q) ||
+      q.includes('ai') ||
+      q.includes('assistant') ||
+      q.includes('waqas')
+    );
+  }, [viewingLockedDrawer, chatFilter, aiUnreadCount, chatSearch, latestAiConv]);
+
   const waTotalUnread = useMemo(
     () => waConversations.reduce((acc, item) => acc + item.unreadCount, 0),
     [waConversations]
@@ -1290,6 +1356,20 @@ export default function App() {
       setNewWaBusy(false);
     }
   };
+
+  const handleWaConversationUpdated = useCallback(() => {
+    setWaRefreshTick((t) => t + 1);
+  }, []);
+
+  const handleWaUnlinked = useCallback(() => {
+    setSelectedWaId(null);
+    setWaRefreshTick((t) => t + 1);
+  }, []);
+
+  const handleOpenWaSettings = useCallback(() => {
+    setSettingsInitialSection('whatsapp');
+    setActiveTab('settings');
+  }, []);
 
   const selectedEntry = useMemo(
     () => inbox.find((e) => e.convId === selectedConvId) || null,
@@ -1430,12 +1510,14 @@ export default function App() {
     { id: 'calls', label: t(language, 'calls'), icon: <Phone className="w-5 h-5" /> },
     { id: 'contacts', label: t(language, 'contacts'), icon: <Users className="w-5 h-5" /> },
     { id: 'videos', label: t(language, 'videoPlayerNav'), icon: <Film className="w-5 h-5" /> },
+    { id: 'youtube', label: t(language, 'youtubePlaybackNav'), icon: <PlaySquare className="w-5 h-5" /> },
+    { id: 'downloader', label: t(language, 'videoDownloaderNav'), icon: <Download className="w-5 h-5" /> },
     { id: 'photos', label: t(language, 'photoGalleryNav'), icon: <ImageIcon className="w-5 h-5" /> },
     { id: 'audio', label: t(language, 'audioPlayerNav'), icon: <Headphones className="w-5 h-5" /> },
     { id: 'settings', label: t(language, 'settings'), icon: <Settings className="w-5 h-5" /> },
   ];
 
-  const isMobileChatOpen = activeTab === 'chats' && Boolean(selectedEntry || selectedWaConv);
+  const isMobileChatOpen = activeTab === 'chats' && Boolean(selectedEntry || selectedWaConv || selectedAiChat);
 
   const infoModalEntry = infoModal
     ? inbox.find((e) => e.convId === infoModal.conv.convId) || null
@@ -1450,6 +1532,12 @@ export default function App() {
 
   return (
     <ErrorBoundary>
+      <YouTubePlaybackProvider
+        uid={myProfile.uid}
+        language={language}
+        activeTab={activeTab}
+        onNavigateToYouTube={() => setActiveTab('youtube')}
+      >
       <div className="h-[100dvh] w-full overflow-hidden bg-white dark:bg-[#0B141A] text-slate-900 dark:text-slate-100 flex flex-col md:flex-row">
         {privateInfo?.pinHash && !pinUnlocked && (
           <PinLockOverlay
@@ -1536,7 +1624,7 @@ export default function App() {
               {/* Conversation List Pane */}
               <section
                 className={`${
-                  selectedConvId ? 'hidden md:flex' : 'flex'
+                  selectedConvId || selectedWaId || selectedAiChat ? 'hidden md:flex' : 'flex'
                 } flex-col w-full md:w-[340px] lg:w-[370px] border-e border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111B21] shrink-0`}
               >
                 <div className="p-4 border-b border-slate-200 dark:border-slate-800 space-y-3">
@@ -1690,6 +1778,66 @@ export default function App() {
 
                 {/* Chat list */}
                 <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+                  {/* Pinned WAQAS AI Contact inside existing Chats list */}
+                  {showWaqasAiRow && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedConvId(null);
+                        setSelectedWaId(null);
+                        setSelectedAiChat(true);
+                        setAiUnreadCount(0);
+                      }}
+                      className={`w-full p-3.5 text-left flex items-center gap-3 transition-colors border-b border-emerald-100/80 dark:border-emerald-950/60 ${
+                        selectedAiChat
+                          ? 'bg-emerald-50 dark:bg-emerald-950/50'
+                          : 'bg-emerald-50/35 dark:bg-emerald-950/15 hover:bg-emerald-50/80 dark:hover:bg-emerald-950/35'
+                      }`}
+                    >
+                      <div className="relative w-11 h-11 rounded-full overflow-hidden shrink-0 ring-2 ring-emerald-500/35 bg-emerald-700">
+                        <img
+                          src={WAQAS_AI_CONTACT_AVATAR}
+                          alt={WAQAS_AI_NAME}
+                          className="w-full h-full object-cover"
+                        />
+                        <span
+                          className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-emerald-500 ring-2 ring-white dark:ring-[#111B21]"
+                          title="Online"
+                        />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1 min-w-0">
+                            <p className="text-sm font-bold text-slate-900 dark:text-white truncate">
+                              {WAQAS_AI_NAME}
+                            </p>
+                            <BadgeCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+                          </div>
+                          <span className="text-[11px] text-slate-400 tabular-nums shrink-0">
+                            {latestAiConv ? formatInboxTime(latestAiConv.lastMessageAtMs) : ''}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2 mt-0.5">
+                          <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                            {latestAiConv?.lastMessagePreview
+                              ? latestAiConv.lastMessagePreview
+                              : language === 'ur'
+                                ? WAQAS_AI_SUBTITLE_UR
+                                : WAQAS_AI_SUBTITLE_EN}
+                          </p>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <Pin className="w-3 h-3 text-emerald-600" />
+                            {aiUnreadCount > 0 && (
+                              <span className="px-1.5 min-w-[18px] h-[18px] rounded-full bg-emerald-600 text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
+                                {aiUnreadCount}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    </button>
+                  )}
+
                   {!viewingLockedDrawer &&
                     chatFilter === 'all' &&
                     !chatSearch.trim() &&
@@ -1747,7 +1895,7 @@ export default function App() {
                     </button>
                   )}
 
-                  {unifiedChatRows.length === 0 && !searchPhoneCandidate ? (
+                  {unifiedChatRows.length === 0 && !searchPhoneCandidate && !showWaqasAiRow ? (
                     <div className="p-8 text-center space-y-3">
                       <p className="text-sm font-semibold">
                         {viewingLockedDrawer ? 'No locked chats' : t(language, 'noChatsTitle')}
@@ -1790,6 +1938,7 @@ export default function App() {
                             key={`wa:${waConv.waId}`}
                             type="button"
                             onClick={() => {
+                              setSelectedAiChat(false);
                               setSelectedConvId(null);
                               setSelectedWaId(waConv.waId);
                             }}
@@ -1864,6 +2013,7 @@ export default function App() {
                           key={entry.convId}
                           type="button"
                           onClick={() => {
+                            setSelectedAiChat(false);
                             setSelectedWaId(null);
                             if (entry.locked && !lockedDrawerUnlocked) {
                               setVerifyPinModal({
@@ -1929,21 +2079,29 @@ export default function App() {
               </section>
 
               {/* Active Chat Thread */}
-              {selectedWaConv ? (
+              {selectedAiChat ? (
+                <WaqasAiThread
+                  myProfile={myProfile}
+                  conversations={aiConversations}
+                  allInboxEntries={inbox}
+                  language={language}
+                  onBack={() => setSelectedAiChat(false)}
+                  onClearUnread={() => setAiUnreadCount(0)}
+                  onOpenExistingChat={(convId) => {
+                    setSelectedAiChat(false);
+                    setSelectedWaId(null);
+                    setSelectedConvId(convId);
+                  }}
+                />
+              ) : selectedWaConv ? (
                 <WhatsAppExternalThread
                   conversation={selectedWaConv}
                   language={language}
                   refreshTrigger={waRefreshTick}
                   onBack={() => setSelectedWaId(null)}
-                  onConversationUpdated={() => setWaRefreshTick((t) => t + 1)}
-                  onUnlinked={() => {
-                    setSelectedWaId(null);
-                    setWaRefreshTick((t) => t + 1);
-                  }}
-                  onOpenSettings={() => {
-                    setSettingsInitialSection('whatsapp');
-                    setActiveTab('settings');
-                  }}
+                  onConversationUpdated={handleWaConversationUpdated}
+                  onUnlinked={handleWaUnlinked}
+                  onOpenSettings={handleOpenWaSettings}
                 />
               ) : selectedEntry ? (
                 <ChatThread
@@ -1990,10 +2148,13 @@ export default function App() {
             <OnlineStatusPanel
               myProfile={myProfile}
               contacts={contacts}
+              friends={friends}
+              friendRequests={friendRequests}
+              peerProfiles={peerProfiles}
               language={language}
               onStartChat={handleStartChatWithPeer}
               onOpenPrivacySettings={() => {
-                setSettingsInitialSection('privacy');
+                setSettingsInitialSection('statusPrivacy');
                 setActiveTab('settings');
               }}
             />
@@ -2017,6 +2178,7 @@ export default function App() {
             <UpdatesPanel
               myProfile={myProfile}
               contacts={contacts}
+              friends={friends}
               peerProfiles={peerProfiles}
               directPeerUids={directPeerUids}
               language={language}
@@ -2070,6 +2232,14 @@ export default function App() {
             />
           )}
 
+          {activeTab === 'youtube' && (
+            <YouTubePlaybackPage language={language} />
+          )}
+
+          {activeTab === 'downloader' && (
+            <AllVideoDownloaderPage language={language} />
+          )}
+
           {activeTab === 'photos' && (
             <PhotoGalleryPage
               myProfile={myProfile}
@@ -2091,6 +2261,7 @@ export default function App() {
               myProfile={myProfile}
               privateInfo={privateInfo}
               contacts={contacts}
+              friends={friends}
               language={language}
               theme={theme}
               initialSection={settingsInitialSection}
@@ -2355,6 +2526,7 @@ export default function App() {
           }}
         />
       </div>
+      </YouTubePlaybackProvider>
     </ErrorBoundary>
   );
 }

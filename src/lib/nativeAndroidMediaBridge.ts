@@ -114,6 +114,7 @@ export interface WaqasAndroidMediaBridgeInterface {
   getStorageStatsJson?: () => string;
   readFileChunkBase64?: (uriOrPath: string, offset: number, length: number) => string;
   beginSaveReceivedFile?: (fileName: string, categoryFolder: string, mimeType: string) => string;
+  beginSaveVideoToGallery?: (fileName: string, mimeType: string) => string;
   appendReceivedChunkBase64?: (token: string, base64Chunk: string) => boolean;
   finalizeReceivedFile?: (token: string) => string;
   deleteMediaUri?: (mediaType: 'video' | 'photo' | 'audio' | 'file', mediaId: string) => boolean;
@@ -285,6 +286,53 @@ export async function saveReceivedBlobToNativeAndroidDownloads(params: {
 
     const savedUri = bridge.finalizeReceivedFile(token);
     return savedUri || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveVideoBlobToNativeAndroidGallery(params: {
+  fileName: string;
+  mimeType: string;
+  blob: Blob;
+}): Promise<{ savedUri: string; locationLabel: string } | null> {
+  const bridge = getAndroidMediaBridge();
+  if (
+    !bridge ||
+    typeof bridge.appendReceivedChunkBase64 !== 'function' ||
+    typeof bridge.finalizeReceivedFile !== 'function'
+  ) {
+    return null;
+  }
+
+  let token = '';
+  let locationLabel = 'Downloads/WAQAS SHARE/Downloads';
+  try {
+    if (typeof bridge.beginSaveVideoToGallery === 'function') {
+      token = bridge.beginSaveVideoToGallery(params.fileName, params.mimeType);
+      locationLabel = 'Gallery (Movies/WAQAS CHAT)';
+    }
+    if (!token && typeof bridge.beginSaveReceivedFile === 'function') {
+      token = bridge.beginSaveReceivedFile(params.fileName, 'Downloads', params.mimeType);
+      locationLabel = 'Downloads/WAQAS SHARE/Downloads';
+    }
+    if (!token) return null;
+
+    const sliceSize = 128 * 1024;
+    for (let offset = 0; offset < params.blob.size; offset += sliceSize) {
+      const buf = new Uint8Array(await params.blob.slice(offset, offset + sliceSize).arrayBuffer());
+      let binary = '';
+      const step = 0x8000;
+      for (let i = 0; i < buf.length; i += step) {
+        binary += String.fromCharCode(...buf.subarray(i, i + step));
+      }
+      const ok = bridge.appendReceivedChunkBase64(token, btoa(binary));
+      if (!ok) return null;
+    }
+
+    const savedUri = bridge.finalizeReceivedFile(token);
+    if (!savedUri) return null;
+    return { savedUri, locationLabel };
   } catch {
     return null;
   }

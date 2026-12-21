@@ -22,6 +22,8 @@ import {
   ContactRecord,
   Conversation,
   ConversationMember,
+  FriendRecord,
+  FriendRequestRecord,
   InboxEntry,
   Language,
   LinkedDeviceRecord,
@@ -33,6 +35,7 @@ import {
   UserPrivateInfo,
   UserProfile,
 } from '../types/chat';
+import { friendPairId, normalizeExactEmail } from './friendUtils';
 import { ensureIdentityKeyPair, sha256Hex } from './crypto';
 import {
   auth,
@@ -293,6 +296,8 @@ export async function updateUserProfile(
       | 'statusPrivacyMode'
       | 'statusExcludedUids'
       | 'statusIncludedUids'
+      | 'statusCloseFriendsUids'
+      | 'statusAllowSharing'
       | 'allowEmailLookup'
       | 'allowPhoneLookup'
     >
@@ -455,6 +460,65 @@ export async function updatePrivatePreferences(
   }
 }
 
+export interface ExactGmailLookupResult {
+  found: boolean;
+  profile: UserProfile | null;
+  invalidEmail?: boolean;
+  isSelf?: boolean;
+  discoveryDisabled?: boolean;
+  error?: string;
+}
+
+/**
+ * Private exact Gmail lookup using SHA-256 hashed emailRegistry/{hash}.
+ * Never lists or dumps the users collection.
+ */
+export async function findUserByExactGmail(
+  rawEmail: string,
+  myUid: string
+): Promise<ExactGmailLookupResult> {
+  const normalized = normalizeExactEmail(rawEmail);
+  if (!normalized) {
+    return { found: false, profile: null, invalidEmail: true };
+  }
+  const hash = await sha256Hex(normalized);
+  try {
+    const snap = await getDoc(doc(db, 'emailRegistry', hash));
+    if (!snap.exists()) {
+      return { found: false, profile: null };
+    }
+    const data = snap.data() as { uid?: string; allowDiscovery?: boolean };
+    if (!data.uid) {
+      return { found: false, profile: null };
+    }
+    if (data.uid === myUid) {
+      return { found: false, profile: null, isSelf: true };
+    }
+    if (data.allowDiscovery === false) {
+      return { found: false, profile: null, discoveryDisabled: true };
+    }
+    const prof = await getMyProfile(data.uid);
+    if (!prof || prof.allowEmailLookup === false) {
+      return { found: false, profile: null, discoveryDisabled: true };
+    }
+    return { found: true, profile: prof };
+  } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    if (code === 'permission-denied') {
+      return { found: false, profile: null, discoveryDisabled: true };
+    }
+    return {
+      found: false,
+      profile: null,
+      error: err instanceof Error ? err.message : 'Lookup failed.',
+    };
+  }
+}
+
+/**
+ * Privacy-safe exact identity lookup ONLY (exact Gmail hash or exact phone hash).
+ * Public listing of the users collection is permanently removed.
+ */
 export async function searchRegisteredUsers(
   rawQuery: string,
   myUid: string
@@ -463,24 +527,16 @@ export async function searchRegisteredUsers(
   if (!q) return [];
   const results = new Map<string, UserProfile>();
 
-  // 1. Exact email lookup (if query looks like an email)
+  // 1. Exact email lookup
   if (q.includes('@')) {
-    const hash = await sha256Hex(q.toLowerCase());
-    try {
-      const snap = await getDoc(doc(db, 'emailRegistry', hash));
-      if (snap.exists()) {
-        const uid = snap.data().uid as string;
-        if (uid !== myUid) {
-          const prof = await getMyProfile(uid);
-          if (prof && prof.allowEmailLookup) results.set(uid, prof);
-        }
-      }
-    } catch {
-      // ignore if discovery disabled or denied
+    const lookup = await findUserByExactGmail(q, myUid);
+    if (lookup.found && lookup.profile) {
+      results.set(lookup.profile.uid, lookup.profile);
     }
+    return Array.from(results.values());
   }
 
-  // 2. Exact phone lookup (if query starts with + or digits)
+  // 2. Exact phone lookup
   if (/^\+?[0-9\s-]{7,18}$/.test(q)) {
     const normalizedPhone = q.replace(/[\s-]/g, '');
     const hash = await sha256Hex(normalizedPhone);
@@ -488,7 +544,7 @@ export async function searchRegisteredUsers(
       const snap = await getDoc(doc(db, 'phoneRegistry', hash));
       if (snap.exists()) {
         const uid = snap.data().uid as string;
-        if (uid !== myUid) {
+        if (uid && uid !== myUid) {
           const prof = await getMyProfile(uid);
           if (prof && prof.allowPhoneLookup) results.set(uid, prof);
         }
@@ -498,47 +554,473 @@ export async function searchRegisteredUsers(
     }
   }
 
-  // 3. Username, display name, or Waqas ID search (single-field `in` query matches security rule)
-  const cleanUser = q.replace(/^@/, '').toLowerCase();
-  const rawLower = q.toLowerCase();
-  if (cleanUser.length >= 2) {
-    try {
-      const usersQuery = query(
-        collection(db, 'users'),
-        where('privacyStatus', 'in', ['contacts', 'everyone']),
-        limit(100)
-      );
-      const snap = await getDocs(usersQuery);
-      const matched: UserProfile[] = [];
-      snap.docs.forEach((d) => {
-        const prof = d.data() as UserProfile;
-        if (prof.uid === myUid) return;
-        const uname = (prof.usernameLower || '').toLowerCase();
-        const fname = (prof.fullName || '').toLowerCase();
-        const wid = (prof.waqasId || '').toLowerCase();
-        if (
-          uname.includes(cleanUser) ||
-          fname.includes(cleanUser) ||
-          wid === rawLower
-        ) {
-          matched.push(prof);
-        }
-      });
-      matched
+  return Array.from(results.values());
+}
+
+// --- Mutual Two-Way Friend Request System ---
+
+export function subscribeFriends(
+  myUid: string,
+  cb: (friends: FriendRecord[]) => void,
+  onError?: (message: string) => void
+): () => void {
+  const path = `users/${myUid}/friends`;
+  const q = query(collection(db, 'users', myUid, 'friends'), limit(200));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => ({ ...(d.data() as FriendRecord), friendUid: d.id }))
+        .sort((a, b) => a.displayName.localeCompare(b.displayName));
+      cb(list);
+    },
+    (err) => {
+      if (onError) {
+        onError(err instanceof Error ? err.message : 'Could not load friends.');
+      }
+      handleSnapshotError(err, OperationType.LIST, path);
+    }
+  );
+}
+
+export function subscribeFriendRequests(
+  myUid: string,
+  cb: (requests: FriendRequestRecord[]) => void,
+  onError?: (message: string) => void
+): () => void {
+  const path = 'friendRequests';
+  const q = query(
+    collection(db, 'friendRequests'),
+    where('participantIds', 'array-contains', myUid),
+    limit(100)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => ({ ...(d.data() as FriendRequestRecord), requestId: d.id }))
         .sort((a, b) => {
-          const aPrefix = a.usernameLower.startsWith(cleanUser) ? 0 : 1;
-          const bPrefix = b.usernameLower.startsWith(cleanUser) ? 0 : 1;
-          if (aPrefix !== bPrefix) return aPrefix - bPrefix;
-          return a.usernameLower.localeCompare(b.usernameLower);
-        })
-        .slice(0, 20)
-        .forEach((prof) => results.set(prof.uid, prof));
-    } catch (err) {
-      handleFirestoreError(err, OperationType.LIST, 'users');
+          const ta =
+            typeof (a.updatedAt as { toMillis?: () => number })?.toMillis === 'function'
+              ? (a.updatedAt as { toMillis: () => number }).toMillis()
+              : 0;
+          const tb =
+            typeof (b.updatedAt as { toMillis?: () => number })?.toMillis === 'function'
+              ? (b.updatedAt as { toMillis: () => number }).toMillis()
+              : 0;
+          return tb - ta;
+        });
+      cb(list);
+    },
+    (err) => {
+      if (onError) {
+        onError(err instanceof Error ? err.message : 'Could not load friend requests.');
+      }
+      handleSnapshotError(err, OperationType.LIST, path);
+    }
+  );
+}
+
+export async function getFriendRelationshipSnapshot(
+  myUid: string,
+  targetUid: string
+): Promise<{
+  isFriend: boolean;
+  blockedByMe: boolean;
+  blockedByThem: boolean;
+  request: FriendRequestRecord | null;
+}> {
+  if (!myUid || !targetUid || myUid === targetUid) {
+    return { isFriend: false, blockedByMe: false, blockedByThem: false, request: null };
+  }
+  const pairId = friendPairId(myUid, targetUid);
+  const [friendRes, myBlockRes, theirBlockRes, reqRes] = await Promise.allSettled([
+    getDoc(doc(db, 'users', myUid, 'friends', targetUid)),
+    getDoc(doc(db, 'users', myUid, 'blockedUsers', targetUid)),
+    getDoc(doc(db, 'users', targetUid, 'blockedUsers', myUid)),
+    getDoc(doc(db, 'friendRequests', pairId)),
+  ]);
+  return {
+    isFriend: friendRes.status === 'fulfilled' && friendRes.value.exists(),
+    blockedByMe:
+      myBlockRes.status === 'fulfilled' &&
+      myBlockRes.value.exists() &&
+      myBlockRes.value.data()?.blocked !== false,
+    blockedByThem:
+      theirBlockRes.status === 'fulfilled' &&
+      theirBlockRes.value.exists() &&
+      theirBlockRes.value.data()?.blocked !== false,
+    request:
+      reqRes.status === 'fulfilled' && reqRes.value.exists()
+        ? (reqRes.value.data() as FriendRequestRecord)
+        : null,
+  };
+}
+
+export async function sendFriendRequest(
+  myProfile: UserProfile,
+  peerProfile: UserProfile
+): Promise<FriendRequestRecord> {
+  const currentUser = auth.currentUser;
+  if (!currentUser || currentUser.uid !== myProfile.uid) {
+    throw new Error('Authentication session mismatch. Please sign in again.');
+  }
+  await ensureFreshVerifiedToken(currentUser);
+  if (myProfile.uid === peerProfile.uid) {
+    throw new Error('You cannot send a friend request to yourself.');
+  }
+
+  const blocked = await isBlockedBetweenUsers(myProfile.uid, peerProfile.uid);
+  if (blocked) {
+    throw new Error('Unable to send a friend request because one of you has blocked the other.');
+  }
+
+  const pairId = friendPairId(myProfile.uid, peerProfile.uid);
+  const friendSnap = await getDoc(doc(db, 'users', myProfile.uid, 'friends', peerProfile.uid));
+  if (friendSnap.exists()) {
+    throw new Error('You are already friends with this user.');
+  }
+
+  const reqRef = doc(db, 'friendRequests', pairId);
+  const existing = await getDoc(reqRef);
+  const senderName = (myProfile.fullName || myProfile.username || 'User').slice(0, 80);
+  const senderUsername = (myProfile.username || 'user').slice(0, 32);
+  const senderPhoto = (myProfile.photoUrl || '').slice(0, 1000);
+  const recipientName = (peerProfile.fullName || peerProfile.username || 'User').slice(0, 80);
+  const recipientUsername = (peerProfile.username || 'user').slice(0, 32);
+  const recipientPhoto = (peerProfile.photoUrl || '').slice(0, 1000);
+
+  if (existing.exists()) {
+    const data = existing.data() as FriendRequestRecord;
+    if (data.status === 'pending') {
+      throw new Error(
+        data.fromUid === myProfile.uid
+          ? 'Friend request already sent.'
+          : 'This user already sent you a friend request. Check Incoming Requests to accept.'
+      );
+    }
+    if (data.status === 'accepted') {
+      // Stale accepted doc without mutual friend doc — clean up and recreate cleanly
+      await deleteDoc(reqRef);
+    } else {
+      await updateDoc(reqRef, {
+        fromUid: myProfile.uid,
+        toUid: peerProfile.uid,
+        status: 'pending',
+        senderName,
+        senderUsername,
+        senderPhoto,
+        recipientName,
+        recipientUsername,
+        recipientPhoto,
+        updatedAt: serverTimestamp(),
+      });
+      return {
+        ...data,
+        fromUid: myProfile.uid,
+        toUid: peerProfile.uid,
+        status: 'pending',
+        senderName,
+        senderUsername,
+        senderPhoto,
+        recipientName,
+        recipientUsername,
+        recipientPhoto,
+      };
     }
   }
 
-  return Array.from(results.values());
+  const payload = {
+    requestId: pairId,
+    fromUid: myProfile.uid,
+    toUid: peerProfile.uid,
+    participantIds: [myProfile.uid, peerProfile.uid].sort(),
+    status: 'pending' as const,
+    senderName,
+    senderUsername,
+    senderPhoto,
+    recipientName,
+    recipientUsername,
+    recipientPhoto,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    await setDoc(reqRef, payload);
+    return payload as FriendRequestRecord;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `friendRequests/${pairId}`);
+  }
+}
+
+export async function acceptFriendRequest(
+  request: FriendRequestRecord,
+  myProfile: UserProfile
+): Promise<void> {
+  const currentUser = auth.currentUser;
+  if (!currentUser || currentUser.uid !== myProfile.uid) {
+    throw new Error('Authentication session mismatch.');
+  }
+  if (request.toUid !== myProfile.uid || request.status !== 'pending') {
+    throw new Error('Only the recipient can accept a pending friend request.');
+  }
+  await ensureFreshVerifiedToken(currentUser);
+
+  const pairId = request.requestId;
+  const senderUid = request.fromUid;
+  const recipientUid = request.toUid;
+  const blocked = await isBlockedBetweenUsers(senderUid, recipientUid);
+  if (blocked) {
+    throw new Error('Cannot accept a friend request while a block is active.');
+  }
+
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'friendRequests', pairId), {
+    status: 'accepted',
+    updatedAt: serverTimestamp(),
+  });
+  batch.set(doc(db, 'users', senderUid, 'friends', recipientUid), {
+    friendUid: recipientUid,
+    requestId: pairId,
+    displayName: (myProfile.fullName || request.recipientName || 'User').slice(0, 80),
+    username: (myProfile.username || request.recipientUsername || 'user').slice(0, 32),
+    photoUrl: (myProfile.photoUrl || request.recipientPhoto || '').slice(0, 1000),
+    isCloseFriend: false,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  batch.set(doc(db, 'users', recipientUid, 'friends', senderUid), {
+    friendUid: senderUid,
+    requestId: pairId,
+    displayName: (request.senderName || 'User').slice(0, 80),
+    username: (request.senderUsername || 'user').slice(0, 32),
+    photoUrl: (request.senderPhoto || '').slice(0, 1000),
+    isCloseFriend: false,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  batch.set(doc(db, 'users', recipientUid, 'contacts', senderUid), {
+    contactUid: senderUid,
+    displayName: (request.senderName || 'User').slice(0, 80),
+    blocked: false,
+    createdAt: serverTimestamp(),
+  });
+  batch.set(doc(db, 'users', recipientUid, 'allowedViewers', senderUid), {
+    viewerUid: senderUid,
+    allowed: true,
+    updatedAt: serverTimestamp(),
+  });
+
+  try {
+    await batch.commit();
+    syncMyActiveStatusesAudience(recipientUid).catch(() => {});
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `friendRequests/${pairId}`);
+  }
+}
+
+export async function rejectFriendRequest(
+  request: FriendRequestRecord,
+  myUid: string
+): Promise<void> {
+  if (request.toUid !== myUid || request.status !== 'pending') {
+    throw new Error('Only the recipient can reject a pending request.');
+  }
+  const path = `friendRequests/${request.requestId}`;
+  try {
+    await updateDoc(doc(db, 'friendRequests', request.requestId), {
+      status: 'rejected',
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function cancelFriendRequest(
+  request: FriendRequestRecord,
+  myUid: string
+): Promise<void> {
+  if (request.fromUid !== myUid || request.status !== 'pending') {
+    throw new Error('Only the sender can cancel a sent request.');
+  }
+  const path = `friendRequests/${request.requestId}`;
+  try {
+    await updateDoc(doc(db, 'friendRequests', request.requestId), {
+      status: 'cancelled',
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function removeFriend(
+  myProfile: UserProfile,
+  friendUid: string
+): Promise<void> {
+  const myUid = myProfile.uid;
+  const pairId = friendPairId(myUid, friendUid);
+  const batch = writeBatch(db);
+  batch.delete(doc(db, 'users', myUid, 'friends', friendUid));
+  batch.delete(doc(db, 'users', friendUid, 'friends', myUid));
+  batch.delete(doc(db, 'friendRequests', pairId));
+  batch.delete(doc(db, 'users', myUid, 'allowedViewers', friendUid));
+
+  const nextExcluded = (myProfile.statusExcludedUids || []).filter((id) => id !== friendUid);
+  const nextIncluded = (myProfile.statusIncludedUids || []).filter((id) => id !== friendUid);
+  const nextClose = (myProfile.statusCloseFriendsUids || []).filter((id) => id !== friendUid);
+  batch.update(doc(db, 'users', myUid), {
+    statusExcludedUids: nextExcluded,
+    statusIncludedUids: nextIncluded,
+    statusCloseFriendsUids: nextClose,
+    updatedAt: serverTimestamp(),
+  });
+
+  try {
+    await batch.commit();
+    await syncMyActiveStatusesAudience(myUid, [], [friendUid]);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `users/${myUid}/friends/${friendUid}`);
+  }
+}
+
+export async function blockUserStrict(
+  myProfile: UserProfile,
+  target: { uid: string; fullName: string }
+): Promise<void> {
+  const myUid = myProfile.uid;
+  const targetUid = target.uid;
+  const pairId = friendPairId(myUid, targetUid);
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'users', myUid, 'blockedUsers', targetUid), {
+    blockedUid: targetUid,
+    blocked: true,
+    updatedAt: serverTimestamp(),
+  });
+  batch.set(doc(db, 'users', myUid, 'contacts', targetUid), {
+    contactUid: targetUid,
+    displayName: (target.fullName || 'Blocked User').slice(0, 80),
+    blocked: true,
+    createdAt: serverTimestamp(),
+  });
+  batch.set(doc(db, 'users', myUid, 'allowedViewers', targetUid), {
+    viewerUid: targetUid,
+    allowed: false,
+    updatedAt: serverTimestamp(),
+  });
+  batch.delete(doc(db, 'users', myUid, 'friends', targetUid));
+  batch.delete(doc(db, 'users', targetUid, 'friends', myUid));
+  batch.delete(doc(db, 'friendRequests', pairId));
+
+  const nextExcluded = (myProfile.statusExcludedUids || []).filter((id) => id !== targetUid);
+  const nextIncluded = (myProfile.statusIncludedUids || []).filter((id) => id !== targetUid);
+  const nextClose = (myProfile.statusCloseFriendsUids || []).filter((id) => id !== targetUid);
+  batch.update(doc(db, 'users', myUid), {
+    statusExcludedUids: nextExcluded,
+    statusIncludedUids: nextIncluded,
+    statusCloseFriendsUids: nextClose,
+    updatedAt: serverTimestamp(),
+  });
+
+  try {
+    await batch.commit();
+    await syncMyActiveStatusesAudience(myUid, [], [targetUid]);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `users/${myUid}/blockedUsers/${targetUid}`);
+  }
+}
+
+export async function unblockUserStrict(
+  myUid: string,
+  targetUid: string
+): Promise<void> {
+  const batch = writeBatch(db);
+  batch.delete(doc(db, 'users', myUid, 'blockedUsers', targetUid));
+  const contactRef = doc(db, 'users', myUid, 'contacts', targetUid);
+  const contactSnap = await getDoc(contactRef);
+  if (contactSnap.exists()) {
+    batch.update(contactRef, { blocked: false });
+  }
+  try {
+    await batch.commit();
+    syncMyActiveStatusesAudience(myUid).catch(() => {});
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `users/${myUid}/blockedUsers/${targetUid}`);
+  }
+}
+
+export async function setFriendCloseFriend(
+  myProfile: UserProfile,
+  friendUid: string,
+  isCloseFriend: boolean
+): Promise<void> {
+  const myUid = myProfile.uid;
+  const currentClose = new Set(myProfile.statusCloseFriendsUids || []);
+  if (isCloseFriend) currentClose.add(friendUid);
+  else currentClose.delete(friendUid);
+  const nextClose = Array.from(currentClose).sort().slice(0, 200);
+
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'users', myUid, 'friends', friendUid), {
+    isCloseFriend,
+    updatedAt: serverTimestamp(),
+  });
+  batch.update(doc(db, 'users', myUid), {
+    statusCloseFriendsUids: nextClose,
+    updatedAt: serverTimestamp(),
+  });
+  try {
+    await batch.commit();
+    await syncMyActiveStatusesAudience(myUid);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `users/${myUid}/friends/${friendUid}`);
+  }
+}
+
+export async function saveStatusPrivacySettings(
+  myProfile: UserProfile,
+  settings: {
+    privacyMode: StatusPrivacyMode;
+    excludedUids: string[];
+    includedUids: string[];
+    closeFriendUids: string[];
+    allowSharing: boolean;
+  },
+  acceptedFriendUids: string[]
+): Promise<void> {
+  const myUid = myProfile.uid;
+  const friendSet = new Set(acceptedFriendUids);
+  const cleanExcluded = Array.from(new Set(settings.excludedUids.filter((u) => friendSet.has(u)))).sort().slice(0, 200);
+  const cleanIncluded = Array.from(new Set(settings.includedUids.filter((u) => friendSet.has(u)))).sort().slice(0, 200);
+  const cleanClose = Array.from(new Set(settings.closeFriendUids.filter((u) => friendSet.has(u)))).sort().slice(0, 200);
+
+  await updateUserProfile(myProfile, {
+    privacyStatus: settings.privacyMode === 'everyone' ? 'everyone' : 'contacts',
+    statusPrivacyMode: settings.privacyMode,
+    statusExcludedUids: cleanExcluded,
+    statusIncludedUids: cleanIncluded,
+    statusCloseFriendsUids: cleanClose,
+    statusAllowSharing: settings.allowSharing,
+  });
+
+  // Mirror isCloseFriend flag onto mutual friend records (best effort)
+  const closeSet = new Set(cleanClose);
+  const batch = writeBatch(db);
+  let pending = 0;
+  for (const fUid of acceptedFriendUids.slice(0, 200)) {
+    batch.update(doc(db, 'users', myUid, 'friends', fUid), {
+      isCloseFriend: closeSet.has(fUid),
+      updatedAt: serverTimestamp(),
+    });
+    pending += 1;
+  }
+  if (pending > 0) {
+    await batch.commit().catch(() => {});
+  }
+
+  await syncMyActiveStatusesAudience(myUid);
 }
 
 export async function addOrUpdateContact(
@@ -790,29 +1272,8 @@ export function subscribeUserProfile(
   );
 }
 
-export function subscribeRegisteredUsersDirectory(
-  myUid: string,
-  cb: (users: UserProfile[]) => void,
-  limitCount = 100
-): () => void {
-  const safeLimit = Math.min(Math.max(1, limitCount), 100);
-  const q = query(
-    collection(db, 'users'),
-    where('privacyStatus', 'in', ['contacts', 'everyone']),
-    limit(safeLimit)
-  );
-  return onSnapshot(
-    q,
-    (snap) => {
-      const list = snap.docs
-        .map((d) => d.data() as UserProfile)
-        .filter((u) => Boolean(u.uid) && u.uid !== myUid)
-        .sort((a, b) => (a.usernameLower || '').localeCompare(b.usernameLower || ''));
-      cb(list);
-    },
-    (err) => handleSnapshotError(err, OperationType.LIST, 'users')
-  );
-}
+// Public directory listing is permanently removed for user privacy.
+// Only accepted mutual friends are loaded via subscribeFriends().
 
 export function subscribeContacts(
   myUid: string,
@@ -1582,35 +2043,114 @@ export async function markConversationMessagesDelivered(
   }
 }
 
+async function registerStatusMediaWithServer(params: {
+  mediaUrl: string;
+  statusId: string;
+  privacyMode: StatusPrivacyMode;
+  visibleTo: string[];
+  includedUids: string[];
+  excludedUids: string[];
+  blockedUids: string[];
+  allowSharing: boolean;
+  expiresAtMs: number;
+}): Promise<void> {
+  if (!params.mediaUrl || !params.mediaUrl.startsWith('/api/media/status/')) return;
+  try {
+    const token = await auth.currentUser?.getIdToken();
+    if (!token) return;
+    await fetch('/api/status/media/register', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(params),
+    });
+  } catch {
+    // Best-effort sync; server denies access by default if asset isn't registered
+  }
+}
+
+export async function fetchProtectedStatusMediaUrl(
+  mediaUrl: string,
+  statusId?: string
+): Promise<string> {
+  if (!mediaUrl || !mediaUrl.startsWith('/api/media/status/')) {
+    return mediaUrl;
+  }
+  const token = await auth.currentUser?.getIdToken();
+  if (!token) {
+    throw new Error('Authentication required to view this status media.');
+  }
+  const res = await fetch('/api/status/media/token', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ mediaUrl, statusId }),
+  });
+  const data = (await res.json().catch(() => ({}))) as { url?: string; error?: string };
+  if (!res.ok || !data.url) {
+    throw new Error(data.error || 'Access denied to this status media.');
+  }
+  return data.url;
+}
+
+export async function checkStatusReshareAllowed(status: StatusUpdate): Promise<{
+  allowed: boolean;
+  reason?: string;
+}> {
+  if (status.allowSharing === false) {
+    return { allowed: false, reason: 'The author turned off resharing for this status.' };
+  }
+  try {
+    const token = await auth.currentUser?.getIdToken();
+    if (!token) return { allowed: false, reason: 'Sign in required.' };
+    const res = await fetch('/api/status/reshare', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        statusId: status.id,
+        ownerUid: status.uid,
+        mediaUrl: status.mediaUrl || '',
+        allowSharing: true,
+      }),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      allowed?: boolean;
+      error?: string;
+    };
+    if (!res.ok || data.allowed !== true) {
+      return {
+        allowed: false,
+        reason: data.error || 'Resharing is not allowed for this status.',
+      };
+    }
+    return { allowed: true };
+  } catch {
+    return { allowed: false, reason: 'Could not verify reshare permission right now.' };
+  }
+}
+
 async function collectMyStatusAudienceInputs(myUid: string): Promise<{
+  friendUids: string[];
+  closeFriendUids: string[];
   contactUids: string[];
   allowedViewerUids: string[];
   directPeerUids: string[];
   blockedUids: string[];
 }> {
-  const [contactsRes, viewersRes, blockedRes, inboxRes] = await Promise.allSettled([
-    getDocs(query(collection(db, 'users', myUid, 'contacts'), limit(200))),
-    getDocs(query(collection(db, 'users', myUid, 'allowedViewers'), limit(200))),
+  const [friendsRes, profileRes, blockedRes] = await Promise.allSettled([
+    getDocs(query(collection(db, 'users', myUid, 'friends'), limit(200))),
+    getDoc(doc(db, 'users', myUid)),
     getDocs(query(collection(db, 'users', myUid, 'blockedUsers'), limit(200))),
-    getDocs(query(collection(db, 'users', myUid, 'inbox'), limit(100))),
   ]);
 
-  const contactUids: string[] = [];
   const blockedSet = new Set<string>();
-
-  if (contactsRes.status === 'fulfilled') {
-    contactsRes.value.docs.forEach((d) => {
-      const rec = d.data() as ContactRecord;
-      const targetUid = rec.contactUid || d.id;
-      if (!targetUid || targetUid === myUid) return;
-      if (rec.blocked) {
-        blockedSet.add(targetUid);
-      } else {
-        contactUids.push(targetUid);
-      }
-    });
-  }
-
   if (blockedRes.status === 'fulfilled') {
     blockedRes.value.docs.forEach((d) => {
       const data = d.data() as { blockedUid?: string; blocked?: boolean };
@@ -1621,32 +2161,36 @@ async function collectMyStatusAudienceInputs(myUid: string): Promise<{
     });
   }
 
-  const allowedViewerUids: string[] = [];
-  if (viewersRes.status === 'fulfilled') {
-    viewersRes.value.docs.forEach((d) => {
-      const data = d.data() as { viewerUid?: string; allowed?: boolean };
-      const uid = data.viewerUid || d.id;
-      if (uid && uid !== myUid && data.allowed === true && !blockedSet.has(uid)) {
-        allowedViewerUids.push(uid);
+  const friendUids: string[] = [];
+  const closeFriendSet = new Set<string>();
+  if (friendsRes.status === 'fulfilled') {
+    friendsRes.value.docs.forEach((d) => {
+      const data = d.data() as Partial<FriendRecord>;
+      const uid = data.friendUid || d.id;
+      if (!uid || uid === myUid || blockedSet.has(uid)) return;
+      friendUids.push(uid);
+      if (data.isCloseFriend) {
+        closeFriendSet.add(uid);
       }
     });
   }
 
-  const directPeerUids: string[] = [];
-  if (inboxRes.status === 'fulfilled') {
-    inboxRes.value.docs.forEach((d) => {
-      const entry = d.data() as InboxEntry;
-      const peerUid = parseDirectPeerUid(entry, myUid);
-      if (peerUid && !blockedSet.has(peerUid)) {
-        directPeerUids.push(peerUid);
+  if (profileRes.status === 'fulfilled' && profileRes.value.exists()) {
+    const prof = profileRes.value.data() as UserProfile;
+    const friendSet = new Set(friendUids);
+    (prof.statusCloseFriendsUids || []).forEach((uid) => {
+      if (uid && friendSet.has(uid) && !blockedSet.has(uid)) {
+        closeFriendSet.add(uid);
       }
     });
   }
 
   return {
-    contactUids,
-    allowedViewerUids,
-    directPeerUids,
+    friendUids,
+    closeFriendUids: Array.from(closeFriendSet),
+    contactUids: friendUids,
+    allowedViewerUids: [],
+    directPeerUids: [],
     blockedUids: Array.from(blockedSet),
   };
 }
@@ -1663,7 +2207,7 @@ function sameStringArray(a?: string[], b?: string[]): boolean {
 
 export async function syncMyActiveStatusesAudience(
   myUid: string,
-  extraCandidateUids: string[] = [],
+  _extraCandidateUids: string[] = [],
   extraBlockedUids: string[] = []
 ): Promise<void> {
   const user = auth.currentUser;
@@ -1673,12 +2217,10 @@ export async function syncMyActiveStatusesAudience(
       collectMyStatusAudienceInputs(myUid),
       getDocs(query(collection(db, 'statuses'), where('uid', '==', myUid), limit(50))),
     ]);
-    const mergedInputs = {
-      contactUids: Array.from(new Set([...inputs.contactUids, ...extraCandidateUids])),
-      allowedViewerUids: inputs.allowedViewerUids,
-      directPeerUids: inputs.directPeerUids,
-      blockedUids: Array.from(new Set([...inputs.blockedUids, ...extraBlockedUids])),
-    };
+    const blockedSet = new Set([...inputs.blockedUids, ...extraBlockedUids]);
+    const strictFriends = inputs.friendUids.filter((u) => !blockedSet.has(u));
+    const closeFriends = inputs.closeFriendUids.filter((u) => !blockedSet.has(u));
+
     const now = Date.now();
     await Promise.all(
       ownSnap.docs.map(async (d) => {
@@ -1688,24 +2230,41 @@ export async function syncMyActiveStatusesAudience(
         const nextAudience = buildStatusAudience({
           ownerUid: myUid,
           privacyMode: mode,
-          ...mergedInputs,
+          contactUids: strictFriends,
+          allowedViewerUids: [],
+          directPeerUids: [],
+          blockedUids: Array.from(blockedSet),
           excludedUids: st.excludedUids,
           includedUids: st.includedUids,
+          closeFriendUids: mode === 'close_friends' ? closeFriends : undefined,
+          strictFriendsOnly: true,
         });
         if (
-          sameStringArray(st.visibleTo, nextAudience.visibleTo) &&
-          sameStringArray(st.includedUids, nextAudience.includedUids) &&
-          sameStringArray(st.excludedUids, nextAudience.excludedUids)
+          !sameStringArray(st.visibleTo, nextAudience.visibleTo) ||
+          !sameStringArray(st.includedUids, nextAudience.includedUids) ||
+          !sameStringArray(st.excludedUids, nextAudience.excludedUids)
         ) {
-          return;
+          await updateDoc(d.ref, {
+            visibleTo: nextAudience.visibleTo,
+            includedUids: nextAudience.includedUids,
+            excludedUids: nextAudience.excludedUids,
+          }).catch((err) => {
+            console.warn(`Status audience sync failed for ${d.id}:`, err);
+          });
         }
-        await updateDoc(d.ref, {
-          visibleTo: nextAudience.visibleTo,
-          includedUids: nextAudience.includedUids,
-          excludedUids: nextAudience.excludedUids,
-        }).catch((err) => {
-          console.warn(`Status audience sync failed for ${d.id}:`, err);
-        });
+        if (st.mediaUrl && st.mediaUrl.startsWith('/api/media/status/')) {
+          await registerStatusMediaWithServer({
+            mediaUrl: st.mediaUrl,
+            statusId: d.id,
+            privacyMode: mode,
+            visibleTo: nextAudience.visibleTo,
+            includedUids: nextAudience.includedUids,
+            excludedUids: nextAudience.excludedUids,
+            blockedUids: Array.from(blockedSet),
+            allowSharing: st.allowSharing !== false,
+            expiresAtMs: st.expiresAtMs,
+          });
+        }
       })
     );
   } catch (err) {
@@ -1726,6 +2285,8 @@ export async function publishStatusUpdate(params: {
   privacyMode: StatusPrivacyMode;
   excludedUids?: string[];
   includedUids?: string[];
+  closeFriendUids?: string[];
+  allowSharing?: boolean;
   extraCandidateUids?: string[];
   extraBlockedUids?: string[];
 }): Promise<string> {
@@ -1749,20 +2310,30 @@ export async function publishStatusUpdate(params: {
   const authorPhoto = rawPhoto.length <= 1000 ? rawPhoto : '';
 
   const audienceInputs = await collectMyStatusAudienceInputs(currentUser.uid);
+  const blockedUids = Array.from(
+    new Set([...audienceInputs.blockedUids, ...(params.extraBlockedUids || [])])
+  );
   const audience = buildStatusAudience({
     ownerUid: currentUser.uid,
     privacyMode: params.privacyMode,
-    contactUids: Array.from(
-      new Set([...audienceInputs.contactUids, ...(params.extraCandidateUids || [])])
-    ),
-    allowedViewerUids: audienceInputs.allowedViewerUids,
-    directPeerUids: audienceInputs.directPeerUids,
-    blockedUids: Array.from(
-      new Set([...audienceInputs.blockedUids, ...(params.extraBlockedUids || [])])
-    ),
+    contactUids: audienceInputs.friendUids,
+    allowedViewerUids: [],
+    directPeerUids: [],
+    blockedUids,
     excludedUids: params.excludedUids,
     includedUids: params.includedUids,
+    closeFriendUids:
+      params.privacyMode === 'close_friends'
+        ? params.closeFriendUids || params.myProfile.statusCloseFriendsUids || audienceInputs.closeFriendUids
+        : undefined,
+    strictFriendsOnly: true,
   });
+
+  const allowSharing =
+    typeof params.allowSharing === 'boolean'
+      ? params.allowSharing
+      : params.myProfile.statusAllowSharing !== false;
+  const expiresAtMs = Date.now() + 24 * 60 * 60 * 1000;
 
   const statusId = params.statusId || `st_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`;
   const path = `statuses/${statusId}`;
@@ -1784,12 +2355,26 @@ export async function publishStatusUpdate(params: {
     excludedUids: audience.excludedUids,
     includedUids: audience.includedUids,
     visibleTo: audience.visibleTo,
+    allowSharing,
     createdAt: serverTimestamp(),
-    expiresAtMs: Date.now() + 24 * 60 * 60 * 1000,
+    expiresAtMs,
   };
 
   try {
     await setDoc(doc(db, 'statuses', statusId), payload);
+    if (cleanMediaUrl.startsWith('/api/media/status/')) {
+      await registerStatusMediaWithServer({
+        mediaUrl: cleanMediaUrl,
+        statusId,
+        privacyMode: params.privacyMode,
+        visibleTo: audience.visibleTo,
+        includedUids: audience.includedUids,
+        excludedUids: audience.excludedUids,
+        blockedUids,
+        allowSharing,
+        expiresAtMs,
+      });
+    }
     return statusId;
   } catch (err) {
     // A retry after a lost response: if our own document already exists the publish did succeed.
@@ -2293,10 +2878,25 @@ export async function registerApprovedLinkedDevice(
   maxDevices = 5
 ): Promise<void> {
   const listSnap = await getDocs(query(collection(db, 'users', uid, 'linkedDevices'), limit(20)));
-  const activeCount = listSnap.docs.filter((d) => d.data()?.status === 'active').length;
-  if (activeCount >= maxDevices) {
+  const existingDoc = listSnap.docs.find((d) => d.id === meta.deviceId);
+  const otherActiveCount = listSnap.docs.filter(
+    (d) => d.id !== meta.deviceId && d.data()?.status === 'active'
+  ).length;
+  if (otherActiveCount >= maxDevices) {
     throw new Error(`Device limit reached (${maxDevices} linked devices max). Remove an existing device first.`);
   }
+
+  if (existingDoc) {
+    await updateDoc(doc(db, 'users', uid, 'linkedDevices', meta.deviceId), {
+      deviceName: meta.deviceName.slice(0, 80),
+      osType: meta.osType,
+      browserName: meta.browserName.slice(0, 40),
+      status: 'active',
+      lastActiveAt: serverTimestamp(),
+    });
+    return;
+  }
+
   await setDoc(doc(db, 'users', uid, 'linkedDevices', meta.deviceId), {
     deviceId: meta.deviceId,
     deviceName: meta.deviceName.slice(0, 80),
@@ -2345,6 +2945,31 @@ export async function revokeLinkedDeviceRecord(uid: string, deviceId: string): P
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function revokeAllOtherLinkedDevices(
+  uid: string,
+  keepDeviceId: string
+): Promise<string[]> {
+  const listPath = `users/${uid}/linkedDevices`;
+  try {
+    const snap = await getDocs(query(collection(db, 'users', uid, 'linkedDevices'), limit(20)));
+    const targets = snap.docs.filter(
+      (d) => d.id !== keepDeviceId && d.data()?.status === 'active'
+    );
+    await Promise.all(
+      targets.map((d) =>
+        updateDoc(doc(db, 'users', uid, 'linkedDevices', d.id), {
+          status: 'revoked',
+          lastActiveAt: serverTimestamp(),
+        })
+      )
+    );
+    return targets.map((d) => d.id);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, listPath);
+    return [];
   }
 }
 

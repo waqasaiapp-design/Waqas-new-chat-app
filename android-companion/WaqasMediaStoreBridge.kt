@@ -423,6 +423,41 @@ class WaqasMediaStoreBridge(
     }
 
     @JavascriptInterface
+    fun beginSaveVideoToGallery(fileName: String, mimeType: String): String {
+        val cleanName = fileName.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifEmpty { "waqas_downloaded_video.mp4" }
+        val token = UUID.randomUUID().toString()
+        val safeMime = if (mimeType.startsWith("video/")) mimeType else "video/mp4"
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Video.Media.DISPLAY_NAME, cleanName)
+                    put(MediaStore.Video.Media.MIME_TYPE, safeMime)
+                    put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/WAQAS CHAT")
+                    put(MediaStore.Video.Media.IS_PENDING, 1)
+                }
+                val uri = activity.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                    ?: return ""
+                val out = activity.contentResolver.openOutputStream(uri) ?: return ""
+                pendingReceiveStreams[token] = PendingReceiveOutput(uri, null, out)
+                token
+            } else {
+                @Suppress("DEPRECATION")
+                val dir = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
+                    "WAQAS CHAT"
+                )
+                if (!dir.exists()) dir.mkdirs()
+                val outFile = File(dir, cleanName)
+                val out = outFile.outputStream()
+                pendingReceiveStreams[token] = PendingReceiveOutput(null, outFile, out)
+                token
+            }
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    @JavascriptInterface
     fun appendReceivedChunkBase64(token: String, base64Chunk: String): Boolean {
         val target = pendingReceiveStreams[token] ?: return false
         return try {
@@ -445,7 +480,18 @@ class WaqasMediaStoreBridge(
                 activity.contentResolver.update(target.uri, cv, null, null)
                 target.uri.toString()
             } else {
-                target.file?.absolutePath ?: ""
+                val file = target.file
+                if (file != null) {
+                    android.media.MediaScannerConnection.scanFile(
+                        activity.applicationContext,
+                        arrayOf(file.absolutePath),
+                        null,
+                        null
+                    )
+                    file.absolutePath
+                } else {
+                    ""
+                }
             }
         } catch (_: Exception) {
             ""

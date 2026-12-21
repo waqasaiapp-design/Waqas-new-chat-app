@@ -34,13 +34,21 @@ export function buildStatusAudience(params: {
   blockedUids: string[];
   excludedUids?: string[];
   includedUids?: string[];
+  closeFriendUids?: string[];
+  strictFriendsOnly?: boolean;
 }): {
   excludedUids: string[];
   includedUids: string[];
   visibleTo: string[];
 } {
-  const { ownerUid, privacyMode } = params;
+  const { ownerUid, privacyMode, strictFriendsOnly = false } = params;
   const blockedSet = new Set(params.blockedUids.filter((u) => Boolean(u) && u !== ownerUid));
+  const friendPoolSet = new Set(
+    (strictFriendsOnly
+      ? params.contactUids
+      : [...params.contactUids, ...params.allowedViewerUids, ...params.directPeerUids]
+    ).filter((u) => Boolean(u) && u !== ownerUid && !blockedSet.has(u))
+  );
 
   const cleanExcluded = Array.from(
     new Set((params.excludedUids || []).filter((u) => Boolean(u) && u !== ownerUid))
@@ -49,17 +57,24 @@ export function buildStatusAudience(params: {
     .slice(0, 200);
   const excludedSet = new Set(cleanExcluded);
 
+  const rawIncludedSource =
+    privacyMode === 'close_friends' ? params.closeFriendUids || params.includedUids || [] : params.includedUids || [];
+
   const cleanIncluded = Array.from(
     new Set(
-      (params.includedUids || []).filter(
-        (u) => Boolean(u) && u !== ownerUid && !blockedSet.has(u)
+      rawIncludedSource.filter(
+        (u) =>
+          Boolean(u) &&
+          u !== ownerUid &&
+          !blockedSet.has(u) &&
+          (!strictFriendsOnly || friendPoolSet.has(u))
       )
     )
   )
     .sort()
     .slice(0, 200);
 
-  if (privacyMode === 'only') {
+  if (privacyMode === 'only' || privacyMode === 'close_friends') {
     return {
       excludedUids: [],
       includedUids: cleanIncluded,
@@ -67,13 +82,7 @@ export function buildStatusAudience(params: {
     };
   }
 
-  const friendUnion = Array.from(
-    new Set(
-      [...params.contactUids, ...params.allowedViewerUids, ...params.directPeerUids].filter(
-        (u) => Boolean(u) && u !== ownerUid && !blockedSet.has(u)
-      )
-    )
-  ).sort();
+  const friendUnion = Array.from(friendPoolSet).sort();
 
   if (privacyMode === 'everyone') {
     return {
@@ -107,6 +116,7 @@ export function canViewerSeeStatus(params: {
   contactUids: Set<string>;
   allowedByAuthorMap: Record<string, boolean>;
   directPeerUids: Set<string>;
+  friendUids?: Set<string>;
 }): boolean {
   const {
     status,
@@ -117,6 +127,7 @@ export function canViewerSeeStatus(params: {
     contactUids,
     allowedByAuthorMap,
     directPeerUids,
+    friendUids,
   } = params;
 
   if (!viewerUid || status.uid === viewerUid) return false;
@@ -126,8 +137,17 @@ export function canViewerSeeStatus(params: {
   const mode = getEffectiveStatusPrivacyMode(status);
   if (mode === 'everyone') return true;
 
-  if (mode === 'only') {
-    return Array.isArray(status.includedUids) && status.includedUids.includes(viewerUid);
+  const isAcceptedFriend = friendUids ? friendUids.has(status.uid) : false;
+
+  if (mode === 'only' || mode === 'close_friends') {
+    if (friendUids && !isAcceptedFriend && !(Array.isArray(status.visibleTo) && status.visibleTo.includes(viewerUid))) {
+      return false;
+    }
+    return (
+      Array.isArray(status.includedUids) &&
+      status.includedUids.includes(viewerUid) &&
+      (!friendUids || isAcceptedFriend)
+    );
   }
 
   if (
@@ -136,6 +156,11 @@ export function canViewerSeeStatus(params: {
     status.excludedUids.includes(viewerUid)
   ) {
     return false;
+  }
+
+  // Strict friend check for new statuses (statuses that specify privacyMode)
+  if (status.privacyMode && friendUids) {
+    return isAcceptedFriend && Array.isArray(status.visibleTo) && status.visibleTo.includes(viewerUid);
   }
 
   if (Array.isArray(status.visibleTo) && status.visibleTo.includes(viewerUid)) {

@@ -1,17 +1,25 @@
 package com.waqaspos.waqaschat
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.app.PictureInPictureParams
 import android.content.ContentUris
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
+import android.util.Rational
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import com.waqaspos.waqaschat.media.WaqasBackgroundMediaBridge
 import com.waqaspos.waqaschat.media.WaqasMediaStoreBridge
+import com.waqaspos.waqaschat.media.WaqasYouTubeBackgroundService
 import java.io.ByteArrayInputStream
 import java.io.InputStream
 
@@ -26,6 +34,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
     private lateinit var mediaBridge: WaqasMediaStoreBridge
+    private lateinit var backgroundMediaBridge: WaqasBackgroundMediaBridge
 
     // Production WAQAS CHAT URL
     private val appUrl = "https://ais-pre-ruqcwanf2nwg26roxtczqc-148177276087.asia-southeast1.run.app"
@@ -47,6 +56,14 @@ class MainActivity : AppCompatActivity() {
         }
 
         webView.addJavascriptInterface(mediaBridge, "WaqasAndroidMediaBridge")
+        backgroundMediaBridge = WaqasBackgroundMediaBridge(this, webView)
+        webView.addJavascriptInterface(backgroundMediaBridge, "WaqasAndroidMediaPlaybackBridge")
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 4103)
+        }
 
         webView.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(
@@ -67,6 +84,35 @@ class MainActivity : AppCompatActivity() {
         }
 
         webView.loadUrl(appUrl)
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            WaqasYouTubeBackgroundService.isBackgroundSessionActive
+        ) {
+            try {
+                val params = PictureInPictureParams.Builder()
+                    .setAspectRatio(Rational(16, 9))
+                    .build()
+                enterPictureInPictureMode(params)
+            } catch (_: Exception) {
+                // Keep foreground media service running even if PiP is declined
+            }
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: android.content.res.Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        webView.post {
+            webView.evaluateJavascript(
+                "window.dispatchEvent(new CustomEvent('waqas:native-pip-changed',{detail:{active:$isInPictureInPictureMode}}));",
+                null
+            )
+        }
     }
 
     override fun onRequestPermissionsResult(

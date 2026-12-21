@@ -165,9 +165,60 @@ export interface NearbyHistoryEntry {
     | 'connected'
     | 'reconnecting'
     | 'disconnected'
-    | 'blocked';
+    | 'blocked'
+    | 'call-audio'
+    | 'call-video'
+    | 'call-missed'
+    | 'call-rejected';
   note: string;
   timestamp: number;
+}
+
+export type NearbyCallType = 'audio' | 'video';
+
+export type NearbyCallState =
+  | 'idle'
+  | 'calling'
+  | 'ringing'
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting'
+  | 'ended'
+  | 'rejected'
+  | 'failed';
+
+export type NearbyCallSignalAction =
+  | 'invite'
+  | 'ringing'
+  | 'accept'
+  | 'reject'
+  | 'offer'
+  | 'answer'
+  | 'ice'
+  | 'hangup'
+  | 'mute-state'
+  | 'video-state'
+  | 'reconnect';
+
+export interface NearbyCallSession {
+  callId: string;
+  peer: NearbyPeer;
+  callType: NearbyCallType;
+  direction: 'outgoing' | 'incoming';
+  state: NearbyCallState;
+  transport: NearbyTransportMethod;
+  startedAt: number;
+  connectedAt?: number;
+  localMuted: boolean;
+  localVideoEnabled: boolean;
+  remoteMuted: boolean;
+  remoteVideoEnabled: boolean;
+  facingMode: 'user' | 'environment';
+  speakerOn: boolean;
+  speakerStatusNote?: string;
+  reconnectAttempts: number;
+  statusMessage?: string;
+  endReason?: string;
 }
 
 export interface NearbySettings {

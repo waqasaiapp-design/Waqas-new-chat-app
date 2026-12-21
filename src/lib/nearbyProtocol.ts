@@ -1,4 +1,6 @@
 import {
+  NearbyCallSignalAction,
+  NearbyCallType,
   NearbyMessageType,
   NearbyPublicIdentity,
   NearbyTransportMethod,
@@ -101,6 +103,18 @@ export type NearbyWirePacket =
       kind: 'disconnect-notice';
       peerId: string;
       reason: string;
+    }
+  | {
+      kind: 'call-signal';
+      callId: string;
+      action: NearbyCallSignalAction;
+      callType: NearbyCallType;
+      sdp?: RTCSessionDescriptionInit;
+      candidate?: RTCIceCandidateInit;
+      muted?: boolean;
+      videoEnabled?: boolean;
+      reason?: string;
+      sentAt: number;
     };
 
 export interface OfflinePairingTokenPayload {
@@ -381,6 +395,47 @@ export function getTransportPriority(transport: NearbyTransportMethod): number {
     case 'web-bluetooth':
       return 40;
   }
+}
+
+/**
+ * Returns true only for local transports that have enough bandwidth for live
+ * real-time peer-to-peer WebRTC audio/video calling without internet.
+ * BLE GATT is strictly discovery/text only (~20-100 kbps).
+ */
+export function canTransportSupportLiveCalls(transport: NearbyTransportMethod): boolean {
+  return (
+    transport === 'wifi-direct' ||
+    transport === 'nearby-connections' ||
+    transport === 'multipeer-connectivity' ||
+    transport === 'webrtc-local-p2p'
+  );
+}
+
+const VALID_CALL_ACTIONS = new Set<string>([
+  'invite',
+  'ringing',
+  'accept',
+  'reject',
+  'offer',
+  'answer',
+  'ice',
+  'hangup',
+  'mute-state',
+  'video-state',
+  'reconnect',
+]);
+
+export function isValidCallSignalPacket(
+  packet: unknown
+): packet is Extract<NearbyWirePacket, { kind: 'call-signal' }> {
+  if (!packet || typeof packet !== 'object') return false;
+  const p = packet as Record<string, unknown>;
+  if (p.kind !== 'call-signal') return false;
+  if (typeof p.callId !== 'string' || p.callId.length < 4 || p.callId.length > 100) return false;
+  if (typeof p.action !== 'string' || !VALID_CALL_ACTIONS.has(p.action)) return false;
+  if (p.callType !== 'audio' && p.callType !== 'video') return false;
+  if (typeof p.sentAt !== 'number' || !Number.isFinite(p.sentAt)) return false;
+  return true;
 }
 
 export async function sealNearbyText(

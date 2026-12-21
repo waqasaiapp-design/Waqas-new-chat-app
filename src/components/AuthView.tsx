@@ -1249,6 +1249,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
 
       {showLinkModal && (
         <LinkExistingAccountModal
+          language={language}
           onClose={() => setShowLinkModal(false)}
           onApprovedReauthHint={(emailHint) => {
             setShowLinkModal(false);

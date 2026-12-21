@@ -47,6 +47,19 @@ service cloud.firestore {
       return val is list && val.size() <= maxItems && (val.size() == 0 || val[0] is string);
     }
 
+    function isValidPairId(id) {
+      return id is string && id.size() >= 3 && id.size() <= 260 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isBlockedBetweenPair(uidA, uidB) {
+      return exists(/databases/$(database)/documents/users/$(uidA)/blockedUsers/$(uidB)) ||
+        exists(/databases/$(database)/documents/users/$(uidB)/blockedUsers/$(uidA));
+    }
+
+    function isFriend(ownerUid, viewerUid) {
+      return exists(/databases/$(database)/documents/users/$(ownerUid)/friends/$(viewerUid));
+    }
+
     // Master Gate membership helpers
     function isConversationMember(convId) {
       return exists(/databases/$(database)/documents/conversations/$(convId)/members/$(request.auth.uid));
@@ -91,6 +104,7 @@ service cloud.firestore {
           'publicKeyJwk', 'isOnline', 'lastSeen', 'privacyProfilePhoto', 'privacyAbout',
           'privacyLastSeen', 'privacyOnline', 'privacyReadReceipts', 'privacyStatus',
           'statusPrivacyMode', 'statusExcludedUids', 'statusIncludedUids',
+          'statusCloseFriendsUids', 'statusAllowSharing',
           'allowEmailLookup', 'allowPhoneLookup', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.uid) &&
@@ -111,9 +125,11 @@ service cloud.firestore {
         data.privacyOnline in ['everyone', 'contacts', 'nobody'] &&
         data.privacyReadReceipts is bool &&
         data.privacyStatus in ['contacts', 'everyone'] &&
-        (!('statusPrivacyMode' in data) || data.statusPrivacyMode in ['contacts', 'except', 'only', 'everyone']) &&
+        (!('statusPrivacyMode' in data) || data.statusPrivacyMode in ['contacts', 'except', 'only', 'close_friends', 'everyone']) &&
         (!('statusExcludedUids' in data) || isListOfStrings(data.statusExcludedUids, 200)) &&
         (!('statusIncludedUids' in data) || isListOfStrings(data.statusIncludedUids, 200)) &&
+        (!('statusCloseFriendsUids' in data) || isListOfStrings(data.statusCloseFriendsUids, 200)) &&
+        (!('statusAllowSharing' in data) || data.statusAllowSharing is bool) &&
         data.allowEmailLookup is bool &&
         data.allowPhoneLookup is bool &&
         data.createdAt is timestamp &&
@@ -196,6 +212,115 @@ service cloud.firestore {
         data.keys().hasOnly(['blockedUid', 'blocked', 'updatedAt']) &&
         isValidId(data.blockedUid) &&
         data.blocked is bool &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidFriendRequest(data) {
+      return data.keys().hasAll([
+          'requestId', 'fromUid', 'toUid', 'participantIds', 'status',
+          'senderName', 'senderUsername', 'senderPhoto',
+          'recipientName', 'recipientUsername', 'recipientPhoto',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'requestId', 'fromUid', 'toUid', 'participantIds', 'status',
+          'senderName', 'senderUsername', 'senderPhoto',
+          'recipientName', 'recipientUsername', 'recipientPhoto',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidPairId(data.requestId) &&
+        isValidId(data.fromUid) &&
+        isValidId(data.toUid) &&
+        data.fromUid != data.toUid &&
+        data.participantIds is list &&
+        data.participantIds.size() == 2 &&
+        data.participantIds[0] is string &&
+        data.participantIds[1] is string &&
+        data.fromUid in data.participantIds &&
+        data.toUid in data.participantIds &&
+        data.status in ['pending', 'accepted', 'rejected', 'cancelled'] &&
+        isStringBounded(data.senderName, 1, 80) &&
+        isStringBounded(data.senderUsername, 1, 32) &&
+        isStringBounded(data.senderPhoto, 0, 1000) &&
+        isStringBounded(data.recipientName, 1, 80) &&
+        isStringBounded(data.recipientUsername, 1, 32) &&
+        isStringBounded(data.recipientPhoto, 0, 1000) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidFriendRecord(data) {
+      return data.keys().hasAll([
+          'friendUid', 'requestId', 'displayName', 'username', 'photoUrl',
+          'isCloseFriend', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'friendUid', 'requestId', 'displayName', 'username', 'photoUrl',
+          'isCloseFriend', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.friendUid) &&
+        isValidPairId(data.requestId) &&
+        isStringBounded(data.displayName, 1, 80) &&
+        isStringBounded(data.username, 1, 32) &&
+        isStringBounded(data.photoUrl, 0, 1000) &&
+        data.isCloseFriend is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAiConversation(data) {
+      return data.keys().hasAll([
+          'convId', 'uid', 'title', 'lastMessagePreview',
+          'lastMessageAt', 'lastMessageAtMs', 'messageCount',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'convId', 'uid', 'title', 'lastMessagePreview',
+          'lastMessageAt', 'lastMessageAtMs', 'messageCount',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.convId) &&
+        isValidId(data.uid) &&
+        isStringBounded(data.title, 1, 120) &&
+        isStringBounded(data.lastMessagePreview, 0, 300) &&
+        data.lastMessageAt is timestamp &&
+        data.lastMessageAtMs is number &&
+        data.messageCount is number && data.messageCount >= 0 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAiMessage(data) {
+      return data.keys().hasAll([
+          'id', 'role', 'type', 'text', 'createdAt', 'createdAtMs', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'role', 'type', 'text',
+          'mediaFilename', 'mediaUrl', 'mediaMime', 'mediaName', 'mediaSize',
+          'aspectRatio', 'resolution', 'duration', 'style',
+          'jobId', 'jobStatus', 'provider', 'model', 'error',
+          'createdAt', 'createdAtMs', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.role in ['user', 'assistant'] &&
+        data.type in ['text', 'image', 'video', 'document', 'audio'] &&
+        isStringBounded(data.text, 0, 32000) &&
+        (!('mediaFilename' in data) || isStringBounded(data.mediaFilename, 0, 160)) &&
+        (!('mediaUrl' in data) || isStringBounded(data.mediaUrl, 0, 1000)) &&
+        (!('mediaMime' in data) || isStringBounded(data.mediaMime, 0, 120)) &&
+        (!('mediaName' in data) || isStringBounded(data.mediaName, 0, 255)) &&
+        (!('mediaSize' in data) || (data.mediaSize is number && data.mediaSize >= 0)) &&
+        (!('aspectRatio' in data) || isStringBounded(data.aspectRatio, 0, 16)) &&
+        (!('resolution' in data) || isStringBounded(data.resolution, 0, 16)) &&
+        (!('duration' in data) || isStringBounded(data.duration, 0, 16)) &&
+        (!('style' in data) || isStringBounded(data.style, 0, 40)) &&
+        (!('jobId' in data) || isStringBounded(data.jobId, 0, 128)) &&
+        (!('jobStatus' in data) || data.jobStatus in ['queued', 'submitting', 'processing', 'completed', 'failed', 'cancelled']) &&
+        (!('provider' in data) || isStringBounded(data.provider, 0, 80)) &&
+        (!('model' in data) || isStringBounded(data.model, 0, 80)) &&
+        (!('error' in data) || isStringBounded(data.error, 0, 1000)) &&
+        data.createdAt is timestamp &&
+        data.createdAtMs is number &&
         data.updatedAt is timestamp;
     }
 
@@ -324,6 +449,7 @@ service cloud.firestore {
     function isValidStatusMediaUrl(url) {
       return url == '' ||
         url.matches('^https://res\\.cloudinary\\.com/[^/]+/(image|video)/upload/.*waqas-chat/status/' + request.auth.uid + '/[^/]+$') ||
+        url.matches('^/api/media/status/[a-zA-Z0-9._-]+$') ||
         url.matches('^/api/media/.*') ||
         url.matches('^https://firebasestorage\\.googleapis\\.com/.*');
     }
@@ -336,7 +462,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'uid', 'authorName', 'authorPhoto', 'type', 'text', 'bgColor', 'fontStyle',
           'mediaUrl', 'caption', 'privacy', 'privacyMode', 'excludedUids', 'includedUids',
-          'visibleTo', 'createdAt', 'expiresAtMs'
+          'visibleTo', 'allowSharing', 'createdAt', 'expiresAtMs'
         ]) &&
         isValidStatusMediaUrl(data.mediaUrl) &&
         data.expiresAtMs <= request.time.toMillis() + 36 * 60 * 60 * 1000 &&
@@ -350,10 +476,11 @@ service cloud.firestore {
         isStringBounded(data.mediaUrl, 0, 1000) &&
         isStringBounded(data.caption, 0, 300) &&
         data.privacy in ['contacts', 'everyone'] &&
-        (!('privacyMode' in data) || data.privacyMode in ['contacts', 'except', 'only', 'everyone']) &&
+        (!('privacyMode' in data) || data.privacyMode in ['contacts', 'except', 'only', 'close_friends', 'everyone']) &&
         (!('excludedUids' in data) || isListOfStrings(data.excludedUids, 200)) &&
         (!('includedUids' in data) || isListOfStrings(data.includedUids, 200)) &&
         (!('visibleTo' in data) || isListOfStrings(data.visibleTo, 500)) &&
+        (!('allowSharing' in data) || data.allowSharing is bool) &&
         data.createdAt is timestamp &&
         data.expiresAtMs is number;
     }
@@ -434,9 +561,24 @@ service cloud.firestore {
         (
           (('privacyMode' in data) && data.privacyMode == 'everyone') ||
           (!('privacyMode' in data) && data.privacy == 'everyone') ||
-          (('privacyMode' in data) && data.privacyMode == 'only' && ('includedUids' in data) && request.auth.uid in data.includedUids) ||
           (
-            ((!('privacyMode' in data) && data.privacy == 'contacts') || (('privacyMode' in data) && data.privacyMode in ['contacts', 'except'])) &&
+            ('privacyMode' in data) &&
+            data.privacyMode in ['only', 'close_friends'] &&
+            ('includedUids' in data) &&
+            request.auth.uid in data.includedUids &&
+            isFriend(data.uid, request.auth.uid)
+          ) ||
+          (
+            ('privacyMode' in data) &&
+            data.privacyMode in ['contacts', 'except'] &&
+            (!('excludedUids' in data) || !(request.auth.uid in data.excludedUids)) &&
+            ('visibleTo' in data) &&
+            request.auth.uid in data.visibleTo &&
+            isFriend(data.uid, request.auth.uid)
+          ) ||
+          (
+            !('privacyMode' in data) &&
+            data.privacy == 'contacts' &&
             (!('excludedUids' in data) || !(request.auth.uid in data.excludedUids)) &&
             (
               (('visibleTo' in data) && request.auth.uid in data.visibleTo) ||
@@ -454,10 +596,10 @@ service cloud.firestore {
       allow get: if true;
     }
 
-    // Public discoverable user profiles (zero PII)
+    // User profiles (zero PII; public directory listing is strictly disabled)
     match /users/{userId} {
       allow get: if isVerifiedUser() && isValidId(userId);
-      allow list: if isVerifiedUser() && existing().privacyStatus in ['contacts', 'everyone'] && request.query.limit <= 100;
+      allow list: if false;
       allow create: if isVerifiedUser() &&
         isValidId(userId) &&
         isOwner(userId) &&
@@ -477,8 +619,8 @@ service cloud.firestore {
           'fullName', 'username', 'usernameLower', 'about', 'photoUrl', 'publicKeyJwk',
           'isOnline', 'lastSeen', 'privacyProfilePhoto', 'privacyAbout', 'privacyLastSeen',
           'privacyOnline', 'privacyReadReceipts', 'privacyStatus', 'statusPrivacyMode',
-          'statusExcludedUids', 'statusIncludedUids', 'allowEmailLookup',
-          'allowPhoneLookup', 'updatedAt'
+          'statusExcludedUids', 'statusIncludedUids', 'statusCloseFriendsUids',
+          'statusAllowSharing', 'allowEmailLookup', 'allowPhoneLookup', 'updatedAt'
         ]);
       allow delete: if isVerifiedUser() && isValidId(userId) && isOwner(userId);
 
@@ -531,6 +673,41 @@ service cloud.firestore {
           incoming().createdAt == existing().createdAt &&
           incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'blocked']);
         allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(contactUid) && isOwner(userId);
+      }
+
+      // Mutual accepted friends (only created atomically when accepting a real friendRequest)
+      match /friends/{friendUid} {
+        allow get: if isVerifiedUser() && isValidId(userId) && isValidId(friendUid) &&
+          (isOwner(userId) || request.auth.uid == friendUid);
+        allow list: if isVerifiedUser() && isOwner(userId) && request.query.limit <= 200;
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(friendUid) &&
+          userId != friendUid &&
+          isValidFriendRecord(incoming()) &&
+          incoming().friendUid == friendUid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (isOwner(userId) || request.auth.uid == friendUid) &&
+          !isBlockedBetweenPair(userId, friendUid) &&
+          getAfter(/databases/$(database)/documents/friendRequests/$(incoming().requestId)).data.status == 'accepted' &&
+          getAfter(/databases/$(database)/documents/friendRequests/$(incoming().requestId)).data.toUid == request.auth.uid &&
+          userId in getAfter(/databases/$(database)/documents/friendRequests/$(incoming().requestId)).data.participantIds &&
+          friendUid in getAfter(/databases/$(database)/documents/friendRequests/$(incoming().requestId)).data.participantIds;
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(friendUid) &&
+          isOwner(userId) &&
+          isValidFriendRecord(incoming()) &&
+          incoming().friendUid == existing().friendUid &&
+          incoming().requestId == existing().requestId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName', 'username', 'photoUrl', 'isCloseFriend', 'updatedAt'
+          ]);
+        allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(friendUid) &&
+          (isOwner(userId) || request.auth.uid == friendUid);
       }
 
       // Non-PII per-viewer contact visibility permission check
@@ -615,6 +792,56 @@ service cloud.firestore {
         allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(convId) && isOwner(userId);
       }
 
+      // Strict owner-only WAQAS AI conversation history (isolated per user)
+      match /aiConversations/{convId} {
+        allow get: if isVerifiedUser() && isValidId(userId) && isValidId(convId) && isOwner(userId);
+        allow list: if isVerifiedUser() && isOwner(userId) && request.query.limit <= 100;
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(convId) &&
+          isOwner(userId) &&
+          isValidAiConversation(incoming()) &&
+          incoming().convId == convId &&
+          incoming().uid == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(convId) &&
+          isOwner(userId) &&
+          isValidAiConversation(incoming()) &&
+          incoming().convId == existing().convId &&
+          incoming().uid == existing().uid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time;
+        allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(convId) && isOwner(userId);
+
+        match /messages/{messageId} {
+          allow get: if isVerifiedUser() && isValidId(userId) && isValidId(convId) && isValidId(messageId) && isOwner(userId);
+          allow list: if isVerifiedUser() && isValidId(userId) && isValidId(convId) && isOwner(userId) && request.query.limit <= 200;
+          allow create: if isVerifiedUser() &&
+            isValidId(userId) &&
+            isValidId(convId) &&
+            isValidId(messageId) &&
+            isOwner(userId) &&
+            isValidAiMessage(incoming()) &&
+            incoming().id == messageId &&
+            incoming().createdAt == request.time &&
+            incoming().updatedAt == request.time;
+          allow update: if isVerifiedUser() &&
+            isValidId(userId) &&
+            isValidId(convId) &&
+            isValidId(messageId) &&
+            isOwner(userId) &&
+            isValidAiMessage(incoming()) &&
+            incoming().id == existing().id &&
+            incoming().role == existing().role &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().updatedAt == request.time;
+          allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(convId) && isValidId(messageId) && isOwner(userId);
+        }
+      }
+
       // Linked Devices & multi-device session registry (owner-only)
       match /linkedDevices/{deviceId} {
         allow get: if isVerifiedUser() && isValidId(userId) && isValidId(deviceId) && isOwner(userId);
@@ -668,6 +895,84 @@ service cloud.firestore {
           ]);
         allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(channelId) && isOwner(userId);
       }
+    }
+
+    // Two-way friend requests (deterministic pair ID prevents duplicate requests)
+    match /friendRequests/{requestId} {
+      allow get: if isVerifiedUser() &&
+        isValidPairId(requestId) &&
+        (resource == null || request.auth.uid in existing().participantIds);
+      allow list: if isVerifiedUser() &&
+        request.query.limit <= 100 &&
+        request.auth.uid in existing().participantIds;
+      allow create: if isVerifiedUser() &&
+        isValidPairId(requestId) &&
+        isValidFriendRequest(incoming()) &&
+        incoming().requestId == requestId &&
+        incoming().fromUid == request.auth.uid &&
+        incoming().status == 'pending' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        !isBlockedBetweenPair(incoming().fromUid, incoming().toUid);
+      allow update: if isVerifiedUser() &&
+        isValidPairId(requestId) &&
+        request.auth.uid in existing().participantIds &&
+        isValidFriendRequest(incoming()) &&
+        incoming().requestId == existing().requestId &&
+        incoming().participantIds == existing().participantIds &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          // Sender cancels pending request
+          (
+            existing().status == 'pending' &&
+            existing().fromUid == request.auth.uid &&
+            incoming().fromUid == existing().fromUid &&
+            incoming().toUid == existing().toUid &&
+            incoming().status == 'cancelled' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          ) ||
+          // Recipient rejects pending request
+          (
+            existing().status == 'pending' &&
+            existing().toUid == request.auth.uid &&
+            incoming().fromUid == existing().fromUid &&
+            incoming().toUid == existing().toUid &&
+            incoming().status == 'rejected' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          ) ||
+          // Recipient accepts pending request (atomic with friends docs)
+          (
+            existing().status == 'pending' &&
+            existing().toUid == request.auth.uid &&
+            incoming().fromUid == existing().fromUid &&
+            incoming().toUid == existing().toUid &&
+            incoming().status == 'accepted' &&
+            !isBlockedBetweenPair(existing().fromUid, existing().toUid) &&
+            existsAfter(/databases/$(database)/documents/users/$(existing().fromUid)/friends/$(existing().toUid)) &&
+            existsAfter(/databases/$(database)/documents/users/$(existing().toUid)/friends/$(existing().fromUid)) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          ) ||
+          // Re-send after previous request was rejected or cancelled
+          (
+            existing().status in ['rejected', 'cancelled'] &&
+            incoming().fromUid == request.auth.uid &&
+            incoming().toUid != request.auth.uid &&
+            incoming().fromUid in existing().participantIds &&
+            incoming().toUid in existing().participantIds &&
+            incoming().status == 'pending' &&
+            !isBlockedBetweenPair(incoming().fromUid, incoming().toUid) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'fromUid', 'toUid', 'status',
+              'senderName', 'senderUsername', 'senderPhoto',
+              'recipientName', 'recipientUsername', 'recipientPhoto',
+              'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isVerifiedUser() &&
+        isValidPairId(requestId) &&
+        request.auth.uid in existing().participantIds;
     }
 
     // Unique username reservation registry
@@ -911,7 +1216,7 @@ service cloud.firestore {
           ) ||
           (
             ('privacyMode' in existing()) &&
-            existing().privacyMode == 'only' &&
+            existing().privacyMode in ['only', 'close_friends'] &&
             ('includedUids' in existing()) &&
             request.auth.uid in existing().includedUids
           ) ||
@@ -944,7 +1249,7 @@ service cloud.firestore {
         incoming().privacy == existing().privacy &&
         incoming().createdAt == existing().createdAt &&
         incoming().expiresAtMs == existing().expiresAtMs &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['visibleTo', 'excludedUids', 'includedUids']);
+        incoming().diff(existing()).affectedKeys().hasOnly(['visibleTo', 'excludedUids', 'includedUids', 'allowSharing']);
       allow delete: if isVerifiedUser() && isValidId(statusId) && existing().uid == request.auth.uid;
 
       match /viewers/{viewerUid} {

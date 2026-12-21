@@ -11,34 +11,46 @@ import {
   QrCode,
   ShieldCheck,
   Smartphone,
+  Trash2,
   Upload,
+  Wifi,
+  WifiOff,
   X,
 } from 'lucide-react';
 import {
   registerApprovedLinkedDevice,
   removeLinkedDeviceRecord,
+  revokeAllOtherLinkedDevices,
   revokeLinkedDeviceRecord,
   subscribeLinkedDevices,
 } from '../lib/chatService';
 import { hashAppPin } from '../lib/crypto';
 import {
+  formatPairingCodeDisplay,
+  parseDevicePairingInput,
+} from '../lib/devicePairingUtils';
+import {
   approveOrRejectPairingQr,
+  fetchOnlineDeviceIds,
   getOrCreateLocalDeviceId,
+  inspectPairingCode,
   inspectScannedPairingQr,
   isPlatformBiometricAvailable,
   MAX_LINKED_DEVICES,
   QrPairingInspectResponse,
   revokeDeviceSessionOnServer,
+  revokeOtherDevicesOnServer,
   verifyWithDeviceBiometrics,
 } from '../lib/deviceService';
 import { formatAppError } from '../lib/firebase';
-import { LinkedDeviceRecord, UserPrivateInfo, UserProfile } from '../types/chat';
+import { Language, LinkedDeviceRecord, UserPrivateInfo, UserProfile } from '../types/chat';
 
 interface LinkedDevicesSectionProps {
   myProfile: UserProfile;
   privateInfo: UserPrivateInfo | null;
   onNotify: (msg: string) => void;
   onError: (msg: string) => void;
+  language?: Language;
 }
 
 function formatDeviceTimestamp(ts: unknown): string {
@@ -61,8 +73,12 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
   privateInfo,
   onNotify,
   onError,
+  language = 'en',
 }) => {
+  const isUr = language === 'ur';
+
   const [devices, setDevices] = useState<LinkedDeviceRecord[]>([]);
+  const [onlineIds, setOnlineIds] = useState<Set<string>>(new Set());
   const [biometricSupported, setBiometricSupported] = useState(false);
 
   // Link flow states: idle -> auth_gate -> scan -> confirm
@@ -71,13 +87,16 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
   const [verifyingAuth, setVerifyingAuth] = useState(false);
   const [stepError, setStepError] = useState('');
 
-  // QR Scanner state
+  // QR Scanner + 8-char code state
   const [scanningCamera, setScanningCamera] = useState(false);
   const [scannedRawCode, setScannedRawCode] = useState('');
+  const [inspectingCode, setInspectingCode] = useState(false);
   const [inspectedTarget, setInspectedTarget] = useState<
-    (QrPairingInspectResponse & { nonce: string }) | null
+    (QrPairingInspectResponse & { nonce?: string; code?: string }) | null
   >(null);
   const [approving, setApproving] = useState(false);
+  const [confirmUnlinkAll, setConfirmUnlinkAll] = useState(false);
+  const [unlinkingAll, setUnlinkingAll] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -90,6 +109,21 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
     isPlatformBiometricAvailable().then(setBiometricSupported);
     return subscribeLinkedDevices(myProfile.uid, setDevices);
   }, [myProfile.uid]);
+
+  // Periodically check live connected WebSocket device IDs
+  useEffect(() => {
+    let active = true;
+    const loadOnline = async () => {
+      const ids = await fetchOnlineDeviceIds();
+      if (active) setOnlineIds(new Set(ids));
+    };
+    void loadOnline();
+    const timer = window.setInterval(loadOnline, 20_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [myProfile.uid, devices.length]);
 
   const stopCamera = () => {
     if (rafRef.current !== null) {
@@ -108,6 +142,7 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
   }, []);
 
   const activeDevices = devices.filter((d) => d.status === 'active');
+  const otherActiveDevices = activeDevices.filter((d) => d.deviceId !== currentDeviceId);
 
   const handleStartLinkDevice = async () => {
     setStepError('');
@@ -117,7 +152,9 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
 
     if (activeDevices.length >= MAX_LINKED_DEVICES) {
       onError(
-        `Maximum of ${MAX_LINKED_DEVICES} linked devices reached. Remove an old device first.`
+        isUr
+          ? `زیادہ سے زیادہ ${MAX_LINKED_DEVICES} ڈیوائسز منسلک کی جا سکتی ہیں۔ پہلے پرانی ڈیوائس ہٹائیں۔`
+          : `Maximum of ${MAX_LINKED_DEVICES} linked devices reached. Unlink an old device first.`
       );
       return;
     }
@@ -142,7 +179,9 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
     setStepError('');
     if (!privateInfo?.pinHash) {
       setStepError(
-        'No App PIN is set yet and device biometrics were unavailable. Set a PIN in Settings → Security first.'
+        isUr
+          ? 'ابھی App PIN سیٹ نہیں ہے۔ Settings → Security میں PIN سیٹ کریں یا بایومیٹرک استعمال کریں۔'
+          : 'No App PIN is set yet and device biometrics were unavailable. Set a PIN in Settings → Security first.'
       );
       return;
     }
@@ -150,13 +189,13 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
     try {
       const candidateHash = await hashAppPin(myProfile.uid, pinInput.trim());
       if (candidateHash !== privateInfo.pinHash) {
-        setStepError('Incorrect App PIN.');
+        setStepError(isUr ? 'غلط App PIN۔' : 'Incorrect App PIN.');
         return;
       }
       setPinInput('');
       setLinkStep('scan');
     } catch {
-      setStepError('PIN verification failed.');
+      setStepError(isUr ? 'PIN تصدیق ناکام ہوئی۔' : 'PIN verification failed.');
     } finally {
       setVerifyingAuth(false);
     }
@@ -164,29 +203,50 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
 
   const parseAndInspectQrString = async (raw: string) => {
     setStepError('');
+    setInspectingCode(true);
     try {
-      const parsed = JSON.parse(raw.trim()) as {
-        type?: string;
-        pairId?: string;
-        nonce?: string;
-      };
-      if (parsed.type !== 'waqas-device-link' || !parsed.pairId || !parsed.nonce) {
-        throw new Error('This QR code is not a valid WAQAS CHAT device pairing code.');
+      const parsed = parseDevicePairingInput(raw);
+      if (parsed.mode === 'qr' && parsed.pairId && parsed.nonce) {
+        const inspected = await inspectScannedPairingQr(parsed.pairId, parsed.nonce);
+        stopCamera();
+        setInspectedTarget({ ...inspected, nonce: parsed.nonce });
+        setLinkStep('confirm');
+      } else if (parsed.mode === 'code' && parsed.code) {
+        const inspected = await inspectPairingCode(parsed.code);
+        stopCamera();
+        setInspectedTarget({ ...inspected, code: parsed.code });
+        setLinkStep('confirm');
       }
-      const inspected = await inspectScannedPairingQr(parsed.pairId, parsed.nonce);
-      stopCamera();
-      setInspectedTarget({ ...inspected, nonce: parsed.nonce });
-      setLinkStep('confirm');
     } catch (err) {
-      setStepError(err instanceof Error ? err.message : 'Invalid QR code.');
+      setStepError(
+        err instanceof Error
+          ? err.message
+          : isUr
+            ? 'غلط یا ایکسپائر شدہ QR / پیئرنگ کوڈ۔'
+            : 'Invalid or expired QR / pairing code.'
+      );
+    } finally {
+      setInspectingCode(false);
     }
   };
 
   const startQrCamera = async () => {
     setStepError('');
     stopCamera();
+    if (!window.isSecureContext) {
+      setStepError(
+        isUr
+          ? 'کیمرا اسکینر کے لیے محفوظ HTTPS کنکشن ضروری ہے۔ نیچے 8 ہندسوں کا کوڈ درج کریں یا اسکرین شاٹ اپ لوڈ کریں۔'
+          : 'Camera scanning requires a secure HTTPS connection. Upload a QR screenshot or enter the 8-character pairing code below.'
+      );
+      return;
+    }
     if (!navigator.mediaDevices?.getUserMedia) {
-      setStepError('Camera unavailable here. Upload a QR screenshot or paste the pairing code.');
+      setStepError(
+        isUr
+          ? 'اس براؤزر میں کیمرا دستیاب نہیں۔ QR اسکرین شاٹ اپ لوڈ کریں یا 8 ہندسوں کا کوڈ درج کریں۔'
+          : 'Camera unavailable here. Upload a QR screenshot or enter the 8-character pairing code below.'
+      );
       return;
     }
     try {
@@ -212,9 +272,9 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
           if (ctx) {
             ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
             const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
-            const code = jsQR(img.data, img.width, img.height, { inversionAttempts: 'dontInvert' });
+            const code = jsQR(img.data, img.width, img.height, { inversionAttempts: 'attemptBoth' });
             if (code?.data) {
-              parseAndInspectQrString(code.data);
+              void parseAndInspectQrString(code.data);
               return;
             }
           }
@@ -223,7 +283,11 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
       };
       rafRef.current = requestAnimationFrame(scanFrame);
     } catch {
-      setStepError('Camera permission denied. Upload a QR image or paste the pairing payload.');
+      setStepError(
+        isUr
+          ? 'کیمرا اجازت مسترد ہے۔ براؤزر/فون سیٹنگز میں Camera Permission اجازت دیں، یا QR اسکرین شاٹ اپ لوڈ کریں، یا 8 ہندسوں کا عارضی کوڈ درج کریں۔'
+          : 'Camera permission was denied. Enable Camera access in your browser/phone Settings (address bar lock icon → Camera → Allow), upload a QR screenshot, or enter the 8-character pairing code below.'
+      );
       stopCamera();
     }
   };
@@ -242,9 +306,13 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
       if (!ctx) throw new Error('Canvas unavailable.');
       ctx.drawImage(bitmap, 0, 0);
       const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
-      const decoded = jsQR(img.data, img.width, img.height);
+      const decoded = jsQR(img.data, img.width, img.height, { inversionAttempts: 'attemptBoth' });
       if (!decoded?.data) {
-        throw new Error('Could not detect a valid QR code in that image.');
+        throw new Error(
+          isUr
+            ? 'اس تصویر میں درست QR کوڈ نہیں ملا۔'
+            : 'Could not detect a valid QR code in that image.'
+        );
       }
       await parseAndInspectQrString(decoded.data);
     } catch (err) {
@@ -261,6 +329,7 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
       const res = await approveOrRejectPairingQr({
         pairId: inspectedTarget.pairId,
         nonce: inspectedTarget.nonce,
+        code: inspectedTarget.code,
         deviceId: newDeviceId,
         action,
       });
@@ -276,13 +345,16 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
           MAX_LINKED_DEVICES
         );
         onNotify(
-          `${inspectedTarget.deviceName} (${inspectedTarget.osType}) approved and registered!`
+          isUr
+            ? `${inspectedTarget.deviceName} (${inspectedTarget.browserName}) کامیابی سے لنک ہو گئی!`
+            : `${inspectedTarget.deviceName} (${inspectedTarget.browserName}) approved and linked!`
         );
       } else {
-        onNotify('Device link request rejected.');
+        onNotify(isUr ? 'ڈیوائس لنک کی درخواست مسترد کر دی گئی۔' : 'Device link request rejected.');
       }
       setLinkStep('idle');
       setInspectedTarget(null);
+      setScannedRawCode('');
     } catch (err) {
       setStepError(formatAppError(err, 'firestore'));
     } finally {
@@ -290,14 +362,56 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
     }
   };
 
-  const handleRevokeDevice = async (dev: LinkedDeviceRecord) => {
+  // Remote log out / unlink: marks status='revoked' in Firestore so even offline devices sign out on reconnect
+  const handleUnlinkDevice = async (dev: LinkedDeviceRecord) => {
     try {
       await revokeLinkedDeviceRecord(myProfile.uid, dev.deviceId);
       await revokeDeviceSessionOnServer(dev.deviceId);
-      await removeLinkedDeviceRecord(myProfile.uid, dev.deviceId);
-      onNotify(`Removed ${dev.deviceName} and revoked its active session.`);
+      setOnlineIds((prev) => {
+        const next = new Set(prev);
+        next.delete(dev.deviceId);
+        return next;
+      });
+      onNotify(
+        isUr
+          ? `${dev.deviceName} کا سیشن منقطع کر دیا گیا۔`
+          : `${dev.deviceName} was unlinked and logged out remotely.`
+      );
     } catch (err) {
       onError(formatAppError(err, 'firestore'));
+    }
+  };
+
+  // Cleanly remove an already-revoked entry from history list
+  const handleRemoveRevokedEntry = async (dev: LinkedDeviceRecord) => {
+    try {
+      await removeLinkedDeviceRecord(myProfile.uid, dev.deviceId);
+      onNotify(
+        isUr
+          ? `${dev.deviceName} فہرست سے ہٹا دی گئی۔`
+          : `Removed ${dev.deviceName} from linked devices list.`
+      );
+    } catch (err) {
+      onError(formatAppError(err, 'firestore'));
+    }
+  };
+
+  const handleUnlinkAllOtherDevices = async () => {
+    setUnlinkingAll(true);
+    try {
+      const revokedIds = await revokeAllOtherLinkedDevices(myProfile.uid, currentDeviceId);
+      await revokeOtherDevicesOnServer(currentDeviceId, revokedIds);
+      setOnlineIds(new Set([currentDeviceId]));
+      setConfirmUnlinkAll(false);
+      onNotify(
+        isUr
+          ? `باقی تمام ${revokedIds.length} ڈیوائسز لاگ آؤٹ کر دی گئیں۔`
+          : `Unlinked and logged out ${revokedIds.length} other device(s).`
+      );
+    } catch (err) {
+      onError(formatAppError(err, 'firestore'));
+    } finally {
+      setUnlinkingAll(false);
     }
   };
 
@@ -305,23 +419,73 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h3 className="font-display font-bold text-base">Linked Devices</h3>
+          <h3 className="font-display font-bold text-base">
+            {isUr ? 'منسلک آلات (Linked Devices)' : 'Linked Devices'}
+          </h3>
           <p className="text-xs text-slate-500">
-            Use WAQAS CHAT across up to {MAX_LINKED_DEVICES} devices ({activeDevices.length}/
-            {MAX_LINKED_DEVICES} active)
+            {isUr
+              ? `ایک اکاؤنٹ بیک وقت ${MAX_LINKED_DEVICES} ڈیوائسز پر استعمال کریں (${activeDevices.length}/${MAX_LINKED_DEVICES} فعال)`
+              : `Use WAQAS CHAT across up to ${MAX_LINKED_DEVICES} devices (${activeDevices.length}/${MAX_LINKED_DEVICES} active)`}
           </p>
         </div>
         {linkStep === 'idle' && (
-          <button
-            type="button"
-            onClick={handleStartLinkDevice}
-            className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm"
-          >
-            <QrCode className="w-4 h-4" />
-            <span>Link a Device</span>
-          </button>
+          <div className="flex items-center gap-2 flex-wrap">
+            {otherActiveDevices.length > 0 && !confirmUnlinkAll && (
+              <button
+                type="button"
+                onClick={() => setConfirmUnlinkAll(true)}
+                className="px-3 py-2 rounded-xl border border-rose-200 dark:border-rose-900 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-xs font-semibold flex items-center gap-1.5"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span>{isUr ? 'باقی سب ہٹائیں' : 'Unlink All Others'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleStartLinkDevice}
+              className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm"
+            >
+              <QrCode className="w-4 h-4" />
+              <span>{isUr ? 'نئی ڈیوائس جوڑیں' : 'Link a Device'}</span>
+            </button>
+          </div>
         )}
       </div>
+
+      {/* Inline confirmation for Unlink All Other Devices (never window.confirm) */}
+      {confirmUnlinkAll && (
+        <div className="p-4 rounded-2xl border border-rose-200 dark:border-rose-900 bg-rose-50/70 dark:bg-rose-950/20 flex flex-wrap items-center justify-between gap-3">
+          <p className="text-xs text-rose-800 dark:text-rose-300 font-medium">
+            {isUr
+              ? `کیا آپ باقی تمام ${otherActiveDevices.length} منسلک ڈیوائسز کو فوری لاگ آؤٹ کرنا چاہتے ہیں؟`
+              : `Remotely log out and unlink all ${otherActiveDevices.length} other active device(s)?`}
+          </p>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={unlinkingAll}
+              onClick={handleUnlinkAllOtherDevices}
+              className="px-3.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold"
+            >
+              {unlinkingAll
+                ? isUr
+                  ? 'لاگ آؤٹ ہو رہا ہے...'
+                  : 'Logging out...'
+                : isUr
+                  ? 'جی ہاں، لاگ آؤٹ کریں'
+                  : 'Confirm Log Out All'}
+            </button>
+            <button
+              type="button"
+              disabled={unlinkingAll}
+              onClick={() => setConfirmUnlinkAll(false)}
+              className="px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-medium"
+            >
+              {isUr ? 'منسوخ' : 'Cancel'}
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Step 1: OS Biometric / PIN Verification */}
       {linkStep === 'auth_gate' && (
@@ -329,7 +493,9 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
               <Fingerprint className="w-5 h-5 text-emerald-600" />
-              <p className="text-sm font-bold">Verify Identity Before Linking</p>
+              <p className="text-sm font-bold">
+                {isUr ? 'ڈیوائس جوڑنے سے پہلے تصدیق' : 'Verify Identity Before Linking'}
+              </p>
             </div>
             <button
               type="button"
@@ -341,8 +507,12 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
           </div>
           <p className="text-xs text-slate-600 dark:text-slate-300">
             {biometricSupported
-              ? 'Complete Fingerprint / Face ID / device unlock via WebAuthn, or use your App PIN fallback.'
-              : 'Device biometrics are unavailable in this browser. Verify using your WAQAS CHAT App PIN.'}
+              ? isUr
+                ? 'فنگر پرنٹ / Face ID کے ذریعے تصدیق کریں یا اپنا App PIN درج کریں۔'
+                : 'Complete Fingerprint / Face ID / device unlock via WebAuthn, or use your App PIN fallback.'
+              : isUr
+                ? 'اس براؤزر میں بایومیٹرک دستیاب نہیں، اپنا WAQAS CHAT App PIN درج کریں۔'
+                : 'Device biometrics are unavailable in this browser. Verify using your WAQAS CHAT App PIN.'}
           </p>
 
           {stepError && (
@@ -359,11 +529,22 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
               className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center justify-center gap-2"
             >
               <Fingerprint className="w-4 h-4" />
-              <span>{verifyingAuth ? 'Waiting for OS Biometrics...' : 'Authenticate with Biometrics'}</span>
+              <span>
+                {verifyingAuth
+                  ? isUr
+                    ? 'بایومیٹرک کا انتظار...'
+                    : 'Waiting for OS Biometrics...'
+                  : isUr
+                    ? 'بایومیٹرک سے تصدیق کریں'
+                    : 'Authenticate with Biometrics'}
+              </span>
             </button>
           )}
 
-          <form onSubmit={handleVerifyPinFallback} className="flex gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+          <form
+            onSubmit={handleVerifyPinFallback}
+            className="flex gap-2 pt-2 border-t border-slate-200 dark:border-slate-800"
+          >
             <div className="relative flex-1">
               <KeyRound className="w-4 h-4 text-slate-400 absolute top-2.5 left-3" />
               <input
@@ -372,7 +553,15 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
                 maxLength={6}
                 value={pinInput}
                 onChange={(e) => setPinInput(e.target.value.replace(/[^0-9]/g, ''))}
-                placeholder={privateInfo?.pinHash ? 'Enter 4-6 digit App PIN' : 'Set App PIN in Security tab'}
+                placeholder={
+                  privateInfo?.pinHash
+                    ? isUr
+                      ? '4-6 ہندسوں کا App PIN'
+                      : 'Enter 4-6 digit App PIN'
+                    : isUr
+                      ? 'پہلے Security میں App PIN سیٹ کریں'
+                      : 'Set App PIN in Security tab'
+                }
                 className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111B21] text-xs"
               />
             </div>
@@ -381,19 +570,19 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
               disabled={verifyingAuth || !privateInfo?.pinHash}
               className="px-4 py-2 rounded-xl border border-emerald-600 text-emerald-700 dark:text-emerald-400 text-xs font-semibold disabled:opacity-50"
             >
-              Verify PIN
+              {isUr ? 'تصدیق' : 'Verify PIN'}
             </button>
           </form>
         </div>
       )}
 
-      {/* Step 2: QR Scanner */}
+      {/* Step 2: QR Scanner + 8-Char Pairing Code */}
       {linkStep === 'scan' && (
         <div className="p-4 rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-[#0B141A] space-y-4">
           <div className="flex items-center justify-between">
             <p className="text-sm font-bold flex items-center gap-2">
               <Camera className="w-4 h-4 text-emerald-600" />
-              Scan QR Code on New Device
+              {isUr ? 'نئی ڈیوائس پر QR اسکین کریں' : 'Scan QR Code on New Device'}
             </p>
             <button
               type="button"
@@ -408,7 +597,7 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
           </div>
 
           {stepError && (
-            <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-300">
+            <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-300 leading-relaxed">
               {stepError}
             </div>
           )}
@@ -420,9 +609,9 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
               <button
                 type="button"
                 onClick={stopCamera}
-                className="mt-2 w-full py-2 bg-slate-800 text-white text-xs font-medium"
+                className="w-full py-2.5 bg-slate-800 text-white text-xs font-medium"
               >
-                Stop Camera
+                {isUr ? 'کیمرا بند کریں' : 'Stop Camera'}
               </button>
             </div>
           ) : (
@@ -433,11 +622,11 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
                 className="py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5"
               >
                 <Camera className="w-4 h-4" />
-                <span>Open QR Camera</span>
+                <span>{isUr ? 'QR کیمرا کھولیں' : 'Open QR Camera'}</span>
               </button>
               <label className="py-2.5 px-3 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-white dark:hover:bg-slate-800 text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer">
                 <Upload className="w-4 h-4 text-emerald-600" />
-                <span>Upload QR Screenshot</span>
+                <span>{isUr ? 'QR اسکرین شاٹ اپ لوڈ' : 'Upload QR Screenshot'}</span>
                 <input
                   type="file"
                   accept="image/*"
@@ -448,22 +637,36 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
             </div>
           )}
 
-          <div className="flex gap-2">
-            <input
-              type="text"
-              value={scannedRawCode}
-              onChange={(e) => setScannedRawCode(e.target.value)}
-              placeholder='Or paste pairing JSON payload from new device...'
-              className="flex-1 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111B21] text-xs font-mono"
-            />
-            <button
-              type="button"
-              onClick={() => parseAndInspectQrString(scannedRawCode)}
-              disabled={!scannedRawCode.trim()}
-              className="px-3.5 py-2 rounded-xl bg-emerald-600 text-white text-xs font-semibold disabled:opacity-50"
-            >
-              Inspect
-            </button>
+          <div className="space-y-1.5">
+            <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+              {isUr
+                ? 'یا نئی ڈیوائس کا 8 ہندسوں کا عارضی کوڈ (جیسے K7M9-P2QX) درج کریں:'
+                : 'Or enter the 8-character temporary pairing code (e.g. K7M9-P2QX):'}
+            </label>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={scannedRawCode}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (val.trim().startsWith('{')) {
+                    setScannedRawCode(val);
+                  } else {
+                    setScannedRawCode(formatPairingCodeDisplay(val));
+                  }
+                }}
+                placeholder="ABCD-EFGH"
+                className="flex-1 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111B21] text-xs font-mono tracking-wider"
+              />
+              <button
+                type="button"
+                onClick={() => void parseAndInspectQrString(scannedRawCode)}
+                disabled={inspectingCode || !scannedRawCode.trim()}
+                className="px-3.5 py-2 rounded-xl bg-emerald-600 text-white text-xs font-semibold disabled:opacity-50"
+              >
+                {inspectingCode ? '...' : isUr ? 'جانچیں' : 'Verify'}
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -473,17 +676,23 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
         <div className="p-4 rounded-2xl border border-amber-200 dark:border-amber-900 bg-amber-50/50 dark:bg-amber-950/20 space-y-4">
           <div className="flex items-start gap-3">
             <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
-            <div className="space-y-1">
-              <p className="text-sm font-bold">Approve Device Linking?</p>
+            <div className="space-y-1 flex-1 min-w-0">
+              <p className="text-sm font-bold">
+                {isUr ? 'کیا اس ڈیوائس کو لنک کرنے کی اجازت دیں؟' : 'Approve Device Linking?'}
+              </p>
               <p className="text-xs text-slate-600 dark:text-slate-300">
-                Verify this is your device before granting access to your chats and contacts:
+                {isUr
+                  ? 'تصدیق کریں کہ یہ آپ کی اپنی ڈیوائس ہے:'
+                  : 'Verify this is your device before granting access to your chats and contacts:'}
               </p>
               <div className="p-3 rounded-xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-800 text-xs space-y-1 mt-2">
                 <p>
-                  <strong>Device Name:</strong> {inspectedTarget.deviceName}
+                  <strong>{isUr ? 'ڈیوائس کا نام:' : 'Device Name:'}</strong>{' '}
+                  {inspectedTarget.deviceName}
                 </p>
                 <p>
-                  <strong>Platform / Type:</strong> {inspectedTarget.osType} · {inspectedTarget.browserName}
+                  <strong>{isUr ? 'سسٹم / براؤزر:' : 'Platform / Browser:'}</strong>{' '}
+                  {inspectedTarget.browserName}
                 </p>
               </div>
             </div>
@@ -503,7 +712,15 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
               className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5"
             >
               <CheckCircle2 className="w-4 h-4" />
-              <span>{approving ? 'Approving...' : 'Approve & Link Device'}</span>
+              <span>
+                {approving
+                  ? isUr
+                    ? 'منظوری ہو رہی ہے...'
+                    : 'Approving...'
+                  : isUr
+                    ? 'منظور اور لنک کریں'
+                    : 'Approve & Link Device'}
+              </span>
             </button>
             <button
               type="button"
@@ -511,63 +728,107 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
               onClick={() => handleDecision('reject')}
               className="px-4 py-2.5 rounded-xl border border-rose-200 dark:border-rose-800 text-rose-600 text-xs font-semibold"
             >
-              Reject
+              {isUr ? 'مسترد' : 'Reject'}
             </button>
           </div>
         </div>
       )}
 
-      {/* Active Devices List */}
+      {/* Active & Revoked Devices List */}
       <div className="divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden">
         {devices.length === 0 ? (
           <p className="p-4 text-xs text-slate-500">
-            No registered device records yet. Refresh or sign in again to register this device.
+            {isUr
+              ? 'ابھی کوئی منسلک ڈیوائس ریکارڈ نہیں ہے۔'
+              : 'No registered device records yet. Refresh or sign in again to register this device.'}
           </p>
         ) : (
           devices.map((dev) => {
             const isThisDevice = dev.deviceId === currentDeviceId;
+            const isRevoked = dev.status === 'revoked';
+            const isOnline = !isRevoked && (isThisDevice || onlineIds.has(dev.deviceId));
             return (
               <div
                 key={dev.deviceId}
-                className="p-3.5 flex items-center justify-between gap-3 bg-white dark:bg-[#111B21]"
+                className="p-3.5 flex flex-wrap items-center justify-between gap-3 bg-white dark:bg-[#111B21]"
               >
                 <div className="flex items-center gap-3 min-w-0">
-                  <div className="w-10 h-10 rounded-xl bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 flex items-center justify-center shrink-0">
+                  <div
+                    className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                      isRevoked
+                        ? 'bg-rose-50 dark:bg-rose-950/40 text-rose-500'
+                        : 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                    }`}
+                  >
                     {dev.osType === 'Web' ? (
                       <Laptop className="w-5 h-5" />
                     ) : (
                       <Smartphone className="w-5 h-5" />
                     )}
                   </div>
-                  <div className="min-w-0">
+                  <div className="min-w-0 space-y-0.5">
                     <div className="flex items-center gap-2 flex-wrap">
                       <p className="text-xs font-bold truncate">{dev.deviceName}</p>
-                      <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-medium">
-                        {dev.osType}
+                      <span className="text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                        {dev.browserName || dev.osType}
                       </span>
                       {isThisDevice && (
                         <span className="px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 text-[10px] font-semibold">
-                          This device
+                          {isUr ? 'یہ ڈیوائس' : 'This device'}
                         </span>
                       )}
                     </div>
-                    <p className="text-[11px] text-slate-500 truncate">
-                      {dev.status === 'active' ? 'Active' : 'Revoked'} · Last active:{' '}
-                      {formatDeviceTimestamp(dev.lastActiveAt)} · Linked:{' '}
-                      {formatDeviceTimestamp(dev.linkedAt)}
+                    <p className="text-[11px] flex items-center gap-1.5 flex-wrap text-slate-500">
+                      {isRevoked ? (
+                        <span className="text-rose-600 dark:text-rose-400 font-semibold">
+                          {isUr ? 'منقطع / لاگ آؤٹ' : 'Revoked / Logged out'}
+                        </span>
+                      ) : isOnline ? (
+                        <span className="text-emerald-600 dark:text-emerald-400 font-semibold inline-flex items-center gap-1">
+                          <Wifi className="w-3 h-3" />
+                          {isUr ? 'آن لائن' : 'Connected'}
+                        </span>
+                      ) : (
+                        <span className="text-slate-500 inline-flex items-center gap-1">
+                          <WifiOff className="w-3 h-3" />
+                          {isUr ? 'آف لائن' : 'Offline'}
+                        </span>
+                      )}
+                      <span>·</span>
+                      <span>
+                        {isUr ? 'آخری فعال:' : 'Last active:'}{' '}
+                        {formatDeviceTimestamp(dev.lastActiveAt)}
+                      </span>
+                      <span>·</span>
+                      <span>
+                        {isUr ? 'لنک کی تاریخ:' : 'Linked:'} {formatDeviceTimestamp(dev.linkedAt)}
+                      </span>
                     </p>
                   </div>
                 </div>
 
                 {!isThisDevice && (
-                  <button
-                    type="button"
-                    onClick={() => handleRevokeDevice(dev)}
-                    className="px-3 py-1.5 rounded-xl border border-rose-200 dark:border-rose-900 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-xs font-medium flex items-center gap-1 shrink-0"
-                  >
-                    <LogOut className="w-3.5 h-3.5" />
-                    <span>Remove</span>
-                  </button>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {!isRevoked ? (
+                      <button
+                        type="button"
+                        onClick={() => handleUnlinkDevice(dev)}
+                        className="px-3 py-1.5 rounded-xl border border-rose-200 dark:border-rose-900 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-xs font-medium flex items-center gap-1"
+                      >
+                        <LogOut className="w-3.5 h-3.5" />
+                        <span>{isUr ? 'ان لنک / لاگ آؤٹ' : 'Log Out'}</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveRevokedEntry(dev)}
+                        className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-medium flex items-center gap-1"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>{isUr ? 'فہرست سے ہٹائیں' : 'Remove'}</span>
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
             );
@@ -578,12 +839,12 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
       <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#0B141A] border border-slate-200 dark:border-slate-800 text-[11px] text-slate-500 space-y-1">
         <p className="font-semibold flex items-center gap-1.5 text-slate-700 dark:text-slate-300">
           <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
-          Multi-Device Security & Platform Notes
+          {isUr ? 'ملٹی ڈیوائس سیکیورٹی' : 'Multi-Device Security'}
         </p>
         <p>
-          QR codes expire after 2 minutes, are strictly single-use, and never contain passwords,
-          tokens, or private keys. Fingerprint/Face unlock uses standard WebAuthn biometrics and is
-          never stored in Firebase.
+          {isUr
+            ? 'ہر QR کوڈ اور عارضی کوڈ ٹھیک 120 سیکنڈ بعد خودکار ختم ہو جاتا ہے، صرف ایک بار استعمال ہوتا ہے، اور سرور پر SHA-256 ہیش کی صورت میں محفوظ رہتا ہے۔ کسی ڈیوائس کو ان لنک کرنے پر اس کا سیشن فوراً ختم ہو جاتا ہے۔'
+            : 'QR codes and 8-character pairing codes expire after exactly 120 seconds, are strictly single-use, and are stored as SHA-256 hashes server-side. Unlinking a device immediately kicks live sessions and blocks offline devices on reconnect.'}
         </p>
       </div>
     </div>

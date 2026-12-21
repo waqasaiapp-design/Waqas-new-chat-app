@@ -95,7 +95,7 @@ export function readWhatsAppEnv(env: NodeJS.ProcessEnv = process.env): WhatsAppE
     accessToken: (env.WHATSAPP_ACCESS_TOKEN || '').trim(),
     phoneNumberId: (env.WHATSAPP_PHONE_NUMBER_ID || '').trim(),
     businessAccountId: (env.WHATSAPP_BUSINESS_ACCOUNT_ID || '').trim(),
-    verifyToken: (env.WHATSAPP_VERIFY_TOKEN || '').trim(),
+    verifyToken: (env.WHATSAPP_VERIFY_TOKEN || env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || '').trim(),
     appSecret: (env.WHATSAPP_APP_SECRET || '').trim(),
     gatewayNumber: normalizedGateway?.valid ? normalizedGateway.digits : '',
     apiVersion,
@@ -1226,11 +1226,38 @@ export class WhatsAppBridgeService {
       };
 
       if (!resp.ok) {
+        const errMsg = (
+          body.error?.message || `Meta Graph API rejected the message (HTTP ${resp.status}).`
+        ).slice(0, 240);
+        const failedMsg: WhatsAppMessage = {
+          id: `failed-${crypto.randomUUID()}`,
+          waId: phone.digits,
+          ownerUid: params.senderUid,
+          direction: 'outgoing',
+          type: 'text',
+          text,
+          timestampMs: Date.now(),
+          status: 'failed',
+          errorMessage: errMsg,
+        };
+        this.appendMessage(failedMsg);
+        this.upsertConversation({
+          waId: phone.digits,
+          ownerUid: conv?.ownerUid || params.senderUid,
+          routingSource: conv?.routingSource || 'contact',
+          displayName: params.displayName,
+          preview: text,
+          direction: 'outgoing',
+          timestampMs: failedMsg.timestampMs,
+          incrementUnread: false,
+        });
+        this.saveState();
         return {
           ok: false,
           statusCode: resp.status === 401 ? 502 : 400,
           code: 'meta_send_failed',
-          error: body.error?.message || `Meta Graph API rejected the message (HTTP ${resp.status}).`,
+          message: failedMsg,
+          error: errMsg,
         };
       }
 
@@ -1259,11 +1286,26 @@ export class WhatsAppBridgeService {
       this.saveState();
       return { ok: true, statusCode: 200, message: msg };
     } catch {
+      const errMsg = 'Unable to reach Meta WhatsApp Cloud API right now.';
+      const failedMsg: WhatsAppMessage = {
+        id: `failed-${crypto.randomUUID()}`,
+        waId: phone.digits,
+        ownerUid: params.senderUid,
+        direction: 'outgoing',
+        type: 'text',
+        text,
+        timestampMs: Date.now(),
+        status: 'failed',
+        errorMessage: errMsg,
+      };
+      this.appendMessage(failedMsg);
+      this.saveState();
       return {
         ok: false,
         statusCode: 502,
         code: 'network_error',
-        error: 'Unable to reach Meta WhatsApp Cloud API right now.',
+        message: failedMsg,
+        error: errMsg,
       };
     }
   }
@@ -1295,7 +1337,11 @@ export class WhatsAppBridgeService {
     }
 
     const existingConv = this.state.conversations[phone.digits];
-    if (existingConv?.ownerUid && existingConv.ownerUid !== params.senderUid) {
+    const linkedContact = this.state.linkedContactsByWaId[phone.digits];
+    if (
+      (existingConv?.ownerUid && existingConv.ownerUid !== params.senderUid) ||
+      (linkedContact?.ownerUid && linkedContact.ownerUid !== params.senderUid)
+    ) {
       return {
         ok: false,
         statusCode: 403,
@@ -1349,11 +1395,41 @@ export class WhatsAppBridgeService {
       };
 
       if (!resp.ok) {
+        const errMsg = (
+          body.error?.message || `Meta rejected the template message (HTTP ${resp.status}).`
+        ).slice(0, 240);
+        const preview = `Template: ${tpl.name}${cleanParams.length ? ` (${cleanParams.join(', ')})` : ''}`;
+        const failedMsg: WhatsAppMessage = {
+          id: `failed-${crypto.randomUUID()}`,
+          waId: phone.digits,
+          ownerUid: params.senderUid,
+          direction: 'outgoing',
+          type: 'template',
+          text: preview,
+          templateName: tpl.name,
+          templateLanguage: tpl.language,
+          timestampMs: Date.now(),
+          status: 'failed',
+          errorMessage: errMsg,
+        };
+        this.appendMessage(failedMsg);
+        this.upsertConversation({
+          waId: phone.digits,
+          ownerUid: params.senderUid,
+          routingSource: existingConv?.routingSource || 'contact',
+          displayName: params.displayName,
+          preview,
+          direction: 'outgoing',
+          timestampMs: failedMsg.timestampMs,
+          incrementUnread: false,
+        });
+        this.saveState();
         return {
           ok: false,
           statusCode: resp.status === 401 ? 502 : 400,
           code: 'meta_template_failed',
-          error: body.error?.message || `Meta rejected the template message (HTTP ${resp.status}).`,
+          message: failedMsg,
+          error: errMsg,
         };
       }
 
@@ -1385,11 +1461,29 @@ export class WhatsAppBridgeService {
       this.saveState();
       return { ok: true, statusCode: 200, message: msg };
     } catch {
+      const errMsg = 'Unable to reach Meta WhatsApp Cloud API right now.';
+      const preview = `Template: ${tpl.name}${cleanParams.length ? ` (${cleanParams.join(', ')})` : ''}`;
+      const failedMsg: WhatsAppMessage = {
+        id: `failed-${crypto.randomUUID()}`,
+        waId: phone.digits,
+        ownerUid: params.senderUid,
+        direction: 'outgoing',
+        type: 'template',
+        text: preview,
+        templateName: tpl.name,
+        templateLanguage: tpl.language,
+        timestampMs: Date.now(),
+        status: 'failed',
+        errorMessage: errMsg,
+      };
+      this.appendMessage(failedMsg);
+      this.saveState();
       return {
         ok: false,
         statusCode: 502,
         code: 'network_error',
-        error: 'Unable to reach Meta WhatsApp Cloud API right now.',
+        message: failedMsg,
+        error: errMsg,
       };
     }
   }
@@ -1441,7 +1535,14 @@ export class WhatsAppBridgeService {
       };
     }
 
-    const mime = (params.mimeType || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+    const rawMime = (params.mimeType || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+    const mimeAliases: Record<string, string> = {
+      'image/jpg': 'image/jpeg',
+      'audio/x-m4a': 'audio/mp4',
+      'audio/m4a': 'audio/mp4',
+      'audio/mp3': 'audio/mpeg',
+    };
+    const mime = mimeAliases[rawMime] || rawMime;
     const waType: 'image' | 'video' | 'audio' | 'document' = mime.startsWith('image/')
       ? 'image'
       : mime.startsWith('video/')
@@ -1507,11 +1608,33 @@ export class WhatsAppBridgeService {
         error?: { message?: string };
       };
       if (!sendResp.ok) {
+        const errMsg = (
+          sendBody.error?.message || `Failed to send WhatsApp media (HTTP ${sendResp.status}).`
+        ).slice(0, 240);
+        const label = (params.caption || '').trim().slice(0, 1024) || params.originalName || waType;
+        const failedMsg: WhatsAppMessage = {
+          id: `failed-${crypto.randomUUID()}`,
+          waId: phone.digits,
+          ownerUid: params.senderUid,
+          direction: 'outgoing',
+          type: waType,
+          text: label,
+          mediaId: uploadBody.id,
+          mediaMime: mime,
+          mediaName: params.originalName,
+          mediaCaption: caption || undefined,
+          timestampMs: Date.now(),
+          status: 'failed',
+          errorMessage: errMsg,
+        };
+        this.appendMessage(failedMsg);
+        this.saveState();
         return {
           ok: false,
           statusCode: 400,
           code: 'meta_send_failed',
-          error: sendBody.error?.message || `Failed to send WhatsApp media (HTTP ${sendResp.status}).`,
+          message: failedMsg,
+          error: errMsg,
         };
       }
 

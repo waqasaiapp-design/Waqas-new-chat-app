@@ -21,9 +21,11 @@
         "privacyOnline": { "type": "string", "enum": ["everyone", "contacts", "nobody"] },
         "privacyReadReceipts": { "type": "boolean" },
         "privacyStatus": { "type": "string", "enum": ["contacts", "everyone"] },
-        "statusPrivacyMode": { "type": "string", "enum": ["contacts", "except", "only", "everyone"] },
+        "statusPrivacyMode": { "type": "string", "enum": ["contacts", "except", "only", "close_friends", "everyone"] },
         "statusExcludedUids": { "type": "array" },
         "statusIncludedUids": { "type": "array" },
+        "statusCloseFriendsUids": { "type": "array" },
+        "statusAllowSharing": { "type": "boolean" },
         "allowEmailLookup": { "type": "boolean" },
         "allowPhoneLookup": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
@@ -246,14 +248,52 @@
         "mediaUrl": { "type": "string", "maxLength": 1000 },
         "caption": { "type": "string", "maxLength": 300 },
         "privacy": { "type": "string", "enum": ["contacts", "everyone"] },
-        "privacyMode": { "type": "string", "enum": ["contacts", "except", "only", "everyone"] },
+        "privacyMode": { "type": "string", "enum": ["contacts", "except", "only", "close_friends", "everyone"] },
         "excludedUids": { "type": "array" },
         "includedUids": { "type": "array" },
         "visibleTo": { "type": "array" },
+        "allowSharing": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "expiresAtMs": { "type": "number" }
       },
       "required": ["uid", "authorName", "authorPhoto", "type", "text", "bgColor", "mediaUrl", "caption", "privacy", "createdAt", "expiresAtMs"]
+    },
+    "FriendRequest": {
+      "title": "FriendRequest",
+      "description": "Two-way friend request with deterministic pair ID preventing duplicates.",
+      "type": "object",
+      "properties": {
+        "requestId": { "type": "string", "minLength": 1, "maxLength": 260, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fromUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "toUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "participantIds": { "type": "array" },
+        "status": { "type": "string", "enum": ["pending", "accepted", "rejected", "cancelled"] },
+        "senderName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "senderUsername": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "senderPhoto": { "type": "string", "maxLength": 1000 },
+        "recipientName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "recipientUsername": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "recipientPhoto": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["requestId", "fromUid", "toUid", "participantIds", "status", "senderName", "senderUsername", "senderPhoto", "recipientName", "recipientUsername", "recipientPhoto", "createdAt", "updatedAt"]
+    },
+    "Friend": {
+      "title": "Friend",
+      "description": "Accepted mutual friend record with Close Friends flag.",
+      "type": "object",
+      "properties": {
+        "friendUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "requestId": { "type": "string", "minLength": 1, "maxLength": 260, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "username": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "photoUrl": { "type": "string", "maxLength": 1000 },
+        "isCloseFriend": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["friendUid", "requestId", "displayName", "username", "photoUrl", "isCloseFriend", "createdAt", "updatedAt"]
     },
     "StatusViewer": {
       "title": "StatusViewer",
@@ -476,6 +516,52 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "optionIndexes", "createdAt"]
+    },
+    "AiConversation": {
+      "title": "AiConversation",
+      "description": "Private owner-only WAQAS AI conversation thread metadata.",
+      "type": "object",
+      "properties": {
+        "convId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "lastMessagePreview": { "type": "string", "maxLength": 300 },
+        "lastMessageAt": { "type": "string", "format": "date-time" },
+        "lastMessageAtMs": { "type": "number" },
+        "messageCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["convId", "uid", "title", "lastMessagePreview", "lastMessageAt", "lastMessageAtMs", "messageCount", "createdAt", "updatedAt"]
+    },
+    "AiMessage": {
+      "title": "AiMessage",
+      "description": "Private owner-only WAQAS AI message (text, image, video job, document, or audio).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "role": { "type": "string", "enum": ["user", "assistant"] },
+        "type": { "type": "string", "enum": ["text", "image", "video", "document", "audio"] },
+        "text": { "type": "string", "maxLength": 32000 },
+        "mediaFilename": { "type": "string", "maxLength": 160 },
+        "mediaUrl": { "type": "string", "maxLength": 1000 },
+        "mediaMime": { "type": "string", "maxLength": 120 },
+        "mediaName": { "type": "string", "maxLength": 255 },
+        "mediaSize": { "type": "number" },
+        "aspectRatio": { "type": "string", "maxLength": 16 },
+        "resolution": { "type": "string", "maxLength": 16 },
+        "duration": { "type": "string", "maxLength": 16 },
+        "style": { "type": "string", "maxLength": 40 },
+        "jobId": { "type": "string", "maxLength": 128 },
+        "jobStatus": { "type": "string", "enum": ["queued", "submitting", "processing", "completed", "failed", "cancelled"] },
+        "provider": { "type": "string", "maxLength": 80 },
+        "model": { "type": "string", "maxLength": 80 },
+        "error": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "createdAtMs": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "role", "type", "text", "createdAt", "createdAtMs", "updatedAt"]
     }
   },
   "firestore": {
@@ -506,6 +592,14 @@
     "/users/{userId}/contacts/{contactUid}": {
       "schema": { "$ref": "#/entities/ContactRecord" },
       "description": "Owner-only saved contacts and block status."
+    },
+    "/users/{userId}/friends/{friendUid}": {
+      "schema": { "$ref": "#/entities/Friend" },
+      "description": "Accepted mutual friends linked via accepted friendRequests, including Close Friends flag."
+    },
+    "/friendRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/FriendRequest" },
+      "description": "Two-way friend requests scoped strictly to sender and recipient."
     },
     "/users/{userId}/allowedViewers/{viewerUid}": {
       "schema": { "$ref": "#/entities/AllowedViewer" },
@@ -582,6 +676,14 @@
     "/channelInvites/{inviteCode}": {
       "schema": { "$ref": "#/entities/ChannelInvite" },
       "description": "Shareable channel invite link metadata."
+    },
+    "/users/{userId}/aiConversations/{convId}": {
+      "schema": { "$ref": "#/entities/AiConversation" },
+      "description": "Strict owner-only WAQAS AI conversation threads."
+    },
+    "/users/{userId}/aiConversations/{convId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/AiMessage" },
+      "description": "Strict owner-only WAQAS AI messages and video job references (no binaries stored)."
     }
   }
 }

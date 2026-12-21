@@ -14,6 +14,7 @@ import {
   Mic,
   Music,
   Paperclip,
+  Phone,
   QrCode,
   Radio,
   RefreshCw,
@@ -28,13 +29,15 @@ import {
   Trash2,
   UserPlus,
   Users,
+  Video,
   Wifi,
   WifiOff,
   X,
 } from 'lucide-react';
 import { t } from '../i18n/translations';
 import { ensureIdentityKeyPair } from '../lib/crypto';
-import { MAX_NEARBY_FILE_BYTES } from '../lib/nearbyProtocol';
+import { canTransportSupportLiveCalls, MAX_NEARBY_FILE_BYTES } from '../lib/nearbyProtocol';
+import { OfflineCallEngine } from '../lib/offlineCallEngine';
 import {
   appendNearbyHistory,
   clearNearbyHistory,
@@ -55,6 +58,8 @@ import {
 } from '../lib/nearbyTransport';
 import { Language, UserProfile } from '../types/chat';
 import {
+  NearbyCallSession,
+  NearbyCallType,
   NearbyConnectionRequest,
   NearbyGroup,
   NearbyHistoryEntry,
@@ -65,8 +70,10 @@ import {
   NearbySettings,
   NearbySubTab,
   NearbyTransferProgress,
+  NearbyTransportMethod,
   OfflinePairingInvite,
 } from '../types/nearby';
+import { OfflineCallOverlay } from './OfflineCallOverlay';
 import { OfflineQrPairingModal } from './OfflineQrPairingModal';
 
 interface NearbyChatPanelProps {
@@ -137,7 +144,14 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
   const [isRecordingVoice, setIsRecordingVoice] = useState(false);
   const [voiceSeconds, setVoiceSeconds] = useState(0);
 
+  // Offline P2P Audio & Video Call state
+  const [callSession, setCallSession] = useState<NearbyCallSession | null>(null);
+  const [localCallStream, setLocalCallStream] = useState<MediaStream | null>(null);
+  const [remoteCallStream, setRemoteCallStream] = useState<MediaStream | null>(null);
+
   const transportRef = useRef<NearbyTransportManager | null>(null);
+  const callEngineRef = useRef<OfflineCallEngine | null>(null);
+  const peersRef = useRef<NearbyPeer[]>([]);
   const mediaInputRef = useRef<HTMLInputElement | null>(null);
   const audioInputRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -146,11 +160,65 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
   const voiceTimerRef = useRef<number | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
 
+  useEffect(() => {
+    peersRef.current = peers;
+  }, [peers]);
+
   // Initialize local identity, IndexedDB data, capabilities, and P2P manager
   useEffect(() => {
     let active = true;
     const manager = new NearbyTransportManager();
     transportRef.current = manager;
+
+    const callEngine = new OfflineCallEngine({
+      sendSignal: (peerId, packet) => manager.sendCallSignal(peerId, packet),
+      setNativeSpeakerphone: (speaker) => manager.setNativeSpeakerphone(speaker),
+      resetNativeSpeakerphone: () => manager.resetNativeSpeakerphone(),
+      onSessionChanged: (session) => {
+        if (!active) return;
+        setCallSession(session);
+        if (session === null) {
+          listNearbyHistory()
+            .then((h) => {
+              if (active) setHistory(h);
+            })
+            .catch(() => {});
+        }
+      },
+      onLocalStreamChanged: (stream) => {
+        if (active) setLocalCallStream(stream);
+      },
+      onRemoteStreamChanged: (stream) => {
+        if (active) setRemoteCallStream(stream);
+      },
+      onError: (msg) => {
+        if (active) setBanner({ type: 'error', text: msg });
+      },
+    });
+    callEngineRef.current = callEngine;
+
+    const resolvePeerForCall = (
+      fromPeerId: string,
+      transport: NearbyTransportMethod
+    ): NearbyPeer => {
+      const existing = peersRef.current.find((p) => p.peerId === fromPeerId);
+      if (existing) return existing;
+      const now = Date.now();
+      return {
+        peerId: fromPeerId,
+        deviceName: 'Nearby Device',
+        username: 'nearby_peer',
+        displayName: 'Nearby Device',
+        platform: 'web',
+        transport,
+        transportStatusLabel: 'Connected locally',
+        approxRangeLabel: 'Direct P2P',
+        state: 'connected',
+        discoveredAt: now,
+        lastSeenAt: now,
+        blocked: false,
+      };
+    };
 
     (async () => {
       const [caps, loadedSettings, storedPeers, storedMsgs, storedGroups, storedHist, pubJwk] =
@@ -239,6 +307,11 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
           onCapabilitiesUpdated: (c) => {
             if (active) setCapabilities(c);
           },
+          onCallSignal: (fromPeerId, packet, transport) => {
+            if (!active) return;
+            const peer = resolvePeerForCall(fromPeerId, transport);
+            void callEngine.handleIncomingSignal(peer, packet, transport);
+          },
         },
       });
 
@@ -250,6 +323,8 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
       if (voiceTimerRef.current !== null) {
         window.clearInterval(voiceTimerRef.current);
       }
+      callEngine.dispose();
+      callEngineRef.current = null;
       manager.dispose();
     };
   }, [myProfile.uid]);
@@ -289,9 +364,33 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
         onInviteUpdated: setActiveInvite,
         onStatusBanner: setBanner,
         onCapabilitiesUpdated: setCapabilities,
+        onCallSignal: (fromPeerId, packet, transport) => {
+          const existing = peersRef.current.find((p) => p.peerId === fromPeerId);
+          const now = Date.now();
+          const peer: NearbyPeer = existing || {
+            peerId: fromPeerId,
+            deviceName: 'Nearby Device',
+            username: 'nearby_peer',
+            displayName: 'Nearby Device',
+            platform: 'web',
+            transport,
+            transportStatusLabel: 'Connected locally',
+            approxRangeLabel: 'Direct P2P',
+            state: 'connected',
+            discoveredAt: now,
+            lastSeenAt: now,
+            blocked: false,
+          };
+          void callEngineRef.current?.handleIncomingSignal(peer, packet, transport);
+        },
       },
     });
   }, [settings, myProfile.photoUrl]);
+
+  const handleStartOfflineCall = (peer: NearbyPeer, callType: NearbyCallType) => {
+    setBanner(null);
+    void callEngineRef.current?.startCall(peer, callType);
+  };
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -1102,16 +1201,52 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
 
                         <div className="flex items-center gap-2 shrink-0">
                           {peer.state === 'connected' ? (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setActiveConvId(`dm:${peer.peerId}`);
-                                setSubTab('conversations');
-                              }}
-                              className="min-h-[40px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
-                            >
-                              Open Chat
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleStartOfflineCall(peer, 'audio')}
+                                className={`min-h-[40px] min-w-[40px] rounded-xl border flex items-center justify-center ${
+                                  canTransportSupportLiveCalls(peer.transport)
+                                    ? 'border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40'
+                                    : 'border-slate-200 dark:border-slate-700 text-slate-400 opacity-70'
+                                }`}
+                                title={
+                                  canTransportSupportLiveCalls(peer.transport)
+                                    ? 'Offline Audio Call'
+                                    : 'Requires Wi-Fi Direct / Nearby Connections / Hotspot'
+                                }
+                                aria-label="Start offline audio call"
+                              >
+                                <Phone className="w-4 h-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleStartOfflineCall(peer, 'video')}
+                                className={`min-h-[40px] min-w-[40px] rounded-xl border flex items-center justify-center ${
+                                  canTransportSupportLiveCalls(peer.transport)
+                                    ? 'border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40'
+                                    : 'border-slate-200 dark:border-slate-700 text-slate-400 opacity-70'
+                                }`}
+                                title={
+                                  canTransportSupportLiveCalls(peer.transport)
+                                    ? 'Offline Video Call'
+                                    : 'Requires Wi-Fi Direct / Nearby Connections / Hotspot'
+                                }
+                                aria-label="Start offline video call"
+                              >
+                                <Video className="w-4 h-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setActiveConvId(`dm:${peer.peerId}`);
+                                  setSubTab('conversations');
+                                }}
+                                className="min-h-[40px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
+                              >
+                                Open Chat
+                              </button>
+                            </>
                           ) : (
                             <button
                               type="button"
@@ -1195,6 +1330,44 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                       </div>
 
                       <div className="flex items-center gap-2 flex-wrap">
+                        {peer.state === 'connected' && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => handleStartOfflineCall(peer, 'audio')}
+                              className={`min-h-[40px] px-3 py-2 rounded-xl border text-xs font-semibold flex items-center gap-1.5 ${
+                                canTransportSupportLiveCalls(peer.transport)
+                                  ? 'border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40'
+                                  : 'border-slate-200 dark:border-slate-700 text-slate-400 opacity-75'
+                              }`}
+                              title={
+                                canTransportSupportLiveCalls(peer.transport)
+                                  ? 'Offline Audio Call (No Internet)'
+                                  : 'Requires Wi-Fi Direct / Nearby Connections / Hotspot'
+                              }
+                            >
+                              <Phone className="w-3.5 h-3.5" />
+                              <span>Audio Call</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleStartOfflineCall(peer, 'video')}
+                              className={`min-h-[40px] px-3 py-2 rounded-xl border text-xs font-semibold flex items-center gap-1.5 ${
+                                canTransportSupportLiveCalls(peer.transport)
+                                  ? 'border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40'
+                                  : 'border-slate-200 dark:border-slate-700 text-slate-400 opacity-75'
+                              }`}
+                              title={
+                                canTransportSupportLiveCalls(peer.transport)
+                                  ? 'Offline Video Call (No Internet)'
+                                  : 'Requires Wi-Fi Direct / Nearby Connections / Hotspot'
+                              }
+                            >
+                              <Video className="w-3.5 h-3.5" />
+                              <span>Video Call</span>
+                            </button>
+                          </>
+                        )}
                         <button
                           type="button"
                           onClick={() => {
@@ -1328,15 +1501,51 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                   <div className="flex items-center gap-1.5 shrink-0">
                     {activeConversation.kind === 'dm' &&
                       (activeConversation.peer.state === 'connected' ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            transportRef.current?.disconnectPeer(activeConversation.peer.peerId)
-                          }
-                          className="min-h-[36px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium"
-                        >
-                          {t(language, 'disconnect')}
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => handleStartOfflineCall(activeConversation.peer, 'audio')}
+                            className={`min-h-[36px] min-w-[36px] rounded-xl border flex items-center justify-center ${
+                              canTransportSupportLiveCalls(activeConversation.peer.transport)
+                                ? 'border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40'
+                                : 'border-slate-200 dark:border-slate-700 text-slate-400 opacity-70'
+                            }`}
+                            title={
+                              canTransportSupportLiveCalls(activeConversation.peer.transport)
+                                ? 'Offline Audio Call'
+                                : 'Requires Wi-Fi Direct / Nearby Connections / Hotspot'
+                            }
+                            aria-label="Start offline audio call"
+                          >
+                            <Phone className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleStartOfflineCall(activeConversation.peer, 'video')}
+                            className={`min-h-[36px] min-w-[36px] rounded-xl border flex items-center justify-center ${
+                              canTransportSupportLiveCalls(activeConversation.peer.transport)
+                                ? 'border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40'
+                                : 'border-slate-200 dark:border-slate-700 text-slate-400 opacity-70'
+                            }`}
+                            title={
+                              canTransportSupportLiveCalls(activeConversation.peer.transport)
+                                ? 'Offline Video Call'
+                                : 'Requires Wi-Fi Direct / Nearby Connections / Hotspot'
+                            }
+                            aria-label="Start offline video call"
+                          >
+                            <Video className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              transportRef.current?.disconnectPeer(activeConversation.peer.peerId)
+                            }
+                            className="min-h-[36px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium"
+                          >
+                            {t(language, 'disconnect')}
+                          </button>
+                        </>
                       ) : (
                         <button
                           type="button"
@@ -1848,7 +2057,16 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                         {item.deviceName} (@{item.username})
                       </p>
                       <p className="text-xs text-slate-500 truncate">
-                        {item.event} · {item.note}
+                        {item.event === 'call-audio'
+                          ? 'Offline Audio Call'
+                          : item.event === 'call-video'
+                            ? 'Offline Video Call'
+                            : item.event === 'call-missed'
+                              ? 'Missed Offline Call'
+                              : item.event === 'call-rejected'
+                                ? 'Declined Offline Call'
+                                : item.event}{' '}
+                        · {item.note}
                       </p>
                     </div>
                     <span className="text-xs text-slate-400 tabular-nums shrink-0">
@@ -2110,6 +2328,23 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
             </button>
           </form>
         </div>
+      )}
+
+      {/* Full-Screen Offline P2P Audio & Video Call Overlay */}
+      {callSession && (
+        <OfflineCallOverlay
+          session={callSession}
+          localStream={localCallStream}
+          remoteStream={remoteCallStream}
+          language={language}
+          onAccept={() => void callEngineRef.current?.acceptCall()}
+          onReject={() => void callEngineRef.current?.rejectCall()}
+          onEnd={() => void callEngineRef.current?.endCall()}
+          onToggleMute={() => callEngineRef.current?.toggleMute()}
+          onToggleVideo={() => callEngineRef.current?.toggleVideo()}
+          onSwitchCamera={() => void callEngineRef.current?.switchCamera()}
+          onToggleSpeaker={() => void callEngineRef.current?.toggleSpeaker()}
+        />
       )}
     </div>
   );

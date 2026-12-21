@@ -19,7 +19,7 @@ export function computeStatusAudience(input: AudienceInput): string[] {
   const blocked = new Set(input.blockedUids || []);
   const out = new Set<string>();
   const ok = (uid: string) => !!uid && uid !== input.ownerUid && !blocked.has(uid);
-  if (input.mode === 'only') {
+  if (input.mode === 'only' || input.mode === 'close_friends') {
     for (const uid of input.includedUids || []) if (ok(uid)) out.add(uid);
   } else {
     const excluded = new Set(input.mode === 'except' ? input.excludedUids || [] : []);

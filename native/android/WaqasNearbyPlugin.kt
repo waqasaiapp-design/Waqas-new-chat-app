@@ -6,6 +6,8 @@ import android.bluetooth.*
 import android.bluetooth.le.*
 import android.content.Context
 import android.content.pm.PackageManager
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
@@ -43,7 +45,9 @@ import java.util.concurrent.atomic.AtomicReference
         Permission(strings = [Manifest.permission.BLUETOOTH_CONNECT], alias = "btConnect"),
         Permission(strings = [Manifest.permission.BLUETOOTH_ADVERTISE], alias = "btAdvertise"),
         Permission(strings = [Manifest.permission.NEARBY_WIFI_DEVICES], alias = "nearbyWifi"),
-        Permission(strings = [Manifest.permission.ACCESS_FINE_LOCATION], alias = "location")
+        Permission(strings = [Manifest.permission.ACCESS_FINE_LOCATION], alias = "location"),
+        Permission(strings = [Manifest.permission.RECORD_AUDIO], alias = "audio"),
+        Permission(strings = [Manifest.permission.CAMERA], alias = "camera")
     ]
 )
 class WaqasNearbyPlugin : Plugin() {
@@ -76,6 +80,8 @@ class WaqasNearbyPlugin : Plugin() {
 
     private var nsdManager: NsdManager? = null
     private var wifiManager: WifiManager? = null
+    private var audioManager: AudioManager? = null
+    private var previousAudioMode: Int? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private val ioExecutor = Executors.newCachedThreadPool()
 
@@ -97,6 +103,7 @@ class WaqasNearbyPlugin : Plugin() {
         bluetoothAdapter = bluetoothManager?.adapter
         nsdManager = context.getSystemService(Context.NSD_SERVICE) as? NsdManager
         wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        audioManager = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     }
 
     @PluginMethod
@@ -575,6 +582,25 @@ class WaqasNearbyPlugin : Plugin() {
         call.resolve(JSObject().apply {
             put("bluetooth", checkBtPermissionState())
             put("nearbyWifi", checkWifiPermissionState())
+            put("audio", if (hasPerm(Manifest.permission.RECORD_AUDIO)) "granted" else "prompt")
+            put("camera", if (hasPerm(Manifest.permission.CAMERA)) "granted" else "prompt")
+        })
+    }
+
+    @PluginMethod
+    fun requestCallPermissions(call: PluginCall) {
+        val includeVideo = call.getBoolean("video") ?: false
+        val aliases = if (includeVideo) arrayOf("audio", "camera") else arrayOf("audio")
+        requestPermissionForAliases(aliases, call, "callPermissionsCallback")
+    }
+
+    @PermissionCallback
+    private fun callPermissionsCallback(call: PluginCall) {
+        val audioGranted = hasPerm(Manifest.permission.RECORD_AUDIO)
+        val cameraGranted = hasPerm(Manifest.permission.CAMERA)
+        call.resolve(JSObject().apply {
+            put("audio", if (audioGranted) "granted" else "denied")
+            put("camera", if (cameraGranted) "granted" else "denied")
         })
     }
 
@@ -740,7 +766,67 @@ class WaqasNearbyPlugin : Plugin() {
         sendConnectionRequest(call)
     }
 
+    @PluginMethod
+    fun setAudioRoute(call: PluginCall) {
+        val speaker = call.getBoolean("speaker") ?: true
+        val am = audioManager ?: run {
+            call.reject("AudioManager unavailable on this device.")
+            return
+        }
+        try {
+            if (previousAudioMode == null) {
+                previousAudioMode = am.mode
+            }
+            am.mode = AudioManager.MODE_IN_COMMUNICATION
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val targetType = if (speaker) {
+                    AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                } else {
+                    AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+                }
+                val device = am.availableCommunicationDevices.firstOrNull { it.type == targetType }
+                if (device != null) {
+                    val ok = am.setCommunicationDevice(device)
+                    call.resolve(JSObject().put("ok", ok).put("speaker", speaker))
+                    return
+                }
+                // Fallback if no matching communication device is reported
+                @Suppress("DEPRECATION")
+                am.isSpeakerphoneOn = speaker
+                call.resolve(JSObject().put("ok", true).put("speaker", speaker))
+            } else {
+                @Suppress("DEPRECATION")
+                am.isSpeakerphoneOn = speaker
+                call.resolve(JSObject().put("ok", true).put("speaker", speaker))
+            }
+        } catch (e: Exception) {
+            call.reject("Failed to switch audio route: ${e.localizedMessage}")
+        }
+    }
+
+    @PluginMethod
+    fun resetAudioRoute(call: PluginCall) {
+        resetAudioRouteInternal()
+        call.resolve(JSObject().put("ok", true))
+    }
+
+    private fun resetAudioRouteInternal() {
+        val am = audioManager ?: return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                am.clearCommunicationDevice()
+            } else {
+                @Suppress("DEPRECATION")
+                am.isSpeakerphoneOn = false
+            }
+            previousAudioMode?.let { am.mode = it }
+            previousAudioMode = null
+        } catch (_: Exception) {
+        }
+    }
+
     override fun handleOnDestroy() {
+        resetAudioRouteInternal()
         unregisterNsdInvitation()
         localServerRunning = false
         try { localServerSocket?.close() } catch (_: Exception) {}

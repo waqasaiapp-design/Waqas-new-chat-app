@@ -139,7 +139,7 @@ export const ContactsPanel: React.FC<ContactsPanelProps> = ({
         saveCachedPeerProfiles(list).catch(() => {});
       }
     } catch {
-      setSyncMessage('Could not reach the user directory right now. Check your connection.');
+      setSyncMessage('Could not perform exact identity lookup right now. Check your connection.');
     } finally {
       setSearching(false);
     }
@@ -158,7 +158,7 @@ export const ContactsPanel: React.FC<ContactsPanelProps> = ({
 
     if (!nav.contacts?.select) {
       setSyncMessage(
-        'Device Contact Picker API is only available in supported mobile browsers (e.g. Chrome on Android). Use the search bar above to discover users by username, phone, or permitted email.'
+        'Device Contact Picker API is only available in supported mobile browsers (e.g. Chrome on Android). Use Find Friends by Gmail or enter an exact phone number/email above.'
       );
       return;
     }
@@ -231,7 +231,7 @@ export const ContactsPanel: React.FC<ContactsPanelProps> = ({
         <div>
           <h2 className="font-display text-xl font-bold">{t(language, 'contacts')}</h2>
           <p className="text-xs text-slate-500">
-            Find registered WAQAS CHAT users by @username, mobile number, or permitted email
+            Search privately using an exact registered Gmail address or mobile number
           </p>
         </div>
         <button
@@ -258,7 +258,7 @@ export const ContactsPanel: React.FC<ContactsPanelProps> = ({
             type="text"
             value={queryText}
             onChange={(e) => setQueryText(e.target.value)}
-            placeholder="Search @username, +92300..., or email"
+            placeholder="Exact Gmail address or +92300..."
             className="w-full pl-10 pr-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111B21] text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
           />
         </div>

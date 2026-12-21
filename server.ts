@@ -37,7 +37,34 @@ import {
   downloadSocialVideoToTempFile,
   inspectSocialVideoSource,
 } from './server/socialVideoResolver';
+import {
+  inspectDownloaderUrl,
+  MAX_DOWNLOADER_VIDEO_BYTES,
+  openVerifiedDownloadStream,
+} from './server/videoDownloaderService';
+import { DevicePairingService } from './server/devicePairingService';
+import {
+  extractStatusFilenameFromUrl,
+  getShareAcrossAppsConfigStatus,
+  StatusPrivacyService,
+} from './server/statusPrivacyService';
 import { whatsappBridge } from './server/whatsappService';
+import {
+  sanitizeAiMimeType,
+  sniffAiBufferMime,
+  WaqasAiMediaStore,
+} from './server/waqasAiMediaStore';
+import {
+  AiHistoryTurn,
+  AiRequestMode,
+  mapUpstreamAiError,
+  WaqasAiService,
+} from './server/waqasAiService';
+import {
+  fetchYouTubeVideoById,
+  getYouTubeApiStatus,
+  searchYouTubeVideosOfficial,
+} from './server/youtubeService';
 
 dotenv.config();
 
@@ -138,6 +165,16 @@ function resolveMediaHmacSecret(): {
 const resolvedMediaKey = resolveMediaHmacSecret();
 const MEDIA_HMAC_SECRET = resolvedMediaKey.secret;
 const MEDIA_SIGNING_MODE = resolvedMediaKey.mode;
+const statusPrivacyService = new StatusPrivacyService(
+  MEDIA_HMAC_SECRET,
+  path.resolve(UPLOADS_DIR, '.status-privacy.json')
+);
+setInterval(() => {
+  statusPrivacyService.prune();
+}, 60 * 60 * 1000).unref();
+
+const waqasAiMediaStore = new WaqasAiMediaStore(ROOT_DIR, MEDIA_HMAC_SECRET);
+const waqasAiService = new WaqasAiService(ROOT_DIR, waqasAiMediaStore);
 
 const rawMaxMediaBytes = Number(process.env.MAX_MEDIA_UPLOAD_BYTES || '');
 const MAX_MEDIA_UPLOAD_BYTES =
@@ -378,28 +415,48 @@ async function requireFirebaseAuth(
 ): Promise<void> {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    res.status(401).json({ error: 'Authentication token required.' });
+    res.status(401).json({
+      code: 'token_missing',
+      error: 'Authentication token required. Please sign in to continue.',
+    });
     return;
   }
   const token = authHeader.slice('Bearer '.length).trim();
+  if (!token || token === 'undefined' || token === 'null' || token.split('.').length !== 3) {
+    res.status(401).json({
+      code: 'token_invalid',
+      error: 'Invalid authentication token format. Please sign in again.',
+    });
+    return;
+  }
   try {
     const decoded = await adminAuth.verifyIdToken(token);
     const isVerified =
       decoded.email_verified === true ||
       decoded.firebase?.sign_in_provider === 'phone';
     if (!isVerified) {
-      res.status(403).json({ error: 'Account identity verification required.' });
+      res.status(403).json({
+        code: 'email_unverified',
+        error: 'Account identity verification required.',
+      });
       return;
     }
     req.authUid = decoded.uid;
     req.authEmail = decoded.email;
     next();
   } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    const isExpired = code === 'auth/id-token-expired';
     console.warn(
       '[WAQAS AUTH] ID token verification failed:',
-      err instanceof Error ? err.message : 'unknown'
+      code || (err instanceof Error ? err.message : 'unknown')
     );
-    res.status(401).json({ error: 'Invalid or expired authentication token.' });
+    res.status(401).json({
+      code: isExpired ? 'token_expired' : 'token_invalid',
+      error: isExpired
+        ? 'Your authentication token has expired. Refreshing your session or signing in again is required.'
+        : 'Invalid or expired authentication token.',
+    });
   }
 }
 
@@ -630,24 +687,7 @@ function getHashedResetKey(ip: string, email: string): { key: string; hashPrefix
   return { key: `${ip}:${hash}`, hashPrefix: hash.slice(0, 12) };
 }
 
-interface DevicePairingSession {
-  pairId: string;
-  nonce: string;
-  deviceName: string;
-  osType: 'Android' | 'iPhone' | 'Web';
-  browserName: string;
-  status: 'pending' | 'approved' | 'rejected' | 'consumed';
-  createdAtMs: number;
-  expiresAtMs: number;
-  approvedUid?: string;
-  approvedDeviceId?: string;
-  approvedEmailHint?: string;
-  customToken?: string | null;
-  customTokenMode?: 'custom_token' | 'owner_reauth_required';
-}
-
-const DEVICE_PAIRING_TTL_MS = 120 * 1000; // 2-minute strict single-use expiry
-const devicePairingSessions = new Map<string, DevicePairingSession>();
+const devicePairingService = new DevicePairingService();
 // uid -> Map<deviceId, revokedAtMs>
 const revokedDevicesByUid = new Map<string, Map<string, number>>();
 // uid -> Set<fcmToken>
@@ -662,15 +702,6 @@ function isBlockedPair(uidA: string, uidB: string): boolean {
   return Boolean(
     blockedPeersByUid.get(uidA)?.has(uidB) || blockedPeersByUid.get(uidB)?.has(uidA)
   );
-}
-
-function pruneExpiredPairingSessions(): void {
-  const now = Date.now();
-  for (const [id, sess] of devicePairingSessions.entries()) {
-    if (sess.expiresAtMs + 60 * 1000 < now) {
-      devicePairingSessions.delete(id);
-    }
-  }
 }
 
 interface NearbyOfflineInviteRecord {
@@ -1126,6 +1157,20 @@ async function startServer(): Promise<void> {
           });
           return;
         }
+        if (purpose === 'status' && req.authUid) {
+          statusPrivacyService.createPlaceholderAsset({
+            filename,
+            ownerUid: req.authUid,
+            mediaMime: effectiveMime,
+          });
+          res.status(201).json({
+            mediaUrl: `/api/media/status/${encodeURIComponent(filename)}`,
+            mediaName: req.file.originalname.slice(0, 255),
+            mediaSize: req.file.size,
+            mediaMime: effectiveMime,
+          });
+          return;
+        }
         const sig = signMediaFilename(filename);
         const mediaUrl = `/api/media/${encodeURIComponent(filename)}?sig=${sig}`;
         res.status(201).json({
@@ -1408,6 +1453,20 @@ async function startServer(): Promise<void> {
           return;
         }
 
+        if (purpose === 'status' && req.authUid) {
+          statusPrivacyService.createPlaceholderAsset({
+            filename: finalFilename,
+            ownerUid: req.authUid,
+            mediaMime: meta.mimeType,
+          });
+          res.status(201).json({
+            mediaUrl: `/api/media/status/${encodeURIComponent(finalFilename)}`,
+            mediaName: meta.filename.slice(0, 255),
+            mediaSize: finalStat.size,
+            mediaMime: meta.mimeType,
+          });
+          return;
+        }
         const sig = signMediaFilename(finalFilename);
         const mediaUrl = `/api/media/${encodeURIComponent(finalFilename)}?sig=${sig}`;
         res.status(201).json({
@@ -1449,6 +1508,752 @@ async function startServer(): Promise<void> {
       logCloudinaryError('delete status asset', err);
       res.status(502).json({ error: describeCloudinaryError(err) });
     }
+  });
+
+  // Register or sync audience permissions for a protected status media asset (owner only)
+  app.post('/api/status/media/register', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const mediaUrl = typeof req.body?.mediaUrl === 'string' ? req.body.mediaUrl.trim() : '';
+    const filename =
+      extractStatusFilenameFromUrl(mediaUrl) ||
+      (typeof req.body?.filename === 'string' ? path.basename(req.body.filename.trim()) : '');
+    if (!filename) {
+      res.status(400).json({ error: 'Valid protected status media filename or URL is required.' });
+      return;
+    }
+    const rawMode = String(req.body?.privacyMode || 'contacts');
+    const privacyMode = (
+      ['contacts', 'except', 'only', 'close_friends', 'everyone'].includes(rawMode)
+        ? rawMode
+        : 'contacts'
+    ) as 'contacts' | 'except' | 'only' | 'close_friends' | 'everyone';
+    const allowedUids = Array.isArray(req.body?.allowedUids)
+      ? req.body.allowedUids.filter((u: unknown): u is string => typeof u === 'string').slice(0, 500)
+      : [];
+    const blockedUids = Array.isArray(req.body?.blockedUids)
+      ? req.body.blockedUids.filter((u: unknown): u is string => typeof u === 'string').slice(0, 500)
+      : [];
+    const result = statusPrivacyService.registerStatusAsset({
+      filename,
+      ownerUid: req.authUid!,
+      statusId: typeof req.body?.statusId === 'string' ? req.body.statusId.slice(0, 128) : undefined,
+      mediaMime: typeof req.body?.mediaMime === 'string' ? req.body.mediaMime.slice(0, 120) : undefined,
+      expiresAtMs: typeof req.body?.expiresAtMs === 'number' ? req.body.expiresAtMs : undefined,
+      privacyMode,
+      allowedUids,
+      blockedUids,
+      allowSharing: req.body?.allowSharing !== false,
+    });
+    if (!result.ok) {
+      res.status(result.status || 400).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, filename: result.record?.filename });
+  });
+
+  // Issue a short-lived (2-min) viewer-bound token for protected status media
+  app.post('/api/status/media/token', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const mediaUrl = typeof req.body?.mediaUrl === 'string' ? req.body.mediaUrl.trim() : '';
+    const filename =
+      extractStatusFilenameFromUrl(mediaUrl) ||
+      (typeof req.body?.filename === 'string' ? path.basename(req.body.filename.trim()) : '');
+    if (!filename) {
+      res.status(400).json({ error: 'Protected status media URL required.' });
+      return;
+    }
+    const access = statusPrivacyService.canViewerAccess(filename, req.authUid!);
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.reason });
+      return;
+    }
+    const issued = statusPrivacyService.issueViewerToken(filename, req.authUid!);
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+    res.json({
+      ok: true,
+      url: `/api/media/status/${encodeURIComponent(filename)}?st=${encodeURIComponent(issued.token)}`,
+      expiresAtMs: issued.expiresAtMs,
+    });
+  });
+
+  // Backend enforcement gate for in-app status forwarding / resharing
+  app.post('/api/status/reshare', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const mediaUrl = typeof req.body?.mediaUrl === 'string' ? req.body.mediaUrl.trim() : '';
+    const allowSharingFlag = req.body?.allowSharing;
+    if (allowSharingFlag === false) {
+      res.status(403).json({
+        ok: false,
+        error: 'The author has disabled resharing and forwarding for this status.',
+      });
+      return;
+    }
+    const filename = extractStatusFilenameFromUrl(mediaUrl);
+    if (filename) {
+      const check = statusPrivacyService.canViewerReshare(filename, req.authUid!);
+      if (!check.ok) {
+        res.status(check.status).json({ ok: false, error: check.reason });
+        return;
+      }
+    }
+    res.json({ ok: true, allowed: true });
+  });
+
+  // Honest integration status for Share Across Apps (Facebook Story & Instagram Story)
+  app.get('/api/status/share-apps/status', requireFirebaseAuth, (_req: AuthenticatedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(getShareAcrossAppsConfigStatus());
+  });
+
+  // Protected status media endpoint (strictly enforces short-lived viewer token or Bearer ID token, never caches)
+  app.get('/api/media/status/:filename', async (req: Request, res: Response) => {
+    const filename = path.basename(String(req.params.filename || ''));
+    if (!filename || filename.startsWith('.') || !/^[a-zA-Z0-9._-]+$/.test(filename)) {
+      res.status(400).json({ error: 'Invalid status media filename.' });
+      return;
+    }
+
+    let authorizedUid: string | null = null;
+    const st = typeof req.query.st === 'string' ? req.query.st : '';
+    if (st) {
+      const verified = statusPrivacyService.verifyViewerToken(filename, st);
+      if (verified.ok && verified.viewerUid) {
+        authorizedUid = verified.viewerUid;
+      }
+    }
+
+    if (!authorizedUid) {
+      const authHeader = req.headers.authorization;
+      if (authHeader?.startsWith('Bearer ')) {
+        try {
+          const decoded = await adminAuth.verifyIdToken(authHeader.slice(7).trim());
+          const access = statusPrivacyService.canViewerAccess(filename, decoded.uid);
+          if (access.ok) {
+            authorizedUid = decoded.uid;
+          } else {
+            res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+            res.status(access.status).json({ error: access.reason });
+            return;
+          }
+        } catch {
+          authorizedUid = null;
+        }
+      }
+    }
+
+    if (!authorizedUid) {
+      res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+      res.status(403).json({ error: 'Unauthorized status media access. Valid viewer token required.' });
+      return;
+    }
+
+    const resolvedPath = path.resolve(UPLOADS_DIR, filename);
+    if (!resolvedPath.startsWith(UPLOADS_DIR + path.sep)) {
+      res.status(403).json({ error: 'Forbidden file path.' });
+      return;
+    }
+    if (!fs.existsSync(resolvedPath)) {
+      res.status(404).json({ error: 'Status media file not found.' });
+      return;
+    }
+
+    const inferredMime = inferMediaMimeByExtension(filename);
+    if (inferredMime) {
+      res.setHeader('Content-Type', inferredMime);
+    }
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Content-Disposition', 'inline');
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.sendFile(resolvedPath);
+  });
+
+  app.delete('/api/media/status/:filename', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const filename = path.basename(String(req.params.filename || ''));
+    if (!filename || filename.startsWith('.') || !/^[a-zA-Z0-9._-]+$/.test(filename)) {
+      res.status(400).json({ error: 'Invalid filename.' });
+      return;
+    }
+    const existing = statusPrivacyService.getAsset(filename);
+    if (existing && existing.ownerUid !== req.authUid) {
+      res.status(403).json({ error: 'Only the status owner can delete this media.' });
+      return;
+    }
+    const resolvedPath = path.resolve(UPLOADS_DIR, filename);
+    if (!resolvedPath.startsWith(UPLOADS_DIR + path.sep)) {
+      res.status(403).json({ error: 'Forbidden file path.' });
+      return;
+    }
+    safeUnlink(resolvedPath);
+    res.json({ ok: true });
+  });
+
+  // =========================================================================
+  // WAQAS AI AGENT — Authenticated, Private, Multi-Provider Backend Routes
+  // =========================================================================
+  const aiRateLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 40,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Too many WAQAS AI requests. Please wait a moment.' },
+  });
+
+  const aiMediaUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 20 * 1024 * 1024 },
+  });
+
+  app.get('/api/ai/config', requireFirebaseAuth, (_req: AuthenticatedRequest, res: Response) => {
+    const cfg = waqasAiService.getConfig();
+    res.json({
+      geminiConfigured: cfg.geminiConfigured,
+      models: {
+        text: cfg.textModel,
+        image: cfg.imageModel,
+        highQualityImage: cfg.highQualityImageModel,
+        video: cfg.videoModel,
+        transcribe: cfg.transcribeModel,
+        tts: cfg.ttsModel,
+      },
+      limits: {
+        text: cfg.dailyTextLimit,
+        image: cfg.dailyImageLimit,
+        video: cfg.dailyVideoLimit,
+      },
+      imageAspectRatios: ['1:1', '3:4', '4:3', '9:16', '16:9'],
+      videoAspectRatios: ['16:9', '9:16', '1:1'],
+      videoDurations: ['4s', '6s', '8s', '10s'],
+      videoResolutions: ['360p', '720p', '1080p'],
+    });
+  });
+
+  app.get('/api/ai/usage', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const uid = req.authUid!;
+    const includeAdmin = waqasAiService.isOwner(uid, req.authEmail);
+    res.json(waqasAiService.getUsageReport(uid, includeAdmin));
+  });
+
+  app.post(
+    '/api/ai/upload',
+    aiRateLimiter,
+    requireFirebaseAuth,
+    aiMediaUpload.single('file'),
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUid!;
+      const file = req.file;
+      if (!file || !file.buffer || file.buffer.length === 0) {
+        res.status(400).json({ error: 'Please select a valid file to upload.' });
+        return;
+      }
+      const conversationId = String(req.body?.conversationId || 'default').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128) || 'default';
+      const sniffed = sniffAiBufferMime(file.buffer, file.mimetype || '');
+      if (!sniffed) {
+        res.status(400).json({
+          error: 'Unsupported or invalid file format. Allowed: images (JPG/PNG/WEBP/GIF), PDF, TXT/MD/CSV/JSON, and audio (MP3/WAV/OGG/WEBM/M4A).',
+        });
+        return;
+      }
+      try {
+        const record = waqasAiMediaStore.saveBuffer({
+          ownerUid: uid,
+          conversationId,
+          buffer: file.buffer,
+          mimeType: sniffed,
+          originalName: file.originalname || 'attachment',
+          source: 'uploaded',
+        });
+        const minted = waqasAiMediaStore.mintMediaToken(record.filename, uid);
+        res.json({
+          ok: true,
+          filename: record.filename,
+          kind: record.kind,
+          mimeType: record.mimeType,
+          originalName: record.originalName,
+          sizeBytes: record.sizeBytes,
+          mediaUrl: `/api/ai/media/${record.filename}`,
+          previewUrl: minted
+            ? `/api/ai/media/${record.filename}?token=${encodeURIComponent(minted.token)}`
+            : `/api/ai/media/${record.filename}`,
+        });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to store uploaded file.' });
+      }
+    }
+  );
+
+  app.post('/api/ai/chat/stream', aiRateLimiter, requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const uid = req.authUid!;
+    const body = (req.body || {}) as {
+      conversationId?: string;
+      messageId?: string;
+      prompt?: string;
+      mode?: AiRequestMode;
+      history?: AiHistoryTurn[];
+      attachments?: Array<{ filename: string; mimeType: string; name: string }>;
+      previousImageFilename?: string;
+      aspectRatio?: string;
+      style?: string;
+      highQuality?: boolean;
+      imageSize?: '1K' | '2K' | '4K';
+      videoDuration?: string;
+      videoResolution?: string;
+      idempotencyKey?: string;
+    };
+
+    const conversationId = String(body.conversationId || 'default').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128) || 'default';
+    const messageId = String(body.messageId || `ai_msg_${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+    const prompt = String(body.prompt || '').trim().slice(0, 12000);
+    const explicitMode: AiRequestMode =
+      body.mode === 'chat' || body.mode === 'image' || body.mode === 'video' ? body.mode : 'auto';
+    const attachments = Array.isArray(body.attachments) ? body.attachments.slice(0, 6) : [];
+    const history = Array.isArray(body.history) ? body.history.slice(-24) : [];
+
+    if (!prompt && attachments.length === 0) {
+      res.status(400).json({ error: 'Please type a message or attach a file.' });
+      return;
+    }
+
+    const uploadedImage = attachments.find((a) => sanitizeAiMimeType(a.mimeType || '').startsWith('image/'));
+    const previousImageFilename =
+      typeof body.previousImageFilename === 'string' && body.previousImageFilename.trim()
+        ? path.basename(body.previousImageFilename.trim())
+        : undefined;
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const sendEvent = (event: string, data: Record<string, unknown>) => {
+      if (res.writableEnded) return;
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+
+    const abortController = new AbortController();
+    req.on('close', () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+
+    try {
+      waqasAiService.ensureConfigured();
+      sendEvent('status', { phase: 'thinking', message: 'Thinking...' });
+
+      const intent = await waqasAiService.classifyIntent({
+        text: prompt,
+        explicitMode,
+        hasUploadedImage: Boolean(uploadedImage),
+        hasPreviousImage: Boolean(previousImageFilename),
+      });
+
+      if (intent === 'image_generate' || intent === 'image_edit') {
+        const quota = waqasAiService.checkQuota(uid, 'image');
+        if (!quota.allowed) {
+          sendEvent('error', { code: 'daily_limit', message: quota.reason });
+          res.end();
+          return;
+        }
+        const refFilename =
+          intent === 'image_edit'
+            ? uploadedImage?.filename || previousImageFilename
+            : undefined;
+        sendEvent('status', {
+          phase: 'generating_image',
+          intent,
+          message: refFilename ? 'Editing image...' : 'Generating image...',
+        });
+        try {
+          const generated = await waqasAiService.generateOrEditImage({
+            ownerUid: uid,
+            conversationId,
+            prompt: prompt || 'Enhance this image with balanced natural lighting and crisp clarity.',
+            referenceFilename: refFilename,
+            aspectRatio: body.aspectRatio,
+            style: body.style,
+            highQuality: body.highQuality,
+            imageSize: body.imageSize,
+          });
+          waqasAiService.recordUsage(uid, 'image', true);
+          const minted = waqasAiMediaStore.mintMediaToken(generated.record.filename, uid);
+          sendEvent('image', {
+            filename: generated.record.filename,
+            mediaUrl: `/api/ai/media/${generated.record.filename}`,
+            previewUrl: minted
+              ? `/api/ai/media/${generated.record.filename}?token=${encodeURIComponent(minted.token)}`
+              : `/api/ai/media/${generated.record.filename}`,
+            mimeType: generated.record.mimeType,
+            sizeBytes: generated.record.sizeBytes,
+            aspectRatio: generated.aspectRatio,
+            style: body.style || 'auto',
+            caption: generated.caption,
+            model: generated.model,
+            provider: 'google-gemini-image',
+            editedFrom: refFilename || null,
+          });
+          sendEvent('done', { intent, model: generated.model });
+        } catch (imgErr) {
+          waqasAiService.recordUsage(uid, 'image', false);
+          const mapped = mapUpstreamAiError(imgErr, 'image');
+          sendEvent('error', { code: mapped.code, message: mapped.message });
+        }
+        res.end();
+        return;
+      }
+
+      if (intent === 'video_generate') {
+        const quota = waqasAiService.checkQuota(uid, 'video');
+        if (!quota.allowed) {
+          sendEvent('error', { code: 'daily_limit', message: quota.reason });
+          res.end();
+          return;
+        }
+        const refFilename = uploadedImage?.filename || (explicitMode === 'video' ? previousImageFilename : undefined);
+        // Also support natural phrases like "animate this photo" / "is tasveer se video banao"
+        const animatePrev =
+          !refFilename &&
+          previousImageFilename &&
+          /\b(this photo|this picture|this image|animate it|is tasveer|is photo|اس تصویر|اس فوٹو|اسے)\b/i.test(prompt);
+        const finalRef = refFilename || (animatePrev ? previousImageFilename : undefined);
+
+        sendEvent('status', {
+          phase: 'generating_video',
+          intent: 'video_generate',
+          message: finalRef ? 'Submitting image-to-video job...' : 'Submitting video generation job...',
+        });
+        try {
+          const { job, duplicate } = waqasAiService.submitVideoJob({
+            ownerUid: uid,
+            conversationId,
+            messageId,
+            prompt: prompt || 'Animate this photograph with natural cinematic motion and realistic lighting.',
+            referenceFilename: finalRef,
+            aspectRatio: body.aspectRatio,
+            duration: body.videoDuration,
+            resolution: body.videoResolution,
+            idempotencyKey: body.idempotencyKey,
+          });
+          sendEvent('video_job', { job, duplicate });
+          sendEvent('done', { intent: 'video_generate', model: job.model, jobId: job.jobId });
+        } catch (vidErr) {
+          waqasAiService.recordUsage(uid, 'video', false);
+          const mapped = mapUpstreamAiError(vidErr, 'video');
+          sendEvent('error', { code: mapped.code, message: mapped.message });
+        }
+        res.end();
+        return;
+      }
+
+      // Default: intelligent streaming chat / multimodal / document analysis
+      const quota = waqasAiService.checkQuota(uid, 'text');
+      if (!quota.allowed) {
+        sendEvent('error', { code: 'daily_limit', message: quota.reason });
+        res.end();
+        return;
+      }
+
+      sendEvent('status', { phase: 'streaming', intent: 'chat', message: 'Thinking...' });
+      const result = await waqasAiService.streamChat({
+        ownerUid: uid,
+        history,
+        prompt,
+        attachments,
+        signal: abortController.signal,
+        onDelta: (delta) => sendEvent('delta', { text: delta }),
+      });
+      waqasAiService.recordUsage(uid, 'text', true);
+      sendEvent('done', {
+        intent: 'chat',
+        model: result.model,
+        fullText: result.fullText,
+        aborted: abortController.signal.aborted,
+      });
+      res.end();
+    } catch (err) {
+      if (abortController.signal.aborted) {
+        sendEvent('done', { aborted: true });
+        res.end();
+        return;
+      }
+      waqasAiService.recordUsage(uid, 'text', false);
+      const mapped = mapUpstreamAiError(err, 'text');
+      sendEvent('error', { code: mapped.code, message: mapped.message });
+      res.end();
+    }
+  });
+
+  app.post('/api/ai/image', aiRateLimiter, requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const uid = req.authUid!;
+    const quota = waqasAiService.checkQuota(uid, 'image');
+    if (!quota.allowed) {
+      res.status(429).json({ error: quota.reason, code: 'daily_limit' });
+      return;
+    }
+    const body = (req.body || {}) as {
+      conversationId?: string;
+      prompt?: string;
+      referenceFilename?: string;
+      aspectRatio?: string;
+      style?: string;
+      highQuality?: boolean;
+      imageSize?: '1K' | '2K' | '4K';
+    };
+    const prompt = String(body.prompt || '').trim().slice(0, 4000);
+    if (!prompt) {
+      res.status(400).json({ error: 'Please describe the image you want to generate or edit.' });
+      return;
+    }
+    const conversationId = String(body.conversationId || 'default').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128) || 'default';
+    try {
+      const generated = await waqasAiService.generateOrEditImage({
+        ownerUid: uid,
+        conversationId,
+        prompt,
+        referenceFilename: body.referenceFilename ? path.basename(String(body.referenceFilename)) : undefined,
+        aspectRatio: body.aspectRatio,
+        style: body.style,
+        highQuality: body.highQuality,
+        imageSize: body.imageSize,
+      });
+      waqasAiService.recordUsage(uid, 'image', true);
+      const minted = waqasAiMediaStore.mintMediaToken(generated.record.filename, uid);
+      res.json({
+        ok: true,
+        filename: generated.record.filename,
+        mediaUrl: `/api/ai/media/${generated.record.filename}`,
+        previewUrl: minted
+          ? `/api/ai/media/${generated.record.filename}?token=${encodeURIComponent(minted.token)}`
+          : `/api/ai/media/${generated.record.filename}`,
+        mimeType: generated.record.mimeType,
+        sizeBytes: generated.record.sizeBytes,
+        aspectRatio: generated.aspectRatio,
+        caption: generated.caption,
+        model: generated.model,
+        provider: 'google-gemini-image',
+      });
+    } catch (err) {
+      waqasAiService.recordUsage(uid, 'image', false);
+      const mapped = mapUpstreamAiError(err, 'image');
+      res.status(mapped.status).json({ error: mapped.message, code: mapped.code });
+    }
+  });
+
+  app.post('/api/ai/video', aiRateLimiter, requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const uid = req.authUid!;
+    const quota = waqasAiService.checkQuota(uid, 'video');
+    if (!quota.allowed) {
+      res.status(429).json({ error: quota.reason, code: 'daily_limit' });
+      return;
+    }
+    const body = (req.body || {}) as {
+      conversationId?: string;
+      messageId?: string;
+      prompt?: string;
+      referenceFilename?: string;
+      aspectRatio?: string;
+      duration?: string;
+      resolution?: string;
+      idempotencyKey?: string;
+    };
+    const prompt = String(body.prompt || '').trim().slice(0, 4000);
+    const refFilename = body.referenceFilename ? path.basename(String(body.referenceFilename)) : undefined;
+    if (!prompt && !refFilename) {
+      res.status(400).json({ error: 'Please describe the video scene or attach a photo to animate.' });
+      return;
+    }
+    const conversationId = String(body.conversationId || 'default').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128) || 'default';
+    const messageId = String(body.messageId || `ai_vid_${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+    try {
+      const { job, duplicate } = waqasAiService.submitVideoJob({
+        ownerUid: uid,
+        conversationId,
+        messageId,
+        prompt: prompt || 'Animate this photograph with natural cinematic motion and realistic lighting.',
+        referenceFilename: refFilename,
+        aspectRatio: body.aspectRatio,
+        duration: body.duration,
+        resolution: body.resolution,
+        idempotencyKey: body.idempotencyKey,
+      });
+      res.status(202).json({ ok: true, job, duplicate });
+    } catch (err) {
+      const mapped = mapUpstreamAiError(err, 'video');
+      res.status(mapped.status).json({ error: mapped.message, code: mapped.code });
+    }
+  });
+
+  app.get('/api/ai/video/jobs', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const jobs = waqasAiService.listOwnedVideoJobs(req.authUid!, 30);
+    res.json({ jobs });
+  });
+
+  app.get('/api/ai/video/jobs/:jobId', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const job = waqasAiService.getOwnedVideoJob(String(req.params.jobId || ''), req.authUid!);
+    if (!job) {
+      res.status(404).json({ error: 'Video generation job not found.' });
+      return;
+    }
+    let previewUrl: string | undefined;
+    if (job.status === 'completed' && job.mediaFilename) {
+      const minted = waqasAiMediaStore.mintMediaToken(job.mediaFilename, req.authUid!);
+      previewUrl = minted
+        ? `/api/ai/media/${job.mediaFilename}?token=${encodeURIComponent(minted.token)}`
+        : undefined;
+    }
+    res.json({ job, previewUrl });
+  });
+
+  app.post('/api/ai/video/jobs/:jobId/cancel', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const job = waqasAiService.cancelOwnedVideoJob(String(req.params.jobId || ''), req.authUid!);
+    if (!job) {
+      res.status(404).json({ error: 'Video generation job not found.' });
+      return;
+    }
+    res.json({ ok: true, job });
+  });
+
+  app.post(
+    '/api/ai/transcribe',
+    aiRateLimiter,
+    requireFirebaseAuth,
+    aiMediaUpload.single('audio'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      const file = req.file;
+      if (!file || !file.buffer || file.buffer.length === 0) {
+        res.status(400).json({ error: 'Audio recording is required for transcription.' });
+        return;
+      }
+      const sniffed = sniffAiBufferMime(file.buffer, file.mimetype || 'audio/webm');
+      if (!sniffed || (!sniffed.startsWith('audio/') && sniffed !== 'video/webm')) {
+        res.status(400).json({ error: 'Unsupported audio recording format.' });
+        return;
+      }
+      try {
+        const result = await waqasAiService.transcribeAudio({
+          buffer: file.buffer,
+          mimeType: sniffed === 'video/webm' ? 'audio/webm' : sniffed,
+        });
+        res.json({ ok: true, text: result.text, model: result.model });
+      } catch (err) {
+        const mapped = mapUpstreamAiError(err, 'audio');
+        res.status(mapped.status).json({ error: mapped.message, code: mapped.code });
+      }
+    }
+  );
+
+  app.post('/api/ai/tts', aiRateLimiter, requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const body = (req.body || {}) as { text?: string; language?: 'en' | 'ur'; voice?: string };
+    const text = String(body.text || '').trim();
+    if (!text) {
+      res.status(400).json({ error: 'Text is required for speech output.' });
+      return;
+    }
+    try {
+      const result = await waqasAiService.synthesizeSpeech({
+        text,
+        language: body.language === 'ur' ? 'ur' : 'en',
+        voice: typeof body.voice === 'string' ? body.voice : 'Kore',
+      });
+      res.setHeader('Content-Type', 'audio/wav');
+      res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.send(result.wavBuffer);
+    } catch (err) {
+      const mapped = mapUpstreamAiError(err, 'audio');
+      res.status(mapped.status).json({ error: mapped.message, code: mapped.code });
+    }
+  });
+
+  app.post('/api/ai/media/token', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const rawName = String(req.body?.filename || '').trim();
+    const filename = path.basename(rawName);
+    const minted = waqasAiMediaStore.mintMediaToken(filename, req.authUid!);
+    if (!minted) {
+      res.status(404).json({ error: 'AI media file not found or access denied.' });
+      return;
+    }
+    res.json({
+      url: `/api/ai/media/${filename}?token=${encodeURIComponent(minted.token)}`,
+      downloadUrl: `/api/ai/media/${filename}?token=${encodeURIComponent(minted.token)}&download=1`,
+      expiresAtMs: minted.expiresAtMs,
+    });
+  });
+
+  app.get('/api/ai/media/:filename', async (req: Request, res: Response) => {
+    const filename = path.basename(String(req.params.filename || ''));
+    const queryToken = typeof req.query.token === 'string' ? req.query.token : '';
+    let record = null;
+
+    if (queryToken) {
+      const check = waqasAiMediaStore.verifyMediaToken(filename, queryToken);
+      if (!check.ok || !check.record) {
+        res.status(403).json({ error: check.reason || 'Forbidden media access.' });
+        return;
+      }
+      record = check.record;
+    } else {
+      const authHeader = req.headers.authorization;
+      if (!authHeader || !authHeader.startsWith('Bearer ')) {
+        res.status(401).json({ error: 'Authentication or valid media token required.' });
+        return;
+      }
+      try {
+        const decoded = await adminAuth.verifyIdToken(authHeader.slice('Bearer '.length).trim());
+        record = waqasAiMediaStore.getOwnedRecord(filename, decoded.uid);
+        if (!record) {
+          res.status(403).json({ error: 'Access denied to this AI media file.' });
+          return;
+        }
+      } catch {
+        res.status(401).json({ error: 'Invalid or expired authentication token.' });
+        return;
+      }
+    }
+
+    const resolvedPath = waqasAiMediaStore.resolveSafePath(filename);
+    if (!resolvedPath || !fs.existsSync(resolvedPath)) {
+      res.status(404).json({ error: 'AI media file not found.' });
+      return;
+    }
+
+    const isDownload = req.query.download === '1';
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Type', record.mimeType);
+    res.setHeader('Accept-Ranges', 'bytes');
+    const safeDownloadName = record.originalName.replace(/["\r\n]/g, '_');
+    res.setHeader(
+      'Content-Disposition',
+      `${isDownload ? 'attachment' : 'inline'}; filename="${safeDownloadName}"`
+    );
+
+    const stat = fs.statSync(resolvedPath);
+    const range = req.headers.range;
+    if (range && !isDownload && record.mimeType.startsWith('video/')) {
+      const match = range.match(/bytes=(\d+)-(\d*)/);
+      if (match) {
+        const start = Number(match[1]);
+        const end = match[2] ? Math.min(Number(match[2]), stat.size - 1) : stat.size - 1;
+        if (start >= 0 && start <= end && start < stat.size) {
+          res.status(206);
+          res.setHeader('Content-Range', `bytes ${start}-${end}/${stat.size}`);
+          res.setHeader('Content-Length', String(end - start + 1));
+          fs.createReadStream(resolvedPath, { start, end }).pipe(res);
+          return;
+        }
+      }
+    }
+
+    res.setHeader('Content-Length', String(stat.size));
+    fs.createReadStream(resolvedPath).pipe(res);
+  });
+
+  app.delete('/api/ai/media/:filename', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const filename = path.basename(String(req.params.filename || ''));
+    const ok = waqasAiMediaStore.deleteOwned(filename, req.authUid!);
+    if (!ok) {
+      res.status(404).json({ error: 'AI media file not found or access denied.' });
+      return;
+    }
+    res.json({ ok: true });
   });
 
   // Secure profile photo serving with HMAC signature or authenticated Bearer verification
@@ -2020,6 +2825,316 @@ async function startServer(): Promise<void> {
     }
   );
 
+  // ---------------------------------------------------------------------------
+  // YOUTUBE PLAYBACK VIDEO (Official YouTube Data API v3 + oEmbed + IFrame API)
+  // Server-side YOUTUBE_API_KEY only. Zero scraping, zero bypassing ads/policies.
+  // ---------------------------------------------------------------------------
+  const youtubeApiLimiter = rateLimit({
+    windowMs: 10 * 60 * 1000,
+    max: 60,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+      ok: false,
+      code: 'rate_limited',
+      message: 'Too many YouTube requests. Please wait a few minutes and try again.',
+    },
+  });
+
+  app.get(
+    '/api/youtube/status',
+    requireFirebaseAuth,
+    youtubeApiLimiter,
+    (_req: AuthenticatedRequest, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(200).json({ ok: true, ...getYouTubeApiStatus() });
+    }
+  );
+
+  app.get(
+    '/api/youtube/search',
+    requireFirebaseAuth,
+    youtubeApiLimiter,
+    async (req: AuthenticatedRequest, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+      if (!q || q.length > 120) {
+        res.status(400).json({
+          ok: false,
+          code: 'invalid_query',
+          message: 'Please enter a valid search query (1 to 120 characters).',
+        });
+        return;
+      }
+      const pageToken =
+        typeof req.query.pageToken === 'string' ? req.query.pageToken.trim() : undefined;
+      const maxResults = req.query.maxResults ? Number(req.query.maxResults) : 12;
+      const languageHint = typeof req.query.lang === 'string' ? req.query.lang.trim() : undefined;
+
+      try {
+        const result = await searchYouTubeVideosOfficial({
+          query: q,
+          pageToken,
+          maxResults,
+          languageHint,
+        });
+        res.status(200).json({ ok: true, ...result });
+      } catch (err) {
+        const e = err as {
+          status?: number;
+          code?: string;
+          message?: string;
+          googleReason?: string;
+        };
+        const status =
+          typeof e.status === 'number' && e.status >= 400 && e.status < 600 ? e.status : 502;
+        console.warn(
+          '[WAQAS YOUTUBE] Search error:',
+          JSON.stringify({
+            status,
+            code: e.code || 'youtube_search_error',
+            googleReason: e.googleReason || null,
+            queryLen: q.length,
+          })
+        );
+        res.status(status).json({
+          ok: false,
+          code: e.code || 'youtube_search_error',
+          message: e.message || 'YouTube search could not be completed right now.',
+          ...(e.googleReason ? { reason: e.googleReason } : {}),
+        });
+      }
+    }
+  );
+
+  app.get(
+    '/api/youtube/video/:videoId',
+    requireFirebaseAuth,
+    youtubeApiLimiter,
+    async (req: AuthenticatedRequest, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const videoId = String(req.params.videoId || '').trim();
+      try {
+        const video = await fetchYouTubeVideoById(videoId);
+        res.status(200).json({ ok: true, video });
+      } catch (err) {
+        const e = err as {
+          status?: number;
+          code?: string;
+          message?: string;
+          googleReason?: string;
+        };
+        const status =
+          typeof e.status === 'number' && e.status >= 400 && e.status < 600 ? e.status : 502;
+        res.status(status).json({
+          ok: false,
+          code: e.code || 'youtube_video_error',
+          message: e.message || 'Could not load YouTube video details.',
+          ...(e.googleReason ? { reason: e.googleReason } : {}),
+        });
+      }
+    }
+  );
+
+  // ---------------------------------------------------------------------------
+  // ALL VIDEO DOWNLOADER (Separate Page — Zero Server / Firebase Storage)
+  // Authenticated, rate-limited, SSRF-protected, magic-byte-verified streaming.
+  // Never bypasses login, DRM, or platform restrictions.
+  // ---------------------------------------------------------------------------
+  const videoDownloaderLimiter = rateLimit({
+    windowMs: 10 * 60 * 1000,
+    max: 30,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+      ok: false,
+      downloadable: false,
+      formats: [],
+      code: 'rate_limited',
+      message: 'Too many download requests. Please wait a few minutes and try again.',
+    },
+  });
+
+  app.post(
+    '/api/downloader/inspect',
+    requireFirebaseAuth,
+    videoDownloaderLimiter,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUid;
+      if (!uid) {
+        res.status(401).json({
+          ok: false,
+          downloadable: false,
+          formats: [],
+          code: 'unauthorized',
+          message: 'Please sign in to use All Video Downloader.',
+        });
+        return;
+      }
+
+      const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+      if (!rawUrl || rawUrl.length > 2048) {
+        res.status(400).json({
+          ok: false,
+          downloadable: false,
+          formats: [],
+          code: 'invalid_url',
+          message: 'Please paste a valid public video link.',
+        });
+        return;
+      }
+
+      const ac = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) ac.abort();
+      };
+      res.on('close', onClose);
+
+      try {
+        const result = await inspectDownloaderUrl(rawUrl, uid, ac.signal);
+        if (!res.writableEnded) {
+          res.status(result.ok ? 200 : 400).json(result);
+        }
+      } catch {
+        if (!res.writableEnded) {
+          res.status(502).json({
+            ok: false,
+            downloadable: false,
+            formats: [],
+            code: 'network_error',
+            message: 'Could not retrieve video information right now.',
+          });
+        }
+      } finally {
+        res.off('close', onClose);
+      }
+    }
+  );
+
+  app.post(
+    '/api/downloader/download',
+    requireFirebaseAuth,
+    videoDownloaderLimiter,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUid;
+      if (!uid) {
+        res.status(401).json({
+          ok: false,
+          code: 'unauthorized',
+          message: 'Please sign in to download videos.',
+        });
+        return;
+      }
+
+      const formatId = typeof req.body?.formatId === 'string' ? req.body.formatId.trim() : '';
+      if (!/^[a-f0-9]{32}$/.test(formatId)) {
+        res.status(400).json({
+          ok: false,
+          code: 'invalid_format',
+          message: 'Invalid or missing video quality selection. Check the video link again.',
+        });
+        return;
+      }
+
+      const ac = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) ac.abort();
+      };
+      res.on('close', onClose);
+
+      try {
+        const opened = await openVerifiedDownloadStream({
+          formatId,
+          ownerUid: uid,
+          signal: ac.signal,
+        });
+        if (!opened.ok) {
+          if (!res.writableEnded && !res.headersSent) {
+            res.status(opened.httpStatus).json({
+              ok: false,
+              code: opened.code,
+              message: opened.message,
+            });
+          }
+          return;
+        }
+
+        const safeAsciiName = opened.filename.replace(/[^a-zA-Z0-9._-]/g, '_');
+        res.setHeader('Content-Type', opened.mimeType);
+        if (opened.sizeBytes && opened.sizeBytes > 0) {
+          res.setHeader('Content-Length', String(opened.sizeBytes));
+        }
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="${safeAsciiName}"; filename*=UTF-8''${encodeURIComponent(opened.filename)}`
+        );
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('X-Downloader-Filename', encodeURIComponent(opened.filename));
+        res.setHeader('X-Downloader-Mime', opened.mimeType);
+        res.setHeader('X-Downloader-Platform', opened.platform);
+        res.setHeader('X-Downloader-Quality', encodeURIComponent(opened.qualityLabel));
+        if (opened.sizeBytes && opened.sizeBytes > 0) {
+          res.setHeader('X-Downloader-Size', String(opened.sizeBytes));
+        }
+
+        let totalWritten = opened.headChunk.length;
+        res.write(opened.headChunk);
+
+        const upstream = opened.stream;
+        let ended = false;
+        const cleanupUpstream = () => {
+          if (!ended) {
+            ended = true;
+            upstream.destroy();
+          }
+        };
+
+        res.on('close', () => {
+          if (!res.writableEnded) cleanupUpstream();
+        });
+
+        upstream.on('data', (chunk: Buffer) => {
+          if (ended || res.writableEnded) return;
+          totalWritten += chunk.length;
+          if (totalWritten > MAX_DOWNLOADER_VIDEO_BYTES) {
+            cleanupUpstream();
+            res.destroy();
+            return;
+          }
+          if (!res.write(chunk)) {
+            upstream.pause();
+            res.once('drain', () => {
+              if (!ended) upstream.resume();
+            });
+          }
+        });
+
+        upstream.on('end', () => {
+          ended = true;
+          if (!res.writableEnded) res.end();
+        });
+
+        upstream.on('error', () => {
+          ended = true;
+          if (!res.writableEnded) res.destroy();
+        });
+
+        upstream.resume();
+      } catch {
+        if (!res.writableEnded && !res.headersSent) {
+          res.status(502).json({
+            ok: false,
+            code: 'network_error',
+            message: 'Could not stream the video file right now.',
+          });
+        }
+      } finally {
+        res.off('close', onClose);
+      }
+    }
+  );
+
   // --- Official WhatsApp ↔ WAQAS CHAT Cross-App Messaging Gateway ---
   const whatsappWebhookLimiter = rateLimit({
     windowMs: 60 * 1000,
@@ -2420,193 +3535,197 @@ async function startServer(): Promise<void> {
 
   const pairingCreateLimiter = rateLimit({
     windowMs: 5 * 60 * 1000,
-    max: 30,
+    max: 40,
     standardHeaders: true,
     legacyHeaders: false,
     message: { error: 'Too many device pairing QR requests. Please wait a few minutes.' },
   });
 
-  // New device requests a single-use short-lived QR pairing token (no secrets or user info)
+  const pairingVerifyLimiter = rateLimit({
+    windowMs: 5 * 60 * 1000,
+    max: 60,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Too many pairing verification attempts. Please wait a few minutes.' },
+  });
+
+  const pairingStatusLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 90,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Too many pairing status checks. Please slow down.' },
+  });
+
+  // New device requests a single-use 120-second QR pairing session (SHA-256 hashed server-side)
   app.post('/api/devices/pairing/create', pairingCreateLimiter, (req, res) => {
-    pruneExpiredPairingSessions();
-    const { deviceName, osType, browserName } = detectDeviceMeta(
-      req.headers['user-agent'] || '',
-      req.body?.osType,
-      req.body?.deviceName
+    const result = devicePairingService.createSession({
+      userAgent: req.headers['user-agent'] || '',
+      requestedOs: req.body?.osType,
+      requestedName: req.body?.deviceName,
+      previousPairId: req.body?.previousPairId,
+      previousNonce: req.body?.previousNonce,
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(201).json(result);
+  });
+
+  // Cancel an active pairing QR session immediately when refreshed, regenerated, or closed
+  app.post('/api/devices/pairing/cancel', pairingCreateLimiter, (req, res) => {
+    const pairId = typeof req.body?.pairId === 'string' ? req.body.pairId : '';
+    const nonce = typeof req.body?.nonce === 'string' ? req.body.nonce : '';
+    const result = devicePairingService.cancelSession(pairId, nonce);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(result);
+  });
+
+  // Main device inspects scanned QR payload OR 8-character temporary pairing code
+  app.get('/api/devices/pairing/inspect/:pairId', requireFirebaseAuth, pairingVerifyLimiter, (req, res) => {
+    const pairId = String(req.params.pairId || '').trim();
+    const nonce = typeof req.query.nonce === 'string' ? req.query.nonce.trim() : '';
+    const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
+    const inspected = devicePairingService.inspect(
+      code ? { code } : { pairId, nonce }
     );
-    const pairId = crypto.randomBytes(12).toString('base64url');
-    const nonce = crypto.randomBytes(18).toString('base64url');
-    const now = Date.now();
-    const session: DevicePairingSession = {
-      pairId,
-      nonce,
-      deviceName,
-      osType,
-      browserName,
-      status: 'pending',
-      createdAtMs: now,
-      expiresAtMs: now + DEVICE_PAIRING_TTL_MS,
-    };
-    devicePairingSessions.set(pairId, session);
-    res.status(201).json({
-      pairId,
-      nonce,
-      deviceName,
-      osType,
-      expiresAtMs: session.expiresAtMs,
-    });
+    res.setHeader('Cache-Control', 'no-store');
+    if (!inspected.ok) {
+      res.status(inspected.httpStatus).json({ error: inspected.error, code: inspected.code });
+      return;
+    }
+    res.json(inspected);
   });
 
-  // Main phone inspects scanned QR pairing request before owner confirms
-  app.get('/api/devices/pairing/inspect/:pairId', requireFirebaseAuth, (req, res) => {
-    pruneExpiredPairingSessions();
-    const pairId = String(req.params.pairId || '').trim();
-    const nonce = typeof req.query.nonce === 'string' ? req.query.nonce.trim() : '';
-    const session = devicePairingSessions.get(pairId);
-    if (!session || !timingSafeMatch(session.nonce, nonce)) {
-      res.status(404).json({ error: 'QR code is invalid or no longer active.' });
+  // Alternate POST inspect route for 8-character pairing code lookup (keeps code out of URL logs)
+  app.post('/api/devices/pairing/inspect-code', requireFirebaseAuth, pairingVerifyLimiter, (req, res) => {
+    const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+    const inspected = devicePairingService.inspect({ code });
+    res.setHeader('Cache-Control', 'no-store');
+    if (!inspected.ok) {
+      res.status(inspected.httpStatus).json({ error: inspected.error, code: inspected.code });
       return;
     }
-    if (Date.now() > session.expiresAtMs) {
-      devicePairingSessions.delete(pairId);
-      res.status(410).json({ error: 'QR code has expired. Generate a fresh QR code on the new device.' });
-      return;
-    }
-    if (session.status !== 'pending') {
-      res.status(409).json({ error: 'This QR code has already been used.' });
-      return;
-    }
-    res.json({
-      pairId: session.pairId,
-      deviceName: session.deviceName,
-      osType: session.osType,
-      browserName: session.browserName,
-      expiresAtMs: session.expiresAtMs,
-      status: session.status,
-    });
+    res.json(inspected);
   });
 
-  // Main phone approves or rejects linking after biometric/PIN confirmation
-  app.post('/api/devices/pairing/approve', requireFirebaseAuth, async (req: AuthenticatedRequest, res) => {
-    pruneExpiredPairingSessions();
-    const { pairId, nonce, deviceId, action } = req.body || {};
-    if (typeof pairId !== 'string' || typeof nonce !== 'string') {
-      res.status(400).json({ error: 'Invalid pairing approval payload.' });
-      return;
-    }
-    const session = devicePairingSessions.get(pairId.trim());
-    if (!session || !timingSafeMatch(session.nonce, nonce.trim())) {
-      res.status(404).json({ error: 'QR pairing session not found or nonce mismatch.' });
-      return;
-    }
-    if (Date.now() > session.expiresAtMs) {
-      devicePairingSessions.delete(pairId);
-      res.status(410).json({ error: 'QR code expired before approval.' });
-      return;
-    }
-    if (session.status !== 'pending') {
-      res.status(409).json({ error: 'QR code has already been processed.' });
-      return;
-    }
-
-    if (action === 'reject') {
-      session.status = 'rejected';
-      res.json({ ok: true, status: 'rejected' });
-      return;
-    }
-
-    const uid = req.authUid!;
-    const cleanDeviceId =
-      typeof deviceId === 'string' && /^[a-zA-Z0-9_-]{6,64}$/.test(deviceId)
-        ? deviceId
-        : `dev_${crypto.randomUUID().slice(0, 12)}`;
-
-    let customToken: string | null = null;
-    let customTokenMode: 'custom_token' | 'owner_reauth_required' = 'owner_reauth_required';
-
-    if (runtimeEnv.customTokenLinkingEnabled) {
-      try {
-        customToken = await adminAuth.createCustomToken(uid, {
-          linkedDeviceId: cleanDeviceId,
-        });
-        customTokenMode = 'custom_token';
-      } catch (err) {
-        console.warn('[WAQAS LINKED DEVICES] Custom token creation unavailable (IAM SignBlob not configured):', err);
+  // Main device approves or rejects linking atomically after biometric/PIN verification
+  app.post(
+    '/api/devices/pairing/approve',
+    requireFirebaseAuth,
+    pairingVerifyLimiter,
+    async (req: AuthenticatedRequest, res) => {
+      const { pairId, nonce, code, deviceId, action } = req.body || {};
+      const useCode = typeof code === 'string' && code.trim().length > 0;
+      if (!useCode && (typeof pairId !== 'string' || typeof nonce !== 'string')) {
+        res.status(400).json({ error: 'Invalid pairing approval payload.' });
+        return;
       }
-    }
 
-    session.status = 'approved';
-    session.approvedUid = uid;
-    session.approvedDeviceId = cleanDeviceId;
-    session.approvedEmailHint = req.authEmail ? req.authEmail.replace(/(^.).*(@.*$)/, '$1***$2') : '';
-    session.customToken = customToken;
-    session.customTokenMode = customTokenMode;
+      // Synchronous atomic lock prevents duplicate scan / expiry race across await
+      const lockResult = devicePairingService.beginDecision(
+        useCode
+          ? { code: String(code) }
+          : { pairId: String(pairId), nonce: String(nonce) }
+      );
+      if (!lockResult.ok) {
+        res.status(lockResult.httpStatus).json({ error: lockResult.error, code: lockResult.code });
+        return;
+      }
 
-    // Broadcast real-time security notification to owner's active sessions
-    sendToUid(uid, {
-      type: 'notify:event',
-      kind: 'device_linked',
-      title: 'Security Alert: New Device Linked',
-      body: `${session.deviceName} (${session.osType}) was approved for your WAQAS CHAT account.`,
-    });
+      const session = lockResult.session;
+      if (action === 'reject') {
+        devicePairingService.rejectLockedSession(session);
+        res.json({ ok: true, status: 'rejected' });
+        return;
+      }
 
-    res.json({
-      ok: true,
-      status: 'approved',
-      deviceId: cleanDeviceId,
-      deviceName: session.deviceName,
-      osType: session.osType,
-      browserName: session.browserName,
-      customTokenMode,
-    });
-  });
+      const uid = req.authUid!;
+      const cleanDeviceId =
+        typeof deviceId === 'string' && /^[a-zA-Z0-9_-]{6,64}$/.test(deviceId)
+          ? deviceId
+          : `dev_${crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`;
 
-  // New device polls once-per-2s until main phone approves/rejects, burning token after claim
-  app.get('/api/devices/pairing/status/:pairId', (req, res) => {
-    pruneExpiredPairingSessions();
-    const pairId = String(req.params.pairId || '').trim();
-    const nonce = typeof req.query.nonce === 'string' ? req.query.nonce.trim() : '';
-    const session = devicePairingSessions.get(pairId);
-    if (!session || !timingSafeMatch(session.nonce, nonce)) {
-      res.status(404).json({ status: 'expired', error: 'Pairing session not found.' });
-      return;
-    }
-    if (Date.now() > session.expiresAtMs && session.status === 'pending') {
-      devicePairingSessions.delete(pairId);
-      res.json({ status: 'expired' });
-      return;
-    }
-    if (session.status === 'pending') {
-      res.json({ status: 'pending', expiresAtMs: session.expiresAtMs });
-      return;
-    }
-    if (session.status === 'rejected') {
-      devicePairingSessions.delete(pairId);
-      res.json({ status: 'rejected' });
-      return;
-    }
-    if (session.status === 'approved') {
-      const payload = {
+      let customToken: string | null = null;
+      let customTokenMode: 'custom_token' | 'owner_reauth_required' = 'owner_reauth_required';
+
+      if (runtimeEnv.customTokenLinkingEnabled) {
+        try {
+          customToken = await adminAuth.createCustomToken(uid, {
+            linkedDeviceId: cleanDeviceId,
+          });
+          customTokenMode = 'custom_token';
+        } catch (err) {
+          console.warn(
+            '[WAQAS LINKED DEVICES] Custom token creation unavailable (IAM SignBlob not configured):',
+            err
+          );
+        }
+      }
+
+      const emailHint = req.authEmail ? req.authEmail.replace(/(^.).*(@.*$)/, '$1***$2') : '';
+      const finalized = devicePairingService.finalizeApproval(session, {
+        uid,
+        deviceId: cleanDeviceId,
+        emailHint,
+        customToken,
+        customTokenMode,
+      });
+
+      if (!finalized.ok) {
+        res.status(finalized.httpStatus).json({ error: finalized.error, code: finalized.code });
+        return;
+      }
+
+      // Broadcast real-time security notification to owner's active sessions
+      sendToUid(uid, {
+        type: 'notify:event',
+        kind: 'device_linked',
+        title: 'Security Alert: New Device Linked',
+        body: `${session.deviceName} (${session.browserName}) was linked to your WAQAS CHAT account.`,
+      });
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
         status: 'approved',
-        deviceId: session.approvedDeviceId,
+        deviceId: cleanDeviceId,
         deviceName: session.deviceName,
         osType: session.osType,
-        approvedUid: session.approvedUid,
-        approvedEmailHint: session.approvedEmailHint || '',
-        customToken: session.customToken || null,
-        customTokenMode: session.customTokenMode || 'owner_reauth_required',
-      };
-      // Single-use guarantee: consume & burn immediately upon retrieval
-      session.status = 'consumed';
-      session.customToken = null;
-      devicePairingSessions.delete(pairId);
-      res.json(payload);
-      return;
+        browserName: session.browserName,
+        customTokenMode,
+      });
     }
-    res.status(410).json({ status: 'expired' });
+  );
+
+  // New device polls status until main device approves/rejects, burning token immediately on claim
+  app.get('/api/devices/pairing/status/:pairId', pairingStatusLimiter, (req, res) => {
+    const pairId = String(req.params.pairId || '').trim();
+    const nonce = typeof req.query.nonce === 'string' ? req.query.nonce.trim() : '';
+    const polled = devicePairingService.pollStatus(pairId, nonce);
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(polled.httpStatus).json(polled.body);
   });
 
-  // Owner revokes a linked device immediately (kicks active WebSocket sessions)
+  // Returns live WebSocket-connected deviceIds for the authenticated account owner
+  app.get('/api/devices/online', requireFirebaseAuth, (req: AuthenticatedRequest, res) => {
+    const uid = req.authUid!;
+    const sessions = userSessions.get(uid);
+    const onlineDeviceIds = new Set<string>();
+    if (sessions) {
+      for (const s of sessions.values()) {
+        if (s.ws.readyState === WebSocket.OPEN && s.deviceId) {
+          onlineDeviceIds.add(s.deviceId);
+        }
+      }
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      serverNowMs: Date.now(),
+      onlineDeviceIds: Array.from(onlineDeviceIds),
+    });
+  });
+
+  // Owner revokes a single linked device immediately (kicks active WebSocket sessions)
   app.post('/api/devices/revoke', requireFirebaseAuth, (req: AuthenticatedRequest, res) => {
     const uid = req.authUid!;
     const { deviceId } = req.body || {};
@@ -2640,6 +3759,59 @@ async function startServer(): Promise<void> {
       }
     }
     res.json({ ok: true, revokedDeviceId: deviceId, disconnectedSockets: closedCount });
+  });
+
+  // Owner revokes ALL other linked devices immediately except the current device
+  app.post('/api/devices/revoke-others', requireFirebaseAuth, (req: AuthenticatedRequest, res) => {
+    const uid = req.authUid!;
+    const { keepDeviceId, deviceIds } = req.body || {};
+    const safeKeep =
+      typeof keepDeviceId === 'string' && /^[a-zA-Z0-9_-]{6,64}$/.test(keepDeviceId)
+        ? keepDeviceId
+        : '';
+    if (!safeKeep) {
+      res.status(400).json({ error: 'Valid keepDeviceId is required.' });
+      return;
+    }
+
+    let map = revokedDevicesByUid.get(uid);
+    if (!map) {
+      map = new Map<string, number>();
+      revokedDevicesByUid.set(uid, map);
+    }
+    const now = Date.now();
+    if (Array.isArray(deviceIds)) {
+      for (const id of deviceIds) {
+        if (
+          typeof id === 'string' &&
+          /^[a-zA-Z0-9_-]{6,64}$/.test(id) &&
+          id !== safeKeep
+        ) {
+          map.set(id, now);
+        }
+      }
+    }
+
+    const sessions = userSessions.get(uid);
+    let closedCount = 0;
+    if (sessions) {
+      for (const s of Array.from(sessions.values())) {
+        if (s.deviceId !== safeKeep) {
+          map.set(s.deviceId, now);
+          try {
+            if (s.ws.readyState === WebSocket.OPEN) {
+              s.ws.send(JSON.stringify({ type: 'device:revoked', deviceId: s.deviceId }));
+              s.ws.close(4009, 'All other devices logged out by account owner');
+            }
+          } catch {
+            // ignore
+          }
+          detachSession(uid, s.sessionId, s.ws);
+          closedCount += 1;
+        }
+      }
+    }
+    res.json({ ok: true, keptDeviceId: safeKeep, disconnectedSockets: closedCount });
   });
 
   // =========================================================================

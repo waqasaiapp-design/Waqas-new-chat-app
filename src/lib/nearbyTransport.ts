@@ -23,6 +23,7 @@ import {
   generatePairingCode,
   getApproxRangeForTransport,
   getTransportDisplayLabel,
+  isValidCallSignalPacket,
   NearbyWirePacket,
   normalizePairingCode,
   OFFLINE_INVITE_TTL_MS,
@@ -111,6 +112,8 @@ export interface WaqasNearbyNativeBridge {
     inviteId?: string;
     pairingCode?: string;
   }): Promise<{ ok: boolean }>;
+  setAudioRoute?(options: { speaker: boolean }): Promise<{ ok: boolean; speaker: boolean }>;
+  resetAudioRoute?(): Promise<void>;
   addListener?(
     eventName: string,
     listener: (data: Record<string, unknown>) => void
@@ -188,6 +191,11 @@ export interface NearbyTransportEvents {
   onInviteUpdated?: (invite: OfflinePairingInvite | null) => void;
   onStatusBanner?: (banner: { type: 'info' | 'error' | 'warn'; text: string }) => void;
   onCapabilitiesUpdated?: (caps: NearbyPlatformCapabilities) => void;
+  onCallSignal?: (
+    fromPeerId: string,
+    packet: Extract<NearbyWirePacket, { kind: 'call-signal' }>,
+    transport: NearbyTransportMethod
+  ) => void;
 }
 
 const PAIRING_BROADCAST_CHANNEL = 'waqas-nearby-pairing-v2';
@@ -2724,6 +2732,48 @@ export class NearbyTransportManager {
           transportStatusLabel: 'Disconnected',
         });
       }
+      return;
+    }
+
+    if (packet.kind === 'call-signal') {
+      if (isValidCallSignalPacket(packet)) {
+        this.events.onCallSignal?.(fromPeerId, packet, transport);
+      }
+    }
+  }
+
+  async sendCallSignal(
+    peerId: string,
+    packet: Extract<NearbyWirePacket, { kind: 'call-signal' }>
+  ): Promise<boolean> {
+    try {
+      await this.sendRawPacket(peerId, packet);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async setNativeSpeakerphone(speaker: boolean): Promise<{ ok: boolean; usedNative: boolean }> {
+    const bridge = getNativeBridge();
+    if (!bridge?.setAudioRoute) {
+      return { ok: false, usedNative: false };
+    }
+    try {
+      const res = await bridge.setAudioRoute({ speaker });
+      return { ok: Boolean(res?.ok), usedNative: true };
+    } catch {
+      return { ok: false, usedNative: true };
+    }
+  }
+
+  async resetNativeSpeakerphone(): Promise<void> {
+    const bridge = getNativeBridge();
+    if (!bridge?.resetAudioRoute) return;
+    try {
+      await bridge.resetAudioRoute();
+    } catch {
+      // ignore cleanup failure
     }
   }
 

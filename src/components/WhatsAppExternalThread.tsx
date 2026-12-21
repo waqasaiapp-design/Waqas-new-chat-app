@@ -159,31 +159,49 @@ export const WhatsAppExternalThread: React.FC<WhatsAppExternalThreadProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [fileAccept, setFileAccept] = useState('image/*,video/*,audio/*,.pdf,.doc,.docx,.txt');
   const threadEndRef = useRef<HTMLDivElement | null>(null);
+  const onConversationUpdatedRef = useRef(onConversationUpdated);
+  onConversationUpdatedRef.current = onConversationUpdated;
+  const hasUnreadRef = useRef(conversation.unreadCount > 0);
+  hasUnreadRef.current = conversation.unreadCount > 0;
+  const loadedWaIdRef = useRef<string | null>(null);
 
-  const loadMessages = useCallback(async () => {
-    try {
+  const loadMessages = useCallback(async (opts?: { silent?: boolean }) => {
+    const isSilent = Boolean(opts?.silent);
+    if (!isSilent) {
       setError('');
+      setLoading(true);
+    }
+    try {
       const [list, st] = await Promise.all([
         fetchWhatsAppMessages(conversation.waId),
         fetchWhatsAppStatus().catch(() => null),
       ]);
       setMessages(list);
       if (st) {
-        setApiConfigured(Boolean(st.configured && st.accessTokenConfigured && st.phoneNumberIdConfigured));
+        setApiConfigured(
+          Boolean(st.configured && st.accessTokenConfigured && st.phoneNumberIdConfigured)
+        );
       }
-      await markWhatsAppConversationRead(conversation.waId);
-      onConversationUpdated?.();
+      if (hasUnreadRef.current) {
+        await markWhatsAppConversationRead(conversation.waId);
+        onConversationUpdatedRef.current?.();
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load WhatsApp messages.');
+      if (!isSilent) {
+        setError(err instanceof Error ? err.message : 'Unable to load WhatsApp messages.');
+      }
     } finally {
-      setLoading(false);
+      if (!isSilent) {
+        setLoading(false);
+      }
     }
-  }, [conversation.waId, onConversationUpdated]);
+  }, [conversation.waId]);
 
   useEffect(() => {
-    setLoading(true);
-    void loadMessages();
-  }, [loadMessages, refreshTrigger]);
+    const isNewConv = loadedWaIdRef.current !== conversation.waId;
+    loadedWaIdRef.current = conversation.waId;
+    void loadMessages({ silent: !isNewConv });
+  }, [loadMessages, conversation.waId, refreshTrigger]);
 
   useEffect(() => {
     threadEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -246,14 +264,22 @@ export const WhatsAppExternalThread: React.FC<WhatsAppExternalThreadProps> = ({
             });
       if (!res.ok) {
         setError(res.error || (isUr ? 'دوبارہ بھیجنا ناکام رہا۔' : 'Retry failed.'));
+        if (res.message) {
+          setMessages((prev) =>
+            prev.some((m) => m.id === res.message!.id) ? prev : [...prev, res.message!]
+          );
+        }
         return;
       }
       if (res.message) {
-        setMessages((prev) =>
-          prev.some((m) => m.id === res.message!.id) ? prev : [...prev, res.message!]
-        );
+        setMessages((prev) => {
+          const filtered = prev.filter((m) => m.id !== msg.id);
+          return filtered.some((m) => m.id === res.message!.id)
+            ? filtered
+            : [...filtered, res.message!];
+        });
       }
-      onConversationUpdated?.();
+      onConversationUpdatedRef.current?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Retry failed.');
     } finally {
@@ -282,6 +308,11 @@ export const WhatsAppExternalThread: React.FC<WhatsAppExternalThreadProps> = ({
       });
       if (!res.ok) {
         setError(res.error || (isUr ? 'میڈیا نہیں بھیجا جا سکا۔' : 'Media failed to send.'));
+        if (res.message) {
+          setMessages((prev) =>
+            prev.some((m) => m.id === res.message!.id) ? prev : [...prev, res.message!]
+          );
+        }
         return;
       }
       setDraft('');
@@ -290,7 +321,7 @@ export const WhatsAppExternalThread: React.FC<WhatsAppExternalThreadProps> = ({
           prev.some((m) => m.id === res.message!.id) ? prev : [...prev, res.message!]
         );
       }
-      onConversationUpdated?.();
+      onConversationUpdatedRef.current?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to send media via Meta API.');
     } finally {
@@ -334,6 +365,11 @@ export const WhatsAppExternalThread: React.FC<WhatsAppExternalThreadProps> = ({
       });
       if (!res.ok) {
         setError(res.error || 'Template failed to send.');
+        if (res.message) {
+          setMessages((prev) =>
+            prev.some((m) => m.id === res.message!.id) ? prev : [...prev, res.message!]
+          );
+        }
         return;
       }
       setShowTemplateModal(false);
@@ -343,7 +379,7 @@ export const WhatsAppExternalThread: React.FC<WhatsAppExternalThreadProps> = ({
           prev.some((m) => m.id === res.message!.id) ? prev : [...prev, res.message!]
         );
       }
-      onConversationUpdated?.();
+      onConversationUpdatedRef.current?.();
     } finally {
       setSending(false);
     }
@@ -659,18 +695,30 @@ export const WhatsAppExternalThread: React.FC<WhatsAppExternalThreadProps> = ({
                   : 'Type a message (WhatsApp Business API)...'
                 : isUr
                   ? '24 گھنٹے بعد Template درکار ہے'
-                  : 'Use approved template to message'
+                  : 'Use approved template to start or reopen'
             }
             className="flex-1 px-4 py-2.5 rounded-full bg-slate-100 dark:bg-[#2A3942] text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-500 disabled:opacity-50"
           />
-          <button
-            type="submit"
-            disabled={!conversation.windowOpen || !draft.trim() || sending}
-            className="w-10 h-10 rounded-full bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white flex items-center justify-center shrink-0"
-            aria-label="Send message"
-          >
-            {sending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
-          </button>
+          {!conversation.windowOpen ? (
+            <button
+              type="button"
+              disabled={sending}
+              onClick={() => void openTemplates()}
+              className="px-3.5 h-10 rounded-full bg-amber-600 hover:bg-amber-700 disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1.5 shrink-0"
+            >
+              <MessageCircle className="w-3.5 h-3.5" />
+              <span>{isUr ? 'Template' : 'Template'}</span>
+            </button>
+          ) : (
+            <button
+              type="submit"
+              disabled={!draft.trim() || sending}
+              className="w-10 h-10 rounded-full bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white flex items-center justify-center shrink-0"
+              aria-label="Send message"
+            >
+              {sending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
+            </button>
+          )}
         </form>
       </div>
 

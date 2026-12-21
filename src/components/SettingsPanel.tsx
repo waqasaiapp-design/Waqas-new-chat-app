@@ -29,6 +29,7 @@ import {
 } from 'lucide-react';
 import { LinkedDevicesSection } from './LinkedDevicesSection';
 import { PWAInstallButton } from './PWAControls';
+import { StatusPrivacySettings } from './StatusPrivacySettings';
 import { WallpaperPickerModal } from './WallpaperPickerModal';
 import { WhatsAppConnectSection } from './WhatsAppConnectSection';
 import { t } from '../i18n/translations';
@@ -53,6 +54,7 @@ import {
 } from '../lib/pushService';
 import {
   ContactRecord,
+  FriendRecord,
   Language,
   PrivacyScope,
   ThemeMode,
@@ -64,6 +66,7 @@ interface SettingsPanelProps {
   myProfile: UserProfile;
   privateInfo: UserPrivateInfo | null;
   contacts: ContactRecord[];
+  friends?: FriendRecord[];
   language: Language;
   theme: ThemeMode;
   initialSection?: SettingsSection;
@@ -79,6 +82,7 @@ export type SettingsSection =
   | 'account'
   | 'linkedDevices'
   | 'whatsapp'
+  | 'statusPrivacy'
   | 'privacy'
   | 'security'
   | 'notifications'
@@ -90,6 +94,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   myProfile,
   privateInfo,
   contacts,
+  friends = [],
   language,
   theme,
   initialSection,
@@ -373,6 +378,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     { id: 'account', label: t(language, 'account'), icon: <KeyRound className="w-4 h-4" /> },
     { id: 'linkedDevices', label: t(language, 'linkedDevices'), icon: <Smartphone className="w-4 h-4" /> },
     { id: 'whatsapp', label: t(language, 'whatsappConnect'), icon: <MessageCircle className="w-4 h-4 text-[#00A884]" /> },
+    { id: 'statusPrivacy', label: t(language, 'statusPrivacy'), icon: <Shield className="w-4 h-4 text-emerald-600" /> },
     { id: 'privacy', label: t(language, 'privacy'), icon: <Shield className="w-4 h-4" /> },
     { id: 'security', label: t(language, 'security'), icon: <Lock className="w-4 h-4" /> },
     { id: 'notifications', label: t(language, 'notifications'), icon: <Bell className="w-4 h-4" /> },
@@ -611,6 +617,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
               privateInfo={privateInfo}
               onNotify={notify}
               onError={(msg) => fail(msg)}
+              language={language}
             />
           )}
 
@@ -618,6 +625,15 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             <WhatsAppConnectSection
               myUid={myProfile.uid}
               language={language}
+            />
+          )}
+
+          {section === 'statusPrivacy' && (
+            <StatusPrivacySettings
+              myProfile={myProfile}
+              friends={friends}
+              language={language}
+              onProfileUpdated={onProfileUpdated}
             />
           )}
 
@@ -737,9 +753,25 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   }}
                 />
               </label>
-              <div className="pt-3 border-t border-slate-200 dark:border-slate-800">
-                <p className="font-semibold mb-1">Blocked Contacts: {contacts.filter((c) => c.blocked).length}</p>
-                <p className="text-slate-500">Manage blocked users directly from Contacts or inside any conversation menu.</p>
+              <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
+                <button
+                  type="button"
+                  onClick={() => setSection('statusPrivacy')}
+                  className="w-full py-2.5 px-3.5 rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 font-semibold flex items-center justify-between hover:bg-emerald-50 dark:hover:bg-emerald-950/50"
+                >
+                  <span>{t(language, 'statusPrivacy')}</span>
+                  <span className="text-[11px] font-normal">
+                    {myProfile.statusPrivacyMode === 'close_friends'
+                      ? t(language, 'closeFriends')
+                      : myProfile.statusPrivacyMode === 'except'
+                        ? t(language, 'contactsExcept')
+                        : myProfile.statusPrivacyMode === 'only'
+                          ? t(language, 'onlyShareWith')
+                          : t(language, 'myContacts')}
+                  </span>
+                </button>
+                <p className="font-semibold mb-1 pt-1">Blocked Contacts: {contacts.filter((c) => c.blocked).length}</p>
+                <p className="text-slate-500">Manage blocked users directly from Find Friends by Gmail, Contacts, or inside any conversation menu.</p>
               </div>
             </div>
           )}

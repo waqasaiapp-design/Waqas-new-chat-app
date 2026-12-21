@@ -1,3 +1,4 @@
+import { detectFriendlyDeviceMeta } from './devicePairingUtils';
 import { auth, ensureFreshVerifiedToken } from './firebase';
 
 const LOCAL_DEVICE_ID_KEY = 'waqas_local_device_id';
@@ -26,27 +27,20 @@ export function getOrCreateLocalDeviceId(): string {
   }
 }
 
+export function setLocalDeviceId(deviceId: string): void {
+  if (!deviceId || !/^[a-zA-Z0-9_-]{6,64}$/.test(deviceId)) return;
+  try {
+    window.localStorage.setItem(LOCAL_DEVICE_ID_KEY, deviceId);
+  } catch {
+    // ignore storage restriction
+  }
+}
+
 export function getCurrentDeviceMeta(): LocalDeviceMeta {
   const deviceId = getOrCreateLocalDeviceId();
-  const ua = typeof navigator !== 'undefined' ? navigator.userAgent.toLowerCase() : '';
-  const osType: 'Android' | 'iPhone' | 'Web' =
-    /iphone|ipad|ipod/.test(ua) ? 'iPhone' : /android/.test(ua) ? 'Android' : 'Web';
-  const browserName = /edg\//.test(ua)
-    ? 'Edge'
-    : /chrome|crios/.test(ua)
-      ? 'Chrome'
-      : /safari/.test(ua) && !/chrome/.test(ua)
-        ? 'Safari'
-        : /firefox|fxios/.test(ua)
-          ? 'Firefox'
-          : 'Browser';
-  const deviceName =
-    osType === 'iPhone'
-      ? `iPhone (${browserName})`
-      : osType === 'Android'
-        ? `Android (${browserName})`
-        : `${browserName} Web`;
-  return { deviceId, deviceName, osType, browserName };
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+  const detected = detectFriendlyDeviceMeta(ua);
+  return { deviceId, ...detected };
 }
 
 function base64UrlToUint8Array(b64url: string): Uint8Array {
@@ -119,7 +113,6 @@ export async function verifyWithDeviceBiometrics(uid: string, displayLabel: stri
       if (name === 'NotAllowedError' || name === 'AbortError') {
         throw new Error('Biometric prompt was dismissed or timed out.');
       }
-      // If stored credential is invalid for this origin, re-enroll below
       window.localStorage.removeItem(credStorageKey);
     }
   }
@@ -137,8 +130,8 @@ export async function verifyWithDeviceBiometrics(uid: string, displayLabel: stri
         displayName: displayLabel.slice(0, 64) || 'WAQAS CHAT Owner',
       },
       pubKeyCredParams: [
-        { alg: -7, type: 'public-key' }, // ES256
-        { alg: -257, type: 'public-key' }, // RS256
+        { alg: -7, type: 'public-key' },
+        { alg: -257, type: 'public-key' },
       ],
       authenticatorSelection: {
         authenticatorAttachment: 'platform',
@@ -159,9 +152,13 @@ export async function verifyWithDeviceBiometrics(uid: string, displayLabel: stri
 export interface QrPairingCreateResponse {
   pairId: string;
   nonce: string;
+  pairingCode: string;
   deviceName: string;
   osType: 'Android' | 'iPhone' | 'Web';
+  browserName: string;
+  serverNowMs: number;
   expiresAtMs: number;
+  ttlSeconds: number;
 }
 
 export interface QrPairingInspectResponse {
@@ -169,30 +166,40 @@ export interface QrPairingInspectResponse {
   deviceName: string;
   osType: 'Android' | 'iPhone' | 'Web';
   browserName: string;
+  serverNowMs: number;
   expiresAtMs: number;
   status: string;
 }
 
 export interface QrPairingStatusResponse {
-  status: 'pending' | 'approved' | 'rejected' | 'expired';
+  status: 'pending' | 'approved' | 'rejected' | 'expired' | 'cancelled';
+  serverNowMs?: number;
   expiresAtMs?: number;
   deviceId?: string;
   deviceName?: string;
   osType?: 'Android' | 'iPhone' | 'Web';
+  browserName?: string;
   approvedUid?: string;
   approvedEmailHint?: string;
   customToken?: string | null;
   customTokenMode?: 'custom_token' | 'owner_reauth_required';
+  error?: string;
 }
 
-export async function createDevicePairingRequest(): Promise<QrPairingCreateResponse> {
+export async function createDevicePairingRequest(previous?: {
+  pairId?: string;
+  nonce?: string;
+}): Promise<QrPairingCreateResponse> {
   const meta = getCurrentDeviceMeta();
   const res = await fetch('/api/devices/pairing/create', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    cache: 'no-store',
     body: JSON.stringify({
       deviceName: meta.deviceName,
       osType: meta.osType,
+      previousPairId: previous?.pairId,
+      previousNonce: previous?.nonce,
     }),
   });
   const data = await res.json().catch(() => ({}));
@@ -200,6 +207,20 @@ export async function createDevicePairingRequest(): Promise<QrPairingCreateRespo
     throw new Error(data.error || 'Could not generate pairing QR session.');
   }
   return data as QrPairingCreateResponse;
+}
+
+export async function cancelDevicePairingRequest(pairId: string, nonce: string): Promise<void> {
+  if (!pairId || !nonce) return;
+  try {
+    await fetch('/api/devices/pairing/cancel', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      cache: 'no-store',
+      body: JSON.stringify({ pairId, nonce }),
+    });
+  } catch {
+    // Best-effort cleanup
+  }
 }
 
 export async function inspectScannedPairingQr(
@@ -213,6 +234,7 @@ export async function inspectScannedPairingQr(
   const res = await fetch(
     `/api/devices/pairing/inspect/${encodeURIComponent(pairId)}?nonce=${encodeURIComponent(nonce)}`,
     {
+      cache: 'no-store',
       headers: { Authorization: `Bearer ${token}` },
     }
   );
@@ -223,9 +245,31 @@ export async function inspectScannedPairingQr(
   return data as QrPairingInspectResponse;
 }
 
+export async function inspectPairingCode(code: string): Promise<QrPairingInspectResponse> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('You must be signed in on your main device.');
+  await ensureFreshVerifiedToken(user);
+  const token = await user.getIdToken();
+  const res = await fetch('/api/devices/pairing/inspect-code', {
+    method: 'POST',
+    cache: 'no-store',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ code }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || 'Pairing code is invalid or expired.');
+  }
+  return data as QrPairingInspectResponse;
+}
+
 export async function approveOrRejectPairingQr(params: {
-  pairId: string;
-  nonce: string;
+  pairId?: string;
+  nonce?: string;
+  code?: string;
   deviceId: string;
   action: 'approve' | 'reject';
 }): Promise<{
@@ -243,6 +287,7 @@ export async function approveOrRejectPairingQr(params: {
   const token = await user.getIdToken();
   const res = await fetch('/api/devices/pairing/approve', {
     method: 'POST',
+    cache: 'no-store',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
@@ -261,10 +306,28 @@ export async function pollPairingStatus(
   nonce: string
 ): Promise<QrPairingStatusResponse> {
   const res = await fetch(
-    `/api/devices/pairing/status/${encodeURIComponent(pairId)}?nonce=${encodeURIComponent(nonce)}`
+    `/api/devices/pairing/status/${encodeURIComponent(pairId)}?nonce=${encodeURIComponent(nonce)}`,
+    { cache: 'no-store' }
   );
   const data = await res.json().catch(() => ({ status: 'expired' }));
   return data as QrPairingStatusResponse;
+}
+
+export async function fetchOnlineDeviceIds(): Promise<string[]> {
+  const user = auth.currentUser;
+  if (!user) return [];
+  try {
+    const token = await user.getIdToken();
+    const res = await fetch('/api/devices/online', {
+      cache: 'no-store',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) return [];
+    const data = await res.json().catch(() => ({}));
+    return Array.isArray(data.onlineDeviceIds) ? data.onlineDeviceIds : [];
+  } catch {
+    return [];
+  }
 }
 
 export async function revokeDeviceSessionOnServer(deviceId: string): Promise<void> {
@@ -281,6 +344,27 @@ export async function revokeDeviceSessionOnServer(deviceId: string): Promise<voi
       body: JSON.stringify({ deviceId }),
     });
   } catch {
-    // Non-fatal if offline; Firestore rule/snapshot still enforces removal
+    // Non-fatal if offline; Firestore revoked status still enforces sign-out on reconnect
+  }
+}
+
+export async function revokeOtherDevicesOnServer(
+  keepDeviceId: string,
+  deviceIds: string[]
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) return;
+  try {
+    const token = await user.getIdToken();
+    await fetch('/api/devices/revoke-others', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ keepDeviceId, deviceIds }),
+    });
+  } catch {
+    // Non-fatal if offline; Firestore revoked status still enforces sign-out on reconnect
   }
 }

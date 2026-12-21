@@ -329,4 +329,115 @@ describe('WhatsAppBridgeService Cross-App Messaging Gateway', () => {
     assert.equal(res.statusCode, 409);
     assert.equal(res.code, 'window_closed');
   });
+
+  it('supports WHATSAPP_WEBHOOK_VERIFY_TOKEN fallback alias for webhook verification', () => {
+    const svc = new WhatsAppBridgeService({ persist: false });
+    const env = { WHATSAPP_WEBHOOK_VERIFY_TOKEN: 'alias-verify-token' };
+    assert.deepEqual(
+      svc.verifyWebhookChallenge('subscribe', 'alias-verify-token', 'chal-99', env),
+      { status: 200, body: 'chal-99' }
+    );
+    assert.equal(svc.verifyWebhookChallenge('subscribe', 'wrong', 'chal-99', env).status, 403);
+  });
+
+  it('rejects sendTemplateMessage when target phone is linked to another user', async () => {
+    const svc = new WhatsAppBridgeService({ persist: false });
+    svc.linkExternalContact('user-owner', { phone: '+923007778899', displayName: 'Owner Contact' });
+    const res = await svc.sendTemplateMessage(
+      {
+        senderUid: 'user-other',
+        to: '+923007778899',
+        templateName: 'hello_world',
+        languageCode: 'en_US',
+      },
+      {
+        WHATSAPP_ACCESS_TOKEN: 'token',
+        WHATSAPP_PHONE_NUMBER_ID: '123456',
+      }
+    );
+    assert.equal(res.ok, false);
+    assert.equal(res.statusCode, 403);
+    assert.equal(res.code, 'forbidden_owner');
+  });
+
+  it('persists status failed with Meta error details when sendTextMessage or sendTemplateMessage fails', async () => {
+    const svc = new WhatsAppBridgeService({ persist: false });
+    const env = {
+      WHATSAPP_ACCESS_TOKEN: 'expired-token',
+      WHATSAPP_PHONE_NUMBER_ID: '123456',
+    };
+
+    // Seed an incoming message so the 24h customer service window is open for user-sender
+    svc.updateUserRegistration('user-sender', { routingCode: 'WC-SEND', displayLabel: 'Sender' });
+    svc.processWebhookPayload(
+      {
+        entry: [
+          {
+            changes: [
+              {
+                value: {
+                  contacts: [{ wa_id: '923004445566', profile: { name: 'Receiver' } }],
+                  messages: [
+                    {
+                      id: 'wamid.in.open',
+                      from: '923004445566',
+                      timestamp: String(Math.floor(Date.now() / 1000)),
+                      type: 'text',
+                      text: { body: 'START WC-SEND Hi' },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        ],
+      },
+      env
+    );
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          error: {
+            message: 'Error validating access token: Session has expired',
+            code: 190,
+          },
+        }),
+        { status: 401, headers: { 'content-type': 'application/json' } }
+      )) as typeof fetch;
+
+    try {
+      const textRes = await svc.sendTextMessage(
+        { senderUid: 'user-sender', to: '+923004445566', text: 'Reply test' },
+        env
+      );
+      assert.equal(textRes.ok, false);
+      assert.equal(textRes.statusCode, 502);
+      assert.equal(textRes.message?.status, 'failed');
+      assert.match(textRes.message?.errorMessage || '', /Session has expired/i);
+
+      const tplRes = await svc.sendTemplateMessage(
+        {
+          senderUid: 'user-sender',
+          to: '+923004445566',
+          templateName: 'hello_world',
+          languageCode: 'en_US',
+        },
+        env
+      );
+      assert.equal(tplRes.ok, false);
+      assert.equal(tplRes.statusCode, 502);
+      assert.equal(tplRes.message?.status, 'failed');
+      assert.match(tplRes.message?.errorMessage || '', /Session has expired/i);
+
+      const stored = svc.getMessagesForUser('user-sender', '923004445566', env).messages;
+      const failedOnes = stored.filter((m) => m.status === 'failed');
+      assert.equal(failedOnes.length, 2);
+      assert.equal(stored.some((m) => m.direction === 'outgoing' && m.status === 'sent'), false);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
+

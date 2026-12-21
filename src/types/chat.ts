@@ -1,8 +1,8 @@
 export type Language = 'en' | 'ur';
 export type ThemeMode = 'light' | 'dark';
-export type MainTab = 'chats' | 'online' | 'nearby' | 'share' | 'updates' | 'channels' | 'calls' | 'contacts' | 'videos' | 'photos' | 'audio' | 'settings';
+export type MainTab = 'chats' | 'online' | 'nearby' | 'share' | 'updates' | 'channels' | 'calls' | 'contacts' | 'videos' | 'youtube' | 'downloader' | 'photos' | 'audio' | 'settings';
 export type PrivacyScope = 'everyone' | 'contacts' | 'nobody';
-export type StatusPrivacyMode = 'contacts' | 'except' | 'only' | 'everyone';
+export type StatusPrivacyMode = 'contacts' | 'except' | 'only' | 'close_friends' | 'everyone';
 export type PresenceConnectionState =
   | 'disconnected'
   | 'connecting'
@@ -42,6 +42,8 @@ export interface UserProfile {
   statusPrivacyMode?: StatusPrivacyMode;
   statusExcludedUids?: string[];
   statusIncludedUids?: string[];
+  statusCloseFriendsUids?: string[];
+  statusAllowSharing?: boolean;
   allowEmailLookup: boolean;
   allowPhoneLookup: boolean;
   createdAt: unknown;
@@ -164,6 +166,33 @@ export interface ChatMessage {
   pendingSync?: boolean;
 }
 
+export interface FriendRequestRecord {
+  requestId: string;
+  fromUid: string;
+  toUid: string;
+  participantIds: [string, string];
+  status: 'pending' | 'accepted' | 'rejected' | 'cancelled';
+  senderName: string;
+  senderUsername: string;
+  senderPhoto: string;
+  recipientName: string;
+  recipientUsername: string;
+  recipientPhoto: string;
+  createdAt: unknown;
+  updatedAt: unknown;
+}
+
+export interface FriendRecord {
+  friendUid: string;
+  requestId: string;
+  displayName: string;
+  username: string;
+  photoUrl: string;
+  isCloseFriend: boolean;
+  createdAt: unknown;
+  updatedAt: unknown;
+}
+
 export interface StatusUpdate {
   id: string;
   uid: string;
@@ -181,6 +210,8 @@ export interface StatusUpdate {
   includedUids?: string[];
   /** Uids allowed to read this status (enforced by Firestore rules). */
   visibleTo?: string[];
+  /** Whether viewers can reshare or forward this status in-app. */
+  allowSharing?: boolean;
   /** Present only on public "everyone" statuses; equals expiresAtMs. */
   everyoneExpiresAtMs?: number;
   createdAt: unknown;

@@ -14,6 +14,7 @@ import {
   Plus,
   RefreshCw,
   Send,
+  Share2,
   Shield,
   Smile,
   Trash2,
@@ -24,12 +25,15 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import { StatusPrivacySettings } from './StatusPrivacySettings';
 import { t } from '../i18n/translations';
 import {
+  checkStatusReshareAllowed,
   deleteStatusUpdate,
   fetchActiveStatusesSnapshot,
   fetchAllowedContactViewerMap,
   fetchBlockedByAuthorsMap,
+  fetchProtectedStatusMediaUrl,
   getMyProfile,
   getStatusViewers,
   hasViewedStatus,
@@ -39,7 +43,6 @@ import {
   startDirectConversation,
   subscribeActiveStatuses,
   syncMyActiveStatusesAudience,
-  updateUserProfile,
 } from '../lib/chatService';
 import { auth, formatAppError } from '../lib/firebase';
 import {
@@ -66,6 +69,7 @@ import {
 import { canViewerSeeStatus } from '../lib/statusVisibility';
 import {
   ContactRecord,
+  FriendRecord,
   Language,
   StatusPrivacyMode,
   StatusUpdate,
@@ -76,6 +80,7 @@ import {
 interface UpdatesPanelProps {
   myProfile: UserProfile;
   contacts: ContactRecord[];
+  friends?: FriendRecord[];
   peerProfiles?: Record<string, UserProfile>;
   directPeerUids?: string[];
   language: Language;
@@ -214,6 +219,7 @@ const SegmentedRingAvatar: React.FC<SegmentedRingAvatarProps> = ({
 export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
   myProfile,
   contacts,
+  friends = [],
   peerProfiles = {},
   directPeerUids = [],
   language,
@@ -280,7 +286,9 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
   );
   const [excludedUids, setExcludedUids] = useState<string[]>(myProfile.statusExcludedUids || []);
   const [includedUids, setIncludedUids] = useState<string[]>(myProfile.statusIncludedUids || []);
-  const [savingPrivacy, setSavingPrivacy] = useState(false);
+  const [resolvedMediaUrl, setResolvedMediaUrl] = useState<string>('');
+  const [reshareNotice, setReshareNotice] = useState<string>('');
+  const [resharing, setResharing] = useState(false);
 
   // Full-screen Story Viewer state
   const [viewerStack, setViewerStack] = useState<StatusUpdate[]>([]);
@@ -389,7 +397,7 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
   }, [contacts]);
 
   const contactUidSet = useMemo(() => new Set(contactMap.keys()), [contactMap]);
-
+  const friendUidSet = useMemo(() => new Set(friends.map((f) => f.friendUid)), [friends]);
   const directPeerSet = useMemo(() => new Set(directPeerUids), [directPeerUids]);
 
   const peerAuthorUids = useMemo(() => {
@@ -530,9 +538,10 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
         nowMs,
         myBlockedUids: blockedUidSet,
         blockedByAuthorMap: blockedByAuthors,
-        contactUids: contactUidSet,
+        contactUids: friendUidSet,
         allowedByAuthorMap: allowedAuthors,
         directPeerUids: directPeerSet,
+        friendUids: friendUidSet,
       })
     );
   }, [
@@ -541,7 +550,7 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
     nowMs,
     blockedUidSet,
     blockedByAuthors,
-    contactUidSet,
+    friendUidSet,
     allowedAuthors,
     directPeerSet,
   ]);
@@ -655,7 +664,29 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
     }
 
     setMediaError(false);
+    setReshareNotice('');
     setMediaLoading(activeStatus.type !== 'text' && Boolean(activeStatus.mediaUrl));
+
+    let cancelledMedia = false;
+    if (activeStatus.type !== 'text' && activeStatus.mediaUrl) {
+      if (activeStatus.mediaUrl.startsWith('/api/media/status/')) {
+        setResolvedMediaUrl('');
+        fetchProtectedStatusMediaUrl(activeStatus.mediaUrl, activeStatus.id)
+          .then((signedUrl) => {
+            if (!cancelledMedia) setResolvedMediaUrl(signedUrl);
+          })
+          .catch(() => {
+            if (!cancelledMedia) {
+              setMediaLoading(false);
+              setMediaError(true);
+            }
+          });
+      } else {
+        setResolvedMediaUrl(activeStatus.mediaUrl);
+      }
+    } else {
+      setResolvedMediaUrl('');
+    }
 
     if (activeStatus.uid === myProfile.uid) {
       getStatusViewers(activeStatus.id)
@@ -677,7 +708,10 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
         return next;
       });
     }
-  }, [activeStatus?.id, myProfile.uid]);
+    return () => {
+      cancelledMedia = true;
+    };
+  }, [activeStatus?.id, mediaRetryNonce, myProfile.uid]);
 
   const handleNextStory = () => {
     if (viewerIndex + 1 < viewerStack.length) {
@@ -741,30 +775,33 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
     openStack(grp.statuses, firstUnseen >= 0 ? firstUnseen : 0);
   };
 
-  const handleSavePrivacy = async () => {
-    setPrivacyError('');
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      setPrivacyError('Connect to the internet to update status privacy settings.');
-      return;
-    }
-    if (privacyMode === 'only' && includedUids.length === 0) {
-      setPrivacyError('Select at least 1 contact to share with, or choose a different option.');
-      return;
-    }
-    setSavingPrivacy(true);
+  const handleReshareStatus = async () => {
+    if (!activeStatus || resharing) return;
+    setReshareNotice('');
+    setResharing(true);
     try {
-      await updateUserProfile(myProfile, {
-        privacyStatus: privacyMode === 'everyone' ? 'everyone' : 'contacts',
-        statusPrivacyMode: privacyMode,
-        statusExcludedUids: excludedUids,
-        statusIncludedUids: includedUids,
-      });
-      if (onProfileUpdated) await onProfileUpdated();
-      setShowPrivacyModal(false);
-    } catch (err) {
-      setPrivacyError(formatAppError(err, 'firestore'));
+      const check = await checkStatusReshareAllowed(activeStatus);
+      if (!check.allowed) {
+        setReshareNotice(check.reason || t(language, 'reshareDisabledNotice'));
+        return;
+      }
+      const shareText =
+        activeStatus.type === 'text'
+          ? activeStatus.text
+          : activeStatus.caption || `${activeStatus.authorName}'s status`;
+      if (navigator.share) {
+        await navigator.share({
+          title: 'WAQAS CHAT Status',
+          text: shareText,
+        });
+      } else if (navigator.clipboard) {
+        await navigator.clipboard.writeText(shareText);
+        setReshareNotice('Status text copied for resharing.');
+      }
+    } catch {
+      setReshareNotice('Reshare cancelled.');
     } finally {
-      setSavingPrivacy(false);
+      setResharing(false);
     }
   };
 
@@ -1007,7 +1044,9 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
         privacyMode,
         excludedUids,
         includedUids,
-        extraCandidateUids: [...Array.from(contactUidSet), ...directPeerUids],
+        closeFriendUids: myProfile.statusCloseFriendsUids || [],
+        allowSharing: myProfile.statusAllowSharing !== false,
+        extraCandidateUids: Array.from(friendUidSet),
         extraBlockedUids: Array.from(blockedUidSet),
       };
 
@@ -1164,7 +1203,9 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
         ? `My contacts except (${excludedUids.length})`
         : privacyMode === 'only'
           ? `Only share with (${includedUids.length})`
-          : 'My contacts';
+          : privacyMode === 'close_friends'
+            ? `Close friends (${(myProfile.statusCloseFriendsUids || []).length})`
+            : 'My contacts';
 
   const totalMyViews = Object.values(myViewerCounts).reduce((a, b) => a + b, 0);
 
@@ -1876,7 +1917,7 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
         </div>
       )}
 
-      {/* Status Privacy Modal */}
+      {/* WhatsApp-Style Status Privacy Modal */}
       {showPrivacyModal && (
         <div className="fixed inset-0 z-50 bg-black/65 flex items-center justify-center p-4">
           <div className="max-w-md w-full rounded-2xl bg-white dark:bg-[#111B21] border border-slate-200 dark:border-slate-800 p-5 space-y-4 max-h-[88vh] overflow-y-auto">
@@ -1890,90 +1931,21 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <p className="text-xs text-slate-500">Who can see my 24-hour status updates</p>
             {privacyError && (
               <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-300">
                 {privacyError}
               </div>
             )}
-
-            <div className="space-y-2 text-xs">
-              {(
-                [
-                  { id: 'contacts', label: t(language, 'myContacts'), desc: 'Share with all your saved contacts' },
-                  { id: 'except', label: t(language, 'contactsExcept'), desc: 'Hide status from selected contacts' },
-                  { id: 'only', label: t(language, 'onlyShareWith'), desc: 'Share exclusively with selected contacts' },
-                  { id: 'everyone', label: t(language, 'everyone'), desc: 'Visible to everyone on WAQAS CHAT' },
-                ] as const
-              ).map((opt) => (
-                <label
-                  key={opt.id}
-                  className={`flex items-start gap-3 p-3 rounded-xl border cursor-pointer ${
-                    privacyMode === opt.id
-                      ? 'border-emerald-500 bg-emerald-50/50 dark:bg-emerald-950/30'
-                      : 'border-slate-200 dark:border-slate-800'
-                  }`}
-                >
-                  <input
-                    type="radio"
-                    name="statusPrivacyMode"
-                    checked={privacyMode === opt.id}
-                    onChange={() => setPrivacyMode(opt.id)}
-                    className="mt-0.5"
-                  />
-                  <div>
-                    <p className="font-semibold">{opt.label}</p>
-                    <p className="text-[11px] text-slate-500">{opt.desc}</p>
-                  </div>
-                </label>
-              ))}
-            </div>
-
-            {(privacyMode === 'except' || privacyMode === 'only') && (
-              <div className="space-y-2 pt-2 border-t border-slate-200 dark:border-slate-800">
-                <p className="text-xs font-semibold flex items-center gap-1.5">
-                  <Users className="w-3.5 h-3.5 text-emerald-600" />
-                  {privacyMode === 'except'
-                    ? 'Select contacts to exclude:'
-                    : 'Select contacts to share with:'}
-                </p>
-                {privacySelectablePeers.length === 0 ? (
-                  <p className="text-[11px] text-slate-400">
-                    Add contacts or start a chat first to customize per-friend status sharing.
-                  </p>
-                ) : (
-                  <div className="max-h-44 overflow-y-auto space-y-1 pr-1">
-                    {privacySelectablePeers.map((c) => {
-                      const targetList = privacyMode === 'except' ? excludedUids : includedUids;
-                      const setter = privacyMode === 'except' ? setExcludedUids : setIncludedUids;
-                      const checked = targetList.includes(c.uid);
-                      return (
-                        <label
-                          key={c.uid}
-                          className="flex items-center justify-between p-2 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-900 cursor-pointer text-xs"
-                        >
-                          <span>{c.name}</span>
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => toggleSelectionUid(c.uid, targetList, setter)}
-                          />
-                        </label>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            )}
-
-            <button
-              type="button"
-              disabled={savingPrivacy}
-              onClick={handleSavePrivacy}
-              className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
-            >
-              {savingPrivacy ? 'Saving...' : 'Done'}
-            </button>
+            <StatusPrivacySettings
+              myProfile={myProfile}
+              friends={friends}
+              language={language}
+              compactModal
+              onProfileUpdated={async () => {
+                if (onProfileUpdated) await onProfileUpdated();
+              }}
+              onClose={() => setShowPrivacyModal(false)}
+            />
           </div>
         </div>
       )}
@@ -2129,10 +2101,10 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
                   {activeStatus.text}
                 </p>
               ) : null}
-              {activeStatus.type === 'image' && activeStatus.mediaUrl && !mediaError && (
+              {activeStatus.type === 'image' && resolvedMediaUrl && !mediaError && (
                 <img
                   key={`${activeStatus.id}_${mediaRetryNonce}`}
-                  src={activeStatus.mediaUrl}
+                  src={resolvedMediaUrl}
                   alt={activeStatus.caption || 'Status photo'}
                   referrerPolicy="no-referrer"
                   onLoad={() => {
@@ -2146,12 +2118,12 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
                   className="max-h-full max-w-full object-contain rounded-xl"
                 />
               )}
-              {activeStatus.type === 'video' && activeStatus.mediaUrl && !mediaError && (
+              {activeStatus.type === 'video' && resolvedMediaUrl && !mediaError && (
                 <video
                   key={`${activeStatus.id}_${mediaRetryNonce}`}
                   ref={videoViewerRef}
-                  src={videoSrcOverride && videoSrcOverride.id === activeStatus.id ? videoSrcOverride.url : activeStatus.mediaUrl}
-                  poster={statusVideoPoster(activeStatus.mediaUrl) || undefined}
+                  src={videoSrcOverride && videoSrcOverride.id === activeStatus.id ? videoSrcOverride.url : resolvedMediaUrl}
+                  poster={statusVideoPoster(resolvedMediaUrl) || undefined}
                   controls
                   autoPlay
                   muted={videoMuted}
@@ -2175,7 +2147,7 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
                     setMediaError(false);
                   }}
                   onError={() => {
-                    const fb = statusVideoFallbackUrl(activeStatus.mediaUrl);
+                    const fb = statusVideoFallbackUrl(resolvedMediaUrl);
                     if (fb && !(videoSrcOverride && videoSrcOverride.id === activeStatus.id)) {
                       setVideoSrcOverride({ id: activeStatus.id, url: fb });
                       return;
@@ -2294,6 +2266,9 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
                     )}
                   </div>
                 )}
+                {reshareNotice && (
+                  <p className="text-center text-xs text-amber-300">{reshareNotice}</p>
+                )}
                 <form onSubmit={handlePrivateReply} className="flex items-center gap-2">
                   <input
                     type="text"
@@ -2303,6 +2278,20 @@ export const UpdatesPanel: React.FC<UpdatesPanelProps> = ({
                     placeholder={t(language, 'replyToStatus')}
                     className="flex-1 px-4 py-2.5 rounded-full bg-white/15 border border-white/20 text-sm text-white placeholder-white/60 focus:outline-none focus:ring-2 focus:ring-emerald-400"
                   />
+                  <button
+                    type="button"
+                    disabled={resharing || activeStatus.allowSharing === false}
+                    onClick={handleReshareStatus}
+                    title={
+                      activeStatus.allowSharing === false
+                        ? t(language, 'reshareDisabledNotice')
+                        : t(language, 'reshareStatus')
+                    }
+                    className="p-2.5 rounded-full bg-white/15 hover:bg-white/25 disabled:opacity-40 text-white"
+                    aria-label={t(language, 'reshareStatus')}
+                  >
+                    <Share2 className="w-4 h-4" />
+                  </button>
                   <button
                     type="submit"
                     disabled={sendingReply || !replyText.trim()}
