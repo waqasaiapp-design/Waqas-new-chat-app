@@ -174,6 +174,8 @@ export interface YouTubePlaybackContextValue {
   playNext: () => void;
   playPrevious: () => void;
   enableBackgroundPlay: () => void;
+  disableBackgroundMode: () => void;
+  toggleBackgroundMode: () => void;
   stopBackgroundPlay: () => void;
   togglePictureInPicture: () => Promise<void>;
   minimize: () => void;
@@ -257,10 +259,12 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
   const queueIndexRef = useRef<number>(-1);
   const pendingLoadRef = useRef<{ videoId: string; startAtSec: number } | null>(null);
   const wasPlayingBeforeHiddenRef = useRef(false);
+  const backgroundModeRef = useRef(false);
   const lastSavedSecRef = useRef(0);
   const isUrRef = useRef(isUr);
 
   isUrRef.current = isUr;
+  backgroundModeRef.current = backgroundModeActive;
   currentVideoRef.current = currentVideo;
   queueRef.current = queue;
   queueIndexRef.current = queueIndex;
@@ -298,6 +302,17 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
       if (document.hidden) {
         const state = playerRef.current?.getPlayerState();
         wasPlayingBeforeHiddenRef.current = state === window.YT?.PlayerState?.PLAYING;
+        if (backgroundModeRef.current && wasPlayingBeforeHiddenRef.current) {
+          // Background Playback is ON: ask the official player to keep playing if the WebView paused it.
+          // This only resumes the embedded player; it does not bypass any YouTube restriction.
+          [300, 1500].forEach((delay) =>
+            window.setTimeout(() => {
+              if (!backgroundModeRef.current) return;
+              const st = playerRef.current?.getPlayerState();
+              if (st === window.YT?.PlayerState?.PAUSED) playerRef.current?.playVideo();
+            }, delay)
+          );
+        }
       } else if (wasPlayingBeforeHiddenRef.current && currentVideoRef.current) {
         window.setTimeout(() => {
           const state = playerRef.current?.getPlayerState();
@@ -706,6 +721,7 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
 
   const stopBackgroundPlay = useCallback(() => {
     setBackgroundModeActive(false);
+    backgroundModeRef.current = false;
     setBackgroundPausedNotice(false);
     notifyNativeBackgroundStop();
     try {
@@ -731,6 +747,7 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
     } catch {
       // ignore
     }
+    backgroundModeRef.current = true;
     notifyNativeBackgroundStart({
       title: video.title,
       channel: video.channelTitle,
@@ -739,6 +756,18 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
       durationSec,
     });
   }, [currentTimeSec, durationSec]);
+
+  // Turn Background Playback OFF without stopping the video (stops native service/notification only)
+  const disableBackgroundMode = useCallback(() => {
+    setBackgroundModeActive(false);
+    backgroundModeRef.current = false;
+    notifyNativeBackgroundStop();
+  }, []);
+
+  const toggleBackgroundMode = useCallback(() => {
+    if (backgroundModeRef.current) disableBackgroundMode();
+    else enableBackgroundPlay();
+  }, [disableBackgroundMode, enableBackgroundPlay]);
 
   const togglePictureInPicture = useCallback(async () => {
     if (isPipActive) {
@@ -1066,6 +1095,8 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
       playNext,
       playPrevious,
       enableBackgroundPlay,
+      disableBackgroundMode,
+      toggleBackgroundMode,
       stopBackgroundPlay,
       togglePictureInPicture,
       minimize,
@@ -1109,6 +1140,8 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
       playNext,
       playPrevious,
       enableBackgroundPlay,
+      disableBackgroundMode,
+      toggleBackgroundMode,
       stopBackgroundPlay,
       togglePictureInPicture,
       minimize,

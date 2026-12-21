@@ -37,7 +37,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var backgroundMediaBridge: WaqasBackgroundMediaBridge
 
     // Production WAQAS CHAT URL
-    private val appUrl = "https://ais-pre-ruqcwanf2nwg26roxtczqc-148177276087.asia-southeast1.run.app"
+    private val appUrl = "https://waqas-new-chat-app-production-ee394337.up.railway.app"
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
