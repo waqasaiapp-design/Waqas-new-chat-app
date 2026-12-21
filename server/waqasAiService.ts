@@ -98,12 +98,12 @@ export function loadAiProviderConfig(): AiProviderConfig {
     .filter(Boolean);
 
   return {
-    textModel: (process.env.AI_TEXT_MODEL || 'gemini-helium').trim(),
-    imageModel: (process.env.AI_IMAGE_MODEL || 'gemini-3.1-flash-lite-image').trim(),
-    highQualityImageModel: (process.env.AI_HQ_IMAGE_MODEL || 'gemini-nano-banana-3').trim(),
-    videoModel: (process.env.AI_VIDEO_MODEL || 'gemini-omni-1.2-flash').trim(),
-    transcribeModel: (process.env.AI_TRANSCRIBE_MODEL || 'gemini-3.5-transcribe').trim(),
-    ttsModel: (process.env.AI_TTS_MODEL || 'gemini-3.8-flash-lite-tts').trim(),
+    textModel: (process.env.AI_TEXT_MODEL || 'gemini-2.5-flash').trim(),
+    imageModel: (process.env.AI_IMAGE_MODEL || 'gemini-2.5-flash-image').trim(),
+    highQualityImageModel: (process.env.AI_HQ_IMAGE_MODEL || 'gemini-2.5-flash-image').trim(),
+    videoModel: (process.env.AI_VIDEO_MODEL || 'veo-3.1-fast-generate-preview').trim(),
+    transcribeModel: (process.env.AI_TRANSCRIBE_MODEL || 'gemini-2.5-flash').trim(),
+    ttsModel: (process.env.AI_TTS_MODEL || 'gemini-2.5-flash-preview-tts').trim(),
     dailyTextLimit: positiveEnvInt('AI_DAILY_TEXT_LIMIT', 150, 5000),
     dailyImageLimit: positiveEnvInt('AI_DAILY_IMAGE_LIMIT', 25, 500),
     dailyVideoLimit: positiveEnvInt('AI_DAILY_VIDEO_LIMIT', 6, 100),
@@ -149,7 +149,7 @@ export function mapUpstreamAiError(err: unknown, context: 'text' | 'image' | 'vi
       code: 'billing_or_permission',
       message:
         context === 'video'
-          ? 'Video generation (gemini-omni-1.2-flash) requires a billing-enabled Gemini API key with access enabled. Check Settings > Secrets or your Google AI billing plan.'
+          ? 'Video generation (Veo) has no free tier and requires a billing-enabled Gemini API key with access enabled. Check Settings > Secrets or your Google AI billing plan.'
           : context === 'image'
             ? 'Image generation requires a billing-enabled Gemini API key with image model access. Check Settings > Secrets or your Google AI billing plan.'
             : billingRequired
