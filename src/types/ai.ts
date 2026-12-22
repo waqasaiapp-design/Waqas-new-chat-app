@@ -55,7 +55,7 @@ export interface AiVideoJobDTO {
   referenceFilename?: string;
   aspectRatio: '16:9' | '9:16' | '1:1';
   duration: string;
-  resolution: '360p' | '720p' | '1080p';
+  resolution: '360p' | '480p' | '720p' | '1080p';
   status: AiVideoJobStatus;
   provider: string;
   model: string;

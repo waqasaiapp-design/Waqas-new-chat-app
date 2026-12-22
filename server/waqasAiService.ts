@@ -3,10 +3,42 @@ import fs from 'fs';
 import path from 'path';
 import { GoogleGenAI } from '@google/genai';
 import { AiMediaRecord, sanitizeAiMimeType, WaqasAiMediaStore } from './waqasAiMediaStore';
+import {
+  DEFAULT_MAGIC_HOUR_IMAGE_MODEL,
+  DEFAULT_MAGIC_HOUR_IMAGE_RESOLUTION,
+  DEFAULT_MAGIC_HOUR_VIDEO_MODEL,
+  DEFAULT_MAGIC_HOUR_VIDEO_RESOLUTION,
+  estimateMagicHourImageCredits,
+  estimateMagicHourVideoCredits,
+  isMagicHourConfigured,
+  mapAspectRatioForMagicHour,
+  mapDurationToSeconds,
+  MagicHourApiError,
+  MagicHourService,
+} from './magicHourService';
+import type { AiCreditsReport, AiSelectedProvider } from '../src/types/ai';
 
 export type AiRequestMode = 'auto' | 'chat' | 'image' | 'video';
 export type AiIntent = 'chat' | 'image_generate' | 'image_edit' | 'video_generate';
 export type AiVideoJobStatus = 'queued' | 'submitting' | 'processing' | 'completed' | 'failed' | 'cancelled';
+
+type TextProvider = 'groq' | 'openrouter' | 'gemini';
+type MediaProvider = 'magic-hour' | 'gemini';
+
+/** Error whose status, code and message are already safe to show to the user. */
+export class AiProviderError extends Error {
+  constructor(public readonly status: number, public readonly code: string, message: string) {
+    super(message);
+    this.name = 'AiProviderError';
+  }
+}
+
+/** The preferred provider if it is configured; `auto` takes the first configured one. */
+function pickProvider<T extends string>(preference: string | undefined, available: Array<[T, boolean]>): T | 'unconfigured' {
+  const wanted = (preference || 'auto').trim().toLowerCase();
+  const match = available.find(([name, ok]) => ok && (wanted === 'auto' || wanted === name));
+  return match ? match[0] : 'unconfigured';
+}
 
 export interface AiProviderConfig {
   textModel: string;
@@ -19,6 +51,14 @@ export interface AiProviderConfig {
   dailyImageLimit: number;
   dailyVideoLimit: number;
   geminiConfigured: boolean;
+  groqConfigured: boolean;
+  openRouterConfigured: boolean;
+  magicHourConfigured: boolean;
+  activeTextProvider: TextProvider | 'unconfigured';
+  activeImageProvider: MediaProvider | 'unconfigured';
+  activeVideoProvider: MediaProvider | 'unconfigured';
+  groqModel: string;
+  openRouterModel: string;
   ownerEmails: string[];
   ownerUids: string[];
 }
@@ -33,7 +73,7 @@ export interface AiVideoJob {
   referenceFilename?: string;
   aspectRatio: '16:9' | '9:16' | '1:1';
   duration: string;
-  resolution: '360p' | '720p' | '1080p';
+  resolution: '360p' | '480p' | '720p' | '1080p';
   status: AiVideoJobStatus;
   provider: string;
   model: string;
@@ -97,7 +137,28 @@ export function loadAiProviderConfig(): AiProviderConfig {
     .map((s) => s.trim())
     .filter(Boolean);
 
+  const geminiConfigured = Boolean((process.env.GEMINI_API_KEY || '').trim());
+  const groqConfigured = Boolean((process.env.GROQ_API_KEY || '').trim());
+  const openRouterConfigured = Boolean((process.env.OPENROUTER_API_KEY || '').trim());
+  const magicHourConfigured = isMagicHourConfigured();
+  const media: Array<[MediaProvider, boolean]> = [
+    ['magic-hour', magicHourConfigured],
+    ['gemini', geminiConfigured],
+  ];
+
   return {
+    groqConfigured,
+    openRouterConfigured,
+    magicHourConfigured,
+    activeTextProvider: pickProvider<TextProvider>(process.env.AI_PROVIDER, [
+      ['groq', groqConfigured],
+      ['openrouter', openRouterConfigured],
+      ['gemini', geminiConfigured],
+    ]),
+    activeImageProvider: pickProvider(process.env.AI_MEDIA_PROVIDER, media),
+    activeVideoProvider: pickProvider(process.env.AI_MEDIA_PROVIDER, media),
+    groqModel: (process.env.GROQ_TEXT_MODEL || 'llama-3.3-70b-versatile').trim(),
+    openRouterModel: (process.env.OPENROUTER_TEXT_MODEL || 'meta-llama/llama-3.3-70b-instruct:free').trim(),
     textModel: (process.env.AI_TEXT_MODEL || 'gemini-2.5-flash').trim(),
     imageModel: (process.env.AI_IMAGE_MODEL || 'gemini-2.5-flash-image').trim(),
     highQualityImageModel: (process.env.AI_HQ_IMAGE_MODEL || 'gemini-2.5-flash-image').trim(),
@@ -107,7 +168,7 @@ export function loadAiProviderConfig(): AiProviderConfig {
     dailyTextLimit: positiveEnvInt('AI_DAILY_TEXT_LIMIT', 150, 5000),
     dailyImageLimit: positiveEnvInt('AI_DAILY_IMAGE_LIMIT', 25, 500),
     dailyVideoLimit: positiveEnvInt('AI_DAILY_VIDEO_LIMIT', 6, 100),
-    geminiConfigured: Boolean((process.env.GEMINI_API_KEY || '').trim()),
+    geminiConfigured,
     ownerEmails,
     ownerUids,
   };
@@ -127,6 +188,10 @@ export function mapUpstreamAiError(err: unknown, context: 'text' | 'image' | 'vi
       (err as { statusCode?: number })?.statusCode ??
       0
   );
+
+  if (err instanceof AiProviderError || err instanceof MagicHourApiError) {
+    return { status: err.status, code: err.code, message: err.message };
+  }
 
   if (lower.includes('aborted') || lower.includes('cancelled') || lower.includes('canceled')) {
     return {
@@ -317,6 +382,7 @@ export class WaqasAiService {
   private readonly mediaBetaAi: GoogleGenAI | null;
   private readonly audioAi: GoogleGenAI | null;
   private readonly mediaStore: WaqasAiMediaStore;
+  private readonly magicHour = new MagicHourService();
   private readonly jobsFile: string;
   private readonly usageFile: string;
   private readonly jobs = new Map<string, AiVideoJob>();
@@ -560,6 +626,33 @@ export class WaqasAiService {
     }
   }
 
+  public ensureAnyTextProviderConfigured(): void {
+    if (this.getConfig().activeTextProvider === 'unconfigured') {
+      throw new AiProviderError(
+        503,
+        'api_key_invalid',
+        'No AI provider is configured on the server. Add GROQ_API_KEY, OPENROUTER_API_KEY or GEMINI_API_KEY.'
+      );
+    }
+  }
+
+  /** Remaining Magic Hour balance plus per-generation estimates. Never throws. */
+  public async getMagicHourCredits(): Promise<AiCreditsReport> {
+    const report: AiCreditsReport = {
+      configured: isMagicHourConfigured(),
+      estimatedImageCredits: estimateMagicHourImageCredits(process.env.MAGIC_HOUR_IMAGE_RESOLUTION),
+      estimatedVideo4sCredits: estimateMagicHourVideoCredits('4s', process.env.MAGIC_HOUR_VIDEO_RESOLUTION),
+      estimatedVideo5sCredits: estimateMagicHourVideoCredits('5s', process.env.MAGIC_HOUR_VIDEO_RESOLUTION),
+    };
+    if (!report.configured) return report;
+    try {
+      const account = await this.magicHour.getAccountInfo(AbortSignal.timeout(10_000));
+      return { ...report, credits: account.credits, plan: account.rawPlan };
+    } catch (err) {
+      return { ...report, error: mapUpstreamAiError(err, 'image').message };
+    }
+  }
+
   /** Classifies intent using structured JSON from Gemini, falling back safely to deterministic rules. */
   public async classifyIntent(params: {
     text: string;
@@ -725,9 +818,26 @@ export class WaqasAiService {
     attachments: Array<{ filename: string; mimeType: string; name: string }>;
     onDelta: (chunk: string) => void;
     signal?: AbortSignal;
+    selectedProvider?: AiSelectedProvider;
   }): Promise<{ fullText: string; model: string }> {
+    if (params.selectedProvider === 'magic-hour') {
+      throw new AiProviderError(400, 'provider_mismatch', 'MAGIC HOUR AI only generates images and video, not text.');
+    }
+    const cfg = this.getConfig();
+    let provider = params.selectedProvider ?? cfg.activeTextProvider;
+    // Groq and OpenRouter get text only; images, PDFs, audio and video go to Gemini.
+    const needsGemini = params.attachments.some((a) => !/^(text\/|application\/json)/.test(a.mimeType || ''));
+    if (needsGemini && provider !== 'gemini') {
+      if (params.selectedProvider || !cfg.geminiConfigured) {
+        throw new AiProviderError(400, 'unsupported_attachment', 'This attachment needs GEMINI_API_KEY; the free text providers read text only.');
+      }
+      provider = 'gemini';
+    }
+    if (provider === 'groq' || provider === 'openrouter') {
+      return this.streamOpenAiCompatible(provider, params);
+    }
     this.ensureConfigured();
-    const model = this.getConfig().textModel;
+    const model = cfg.textModel;
     const input = this.buildChatInput({
       ownerUid: params.ownerUid,
       history: params.history,
@@ -756,6 +866,90 @@ export class WaqasAiService {
     return { fullText, model };
   }
 
+  private async streamOpenAiCompatible(
+    provider: 'groq' | 'openrouter',
+    params: {
+      ownerUid: string;
+      history: AiHistoryTurn[];
+      prompt: string;
+      attachments: Array<{ filename: string; mimeType: string; name: string }>;
+      onDelta: (chunk: string) => void;
+      signal?: AbortSignal;
+    }
+  ): Promise<{ fullText: string; model: string }> {
+    const cfg = this.getConfig();
+    const isGroq = provider === 'groq';
+    const label = isGroq ? 'Groq' : 'OpenRouter';
+    const keyName = isGroq ? 'GROQ_API_KEY' : 'OPENROUTER_API_KEY';
+    const apiKey = (process.env[keyName] || '').trim();
+    if (!apiKey) {
+      throw new AiProviderError(503, 'api_key_invalid', `${keyName} is not configured on the server.`);
+    }
+    const model = isGroq ? cfg.groqModel : cfg.openRouterModel;
+
+    const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
+      { role: 'system', content: SYSTEM_INSTRUCTION },
+    ];
+    for (const turn of params.history.slice(-20)) {
+      const text = (turn.text || '').trim().slice(0, 4000);
+      if (text) messages.push({ role: turn.role, content: text });
+    }
+    const parts: string[] = [];
+    for (const att of params.attachments) {
+      const loaded = this.mediaStore.readOwnedBuffer(att.filename, params.ownerUid);
+      if (!loaded) continue;
+      parts.push(`Attached document "${att.name}":\n\`\`\`\n${loaded.buffer.toString('utf-8').slice(0, 20_000)}\n\`\`\``);
+    }
+    parts.push(params.prompt.trim() || 'Please analyze the attached file(s) clearly.');
+    messages.push({ role: 'user', content: parts.join('\n\n') });
+
+    const res = await fetch(
+      isGroq ? 'https://api.groq.com/openai/v1/chat/completions' : 'https://openrouter.ai/api/v1/chat/completions',
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model, messages, stream: true }),
+        signal: params.signal,
+      }
+    );
+    if (!res.ok || !res.body) {
+      if (res.status === 401 || res.status === 403) {
+        throw new AiProviderError(503, 'api_key_invalid', `${label} rejected the server key. Check ${keyName}.`);
+      }
+      if (res.status === 429) {
+        throw new AiProviderError(429, 'quota_exceeded', `${label} free-tier rate limit reached. Please try again shortly.`);
+      }
+      throw new AiProviderError(502, 'provider_error', `${label} request failed (HTTP ${res.status}).`);
+    }
+
+    let fullText = '';
+    let buffered = '';
+    const decoder = new TextDecoder();
+    for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+      buffered += decoder.decode(chunk, { stream: true });
+      const lines = buffered.split('\n');
+      buffered = lines.pop() ?? '';
+      for (const line of lines) {
+        const data = line.startsWith('data:') ? line.slice(5).trim() : '';
+        if (!data || data === '[DONE]') continue;
+        let delta: unknown;
+        try {
+          delta = JSON.parse(data).choices?.[0]?.delta?.content;
+        } catch {
+          continue;
+        }
+        if (typeof delta === 'string' && delta) {
+          fullText += delta;
+          params.onDelta(delta);
+        }
+      }
+    }
+    if (!fullText && !params.signal?.aborted) {
+      throw new AiProviderError(502, 'provider_error', `${label} returned an empty reply.`);
+    }
+    return { fullText, model: `${provider}-free:${model}` };
+  }
+
   public async generateOrEditImage(params: {
     ownerUid: string;
     conversationId: string;
@@ -765,9 +959,24 @@ export class WaqasAiService {
     style?: string;
     highQuality?: boolean;
     imageSize?: '1K' | '2K' | '4K';
-  }): Promise<{ record: AiMediaRecord; caption: string; model: string; aspectRatio: string }> {
-    this.ensureConfigured();
+    selectedProvider?: AiSelectedProvider;
+  }): Promise<{ record: AiMediaRecord; caption: string; model: string; aspectRatio: string; provider: string }> {
+    if (params.selectedProvider === 'groq') {
+      throw new AiProviderError(400, 'provider_mismatch', 'GROQ AI only supports text chat, not images.');
+    }
     const cfg = this.getConfig();
+    let provider = params.selectedProvider ?? cfg.activeImageProvider;
+    // Magic Hour here is text-to-image only; edits of an existing photo need Gemini.
+    if (provider === 'magic-hour' && params.referenceFilename) {
+      if (params.selectedProvider || !cfg.geminiConfigured) {
+        throw new AiProviderError(400, 'unsupported_attachment', 'Photo editing needs GEMINI_API_KEY; Magic Hour only creates new images here.');
+      }
+      provider = 'gemini';
+    }
+    if (provider === 'magic-hour') {
+      return this.generateMagicHourImage(params);
+    }
+    this.ensureConfigured();
     const useHq = Boolean(params.highQuality || params.imageSize === '2K' || params.imageSize === '4K');
     const model = useHq ? cfg.highQualityImageModel : cfg.imageModel;
     const aspectRatio = normalizeImageAspectRatio(params.aspectRatio);
@@ -848,6 +1057,7 @@ export class WaqasAiService {
         caption: interaction.output_text?.trim() || '',
         model,
         aspectRatio,
+        provider: 'google-gemini',
       };
     }
 
@@ -867,7 +1077,40 @@ export class WaqasAiService {
       caption: interaction.output_text?.trim() || '',
       model,
       aspectRatio,
+      provider: 'google-gemini',
     };
+  }
+
+  private async generateMagicHourImage(params: {
+    ownerUid: string;
+    conversationId: string;
+    prompt: string;
+    aspectRatio?: string;
+    style?: string;
+  }) {
+    const model = (process.env.MAGIC_HOUR_IMAGE_MODEL || DEFAULT_MAGIC_HOUR_IMAGE_MODEL).trim();
+    const aspectRatio = mapAspectRatioForMagicHour(params.aspectRatio);
+    const project = await this.magicHour.createImageProject({
+      prompt: buildStyledImagePrompt(params.prompt, params.style),
+      aspectRatio,
+      resolution: process.env.MAGIC_HOUR_IMAGE_RESOLUTION || DEFAULT_MAGIC_HOUR_IMAGE_RESOLUTION,
+      model,
+    });
+    const done = await this.magicHour.waitForImageProject(project.id);
+    const url = done.downloads[0]?.url;
+    if (!url) throw new AiProviderError(502, 'provider_error', 'Magic Hour returned no image.');
+    const out = await this.magicHour.downloadOutputBuffer(url, 20 * 1024 * 1024);
+    const mimeType = sanitizeAiMimeType(out.mimeType.startsWith('image/') ? out.mimeType : 'image/png');
+    const record = this.mediaStore.saveBuffer({
+      ownerUid: params.ownerUid,
+      conversationId: params.conversationId,
+      buffer: out.buffer,
+      mimeType,
+      originalName: `waqas_ai_image.${mimeType === 'image/jpeg' ? 'jpg' : mimeType === 'image/webp' ? 'webp' : 'png'}`,
+      source: 'generated_image',
+      kind: 'image',
+    });
+    return { record, caption: '', model, aspectRatio, provider: 'magic-hour' };
   }
 
   public submitVideoJob(params: {
@@ -880,9 +1123,18 @@ export class WaqasAiService {
     duration?: string;
     resolution?: string;
     idempotencyKey?: string;
+    selectedProvider?: AiSelectedProvider;
   }): { job: AiVideoJob; duplicate: boolean } {
-    this.ensureConfigured();
+    if (params.selectedProvider === 'groq') {
+      throw new AiProviderError(400, 'provider_mismatch', 'GROQ AI only supports text chat, not video.');
+    }
     const cfg = this.getConfig();
+    const useMagicHour = (params.selectedProvider ?? cfg.activeVideoProvider) === 'magic-hour';
+    if (!useMagicHour) {
+      this.ensureConfigured();
+    } else if (!cfg.magicHourConfigured) {
+      throw new AiProviderError(503, 'api_key_invalid', 'MAGIC_HOUR_API_KEY is not configured on the server.');
+    }
 
     const idemKey =
       (params.idempotencyKey || '').trim().slice(0, 128) ||
@@ -936,11 +1188,14 @@ export class WaqasAiService {
       prompt: params.prompt.trim(),
       referenceFilename: params.referenceFilename,
       aspectRatio: normalizeVideoAspectRatio(params.aspectRatio),
-      duration: normalizeVideoDuration(params.duration),
-      resolution: normalizeVideoResolution(params.resolution),
+      duration: useMagicHour ? `${mapDurationToSeconds(params.duration)}s` : normalizeVideoDuration(params.duration),
+      // Magic Hour stays on the server's resolution (480p by default) so a request cannot spend more credits.
+      resolution: useMagicHour
+        ? ((process.env.MAGIC_HOUR_VIDEO_RESOLUTION || DEFAULT_MAGIC_HOUR_VIDEO_RESOLUTION).trim() as AiVideoJob['resolution'])
+        : normalizeVideoResolution(params.resolution),
       status: 'queued',
-      provider: 'google-gemini-omni',
-      model: cfg.videoModel,
+      provider: useMagicHour ? 'magic-hour' : 'google-gemini-omni',
+      model: useMagicHour ? (process.env.MAGIC_HOUR_VIDEO_MODEL || DEFAULT_MAGIC_HOUR_VIDEO_MODEL).trim() : cfg.videoModel,
       createdAtMs: now,
       updatedAtMs: now,
     };
@@ -969,7 +1224,7 @@ export class WaqasAiService {
       job.updatedAtMs = Date.now();
       this.saveJobs();
 
-      if (!this.mediaBetaAi) {
+      if (job.provider !== 'magic-hour' && !this.mediaBetaAi) {
         throw new Error('GEMINI_API_KEY is not configured on the server.');
       }
 
@@ -992,72 +1247,15 @@ export class WaqasAiService {
       job.updatedAtMs = Date.now();
       this.saveJobs();
 
-      const input = refLoaded
-        ? [
-            {
-              type: 'image',
-              mime_type: refLoaded.record.mimeType,
-              data: refLoaded.buffer.toString('base64'),
-            },
-            {
-              type: 'text',
-              text: job.prompt || 'Animate this photograph with natural cinematic motion and realistic lighting.',
-            },
-          ]
-        : job.prompt;
-
-      const interaction = await this.mediaBetaAi.interactions.create(
-        {
-          model: job.model,
-          input: input as never,
-          background: false,
-          store: false,
-          stream: false,
-          response_format: {
-            type: 'video',
-            aspect_ratio: job.aspectRatio,
-            duration: job.duration,
-            resolution: job.resolution,
-          } as never,
-        },
-        { timeout: 300_000, signal: controller.signal }
-      );
-
-      if (interaction.id) {
-        job.providerInteractionId = interaction.id;
-      }
-
-      if (controller.signal.aborted || (job.status as AiVideoJobStatus) === 'cancelled') {
+      const output =
+        job.provider === 'magic-hour'
+          ? await this.runMagicHourVideo(job, refLoaded, controller.signal)
+          : await this.runGeminiVideo(job, refLoaded, controller.signal);
+      if (!output) {
         job.status = 'cancelled';
         job.updatedAtMs = Date.now();
         this.saveJobs();
         return;
-      }
-
-      const videoPart = interaction.output_video;
-      let videoBuffer: Buffer;
-      if (videoPart?.data) {
-        videoBuffer = Buffer.from(videoPart.data, 'base64');
-      } else if (videoPart?.uri) {
-        const parsedUri = new URL(videoPart.uri);
-        if (
-          parsedUri.protocol !== 'https:' ||
-          parsedUri.hostname !== 'generativelanguage.googleapis.com'
-        ) {
-          throw new Error(`Unexpected video output host: ${parsedUri.origin}`);
-        }
-        const upstream = await fetch(parsedUri, {
-          headers: { 'x-goog-api-key': process.env.GEMINI_API_KEY ?? '' },
-          signal: controller.signal,
-        });
-        if (!upstream.ok) {
-          throw new Error(`Video download from provider failed: HTTP ${upstream.status}`);
-        }
-        videoBuffer = Buffer.from(await upstream.arrayBuffer());
-      } else {
-        throw new Error(
-          `No video output returned by ${job.model} (status: ${interaction.status ?? 'unknown'})`
-        );
       }
 
       if (controller.signal.aborted) {
@@ -1070,8 +1268,8 @@ export class WaqasAiService {
       const saved = this.mediaStore.saveBuffer({
         ownerUid: job.ownerUid,
         conversationId: job.conversationId,
-        buffer: videoBuffer,
-        mimeType: videoPart?.mime_type || 'video/mp4',
+        buffer: output.buffer,
+        mimeType: output.mimeType,
         originalName: `waqas_ai_video_${job.aspectRatio.replace(':', 'x')}.mp4`,
         source: 'generated_video',
         kind: 'video',
@@ -1106,6 +1304,104 @@ export class WaqasAiService {
     }
   }
 
+  private async runGeminiVideo(
+    job: AiVideoJob,
+    refLoaded: { record: AiMediaRecord; buffer: Buffer } | null,
+    signal: AbortSignal
+  ): Promise<{ buffer: Buffer; mimeType: string } | null> {
+    const input = refLoaded
+      ? [
+          {
+            type: 'image',
+            mime_type: refLoaded.record.mimeType,
+            data: refLoaded.buffer.toString('base64'),
+          },
+          {
+            type: 'text',
+            text: job.prompt || 'Animate this photograph with natural cinematic motion and realistic lighting.',
+          },
+        ]
+      : job.prompt;
+
+    const interaction = await this.mediaBetaAi!.interactions.create(
+      {
+        model: job.model,
+        input: input as never,
+        background: false,
+        store: false,
+        stream: false,
+        response_format: {
+          type: 'video',
+          aspect_ratio: job.aspectRatio,
+          duration: job.duration,
+          resolution: job.resolution,
+        } as never,
+      },
+      { timeout: 300_000, signal }
+    );
+
+    if (interaction.id) {
+      job.providerInteractionId = interaction.id;
+    }
+
+    if (signal.aborted || (job.status as AiVideoJobStatus) === 'cancelled') {
+      return null;
+    }
+
+    const videoPart = interaction.output_video;
+    let videoBuffer: Buffer;
+    if (videoPart?.data) {
+      videoBuffer = Buffer.from(videoPart.data, 'base64');
+    } else if (videoPart?.uri) {
+      const parsedUri = new URL(videoPart.uri);
+      if (
+        parsedUri.protocol !== 'https:' ||
+        parsedUri.hostname !== 'generativelanguage.googleapis.com'
+      ) {
+        throw new Error(`Unexpected video output host: ${parsedUri.origin}`);
+      }
+      const upstream = await fetch(parsedUri, {
+        headers: { 'x-goog-api-key': process.env.GEMINI_API_KEY ?? '' },
+        signal,
+      });
+      if (!upstream.ok) {
+        throw new Error(`Video download from provider failed: HTTP ${upstream.status}`);
+      }
+      videoBuffer = Buffer.from(await upstream.arrayBuffer());
+    } else {
+      throw new Error(
+        `No video output returned by ${job.model} (status: ${interaction.status ?? 'unknown'})`
+      );
+    }
+
+    return { buffer: videoBuffer, mimeType: videoPart?.mime_type || 'video/mp4' };
+  }
+
+  private async runMagicHourVideo(
+    job: AiVideoJob,
+    refLoaded: { record: AiMediaRecord; buffer: Buffer } | null,
+    signal: AbortSignal
+  ): Promise<{ buffer: Buffer; mimeType: string }> {
+    const options = { prompt: job.prompt, duration: job.duration, resolution: job.resolution, model: job.model, signal };
+    const project = refLoaded
+      ? await this.magicHour.createImageToVideoProject({
+          ...options,
+          imageFilePath: await this.magicHour.uploadReferenceImage({
+            buffer: refLoaded.buffer,
+            mimeType: refLoaded.record.mimeType,
+            signal,
+          }),
+        })
+      : await this.magicHour.createTextToVideoProject({ ...options, aspectRatio: job.aspectRatio });
+    job.providerInteractionId = project.id;
+    this.saveJobs();
+    const done = await this.magicHour.waitForVideoProject(project.id, { signal });
+    const url = done.downloads[0]?.url;
+    if (!url) throw new AiProviderError(502, 'provider_error', 'Magic Hour returned no video.');
+    const out = await this.magicHour.downloadOutputBuffer(url, 100 * 1024 * 1024, signal);
+    return { buffer: out.buffer, mimeType: out.mimeType.startsWith('video/') ? out.mimeType : 'video/mp4' };
+  }
+
   public getOwnedVideoJob(jobId: string, ownerUid: string): AiVideoJob | null {
     const job = this.jobs.get(jobId);
     if (!job || job.ownerUid !== ownerUid) return null;
@@ -1135,6 +1431,9 @@ export class WaqasAiService {
       this.controllers.delete(jobId);
     }
     this.idempotencyIndex.delete(`${job.ownerUid}:${job.idempotencyKey}`);
+    if (job.provider === 'magic-hour' && job.providerInteractionId) {
+      void this.magicHour.deleteVideoProject(job.providerInteractionId);
+    }
     this.saveJobs();
     return job;
   }
