@@ -52,11 +52,16 @@ export const ALLOWED_AI_UPLOAD_MIMES = new Set([
   'audio/mpeg',
   'audio/mp3',
   'audio/wav',
+  'audio/wave',
   'audio/x-wav',
   'audio/webm',
   'audio/ogg',
   'audio/mp4',
+  'audio/x-m4a',
   'audio/m4a',
+  'audio/aac',
+  'audio/flac',
+  'audio/3gpp',
   'application/pdf',
   'text/plain',
   'text/markdown',
@@ -69,8 +74,56 @@ export function sanitizeAiMimeType(rawMime: string): string {
   if (clean === 'image/jpg') return 'image/jpeg';
   if (clean === 'audio/mp3') return 'audio/mpeg';
   if (clean === 'audio/x-wav' || clean === 'audio/wave') return 'audio/wav';
-  if (clean === 'audio/m4a') return 'audio/mp4';
+  if (clean === 'audio/m4a' || clean === 'audio/x-m4a') return 'audio/mp4';
   return clean;
+}
+
+export function inferAiMimeFromName(originalName?: string): string {
+  const ext = (originalName || '').split('.').pop()?.trim().toLowerCase() || '';
+  switch (ext) {
+    case 'jpg':
+    case 'jpeg':
+      return 'image/jpeg';
+    case 'png':
+      return 'image/png';
+    case 'webp':
+      return 'image/webp';
+    case 'gif':
+      return 'image/gif';
+    case 'mp4':
+    case 'm4v':
+      return 'video/mp4';
+    case 'mov':
+      return 'video/quicktime';
+    case 'webm':
+      return 'audio/webm';
+    case 'mp3':
+      return 'audio/mpeg';
+    case 'wav':
+      return 'audio/wav';
+    case 'ogg':
+      return 'audio/ogg';
+    case 'm4a':
+      return 'audio/mp4';
+    case 'aac':
+      return 'audio/aac';
+    case 'flac':
+      return 'audio/flac';
+    case '3gp':
+      return 'audio/3gpp';
+    case 'pdf':
+      return 'application/pdf';
+    case 'txt':
+      return 'text/plain';
+    case 'md':
+      return 'text/markdown';
+    case 'csv':
+      return 'text/csv';
+    case 'json':
+      return 'application/json';
+    default:
+      return '';
+  }
 }
 
 export function classifyAiMediaKind(mimeType: string): AiMediaKind {
@@ -81,9 +134,17 @@ export function classifyAiMediaKind(mimeType: string): AiMediaKind {
   return 'document';
 }
 
-export function sniffAiBufferMime(buffer: Buffer, declaredMime: string): string | null {
-  const norm = sanitizeAiMimeType(declaredMime);
-  if (!ALLOWED_AI_UPLOAD_MIMES.has(norm) && !norm.startsWith('video/')) {
+export function sniffAiBufferMime(
+  buffer: Buffer,
+  declaredMime: string,
+  originalName?: string
+): string | null {
+  const rawNorm = sanitizeAiMimeType(declaredMime);
+  const inferred = inferAiMimeFromName(originalName);
+  const isGenericDeclared = !rawNorm || rawNorm === 'application/octet-stream';
+  const norm = isGenericDeclared ? inferred : rawNorm;
+
+  if (!isGenericDeclared && !ALLOWED_AI_UPLOAD_MIMES.has(norm) && !norm.startsWith('video/')) {
     return null;
   }
   if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
@@ -122,7 +183,7 @@ export function sniffAiBufferMime(buffer: Buffer, declaredMime: string): string 
     return 'audio/ogg';
   }
   if (buffer.length >= 4 && buffer[0] === 0x1a && buffer[1] === 0x45 && buffer[2] === 0xdf && buffer[3] === 0xa3) {
-    return norm.startsWith('audio/') ? 'audio/webm' : 'video/webm';
+    return norm.startsWith('video/') ? 'video/webm' : 'audio/webm';
   }
   if (buffer.length >= 12 && buffer.subarray(4, 8).toString('ascii') === 'ftyp') {
     return norm.startsWith('audio/') ? 'audio/mp4' : 'video/mp4';
@@ -134,7 +195,10 @@ export function sniffAiBufferMime(buffer: Buffer, declaredMime: string): string 
   ) {
     return 'audio/mpeg';
   }
-  // Allow verified UTF-8 text formats
+  if (buffer.length >= 4 && buffer.subarray(0, 4).toString('ascii') === 'fLaC') {
+    return 'audio/flac';
+  }
+  // Allow verified UTF-8 text formats (including when browsers send application/octet-stream with a text extension)
   if (
     norm === 'text/plain' ||
     norm === 'text/markdown' ||

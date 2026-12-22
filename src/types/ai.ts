@@ -1,4 +1,5 @@
 export type AiRequestMode = 'auto' | 'chat' | 'image' | 'video';
+export type AiSelectedProvider = 'groq' | 'magic-hour';
 export type AiMessageRole = 'user' | 'assistant';
 export type AiMessageType = 'text' | 'image' | 'video' | 'document' | 'audio';
 export type AiVideoJobStatus =
@@ -108,6 +109,12 @@ export interface AiUsageReport {
 
 export interface AiPublicConfig {
   geminiConfigured: boolean;
+  groqConfigured?: boolean;
+  openRouterConfigured?: boolean;
+  magicHourConfigured?: boolean;
+  activeTextProvider?: string;
+  activeImageProvider?: string;
+  activeVideoProvider?: string;
   models: {
     text: string;
     image: string;
@@ -125,6 +132,18 @@ export interface AiPublicConfig {
   videoAspectRatios: string[];
   videoDurations: string[];
   videoResolutions: string[];
+}
+
+export interface AiCreditsReport {
+  configured: boolean;
+  credits?: number;
+  plan?: string;
+  estimatedImageCredits: number;
+  estimatedVideo4sCredits: number;
+  estimatedVideo5sCredits: number;
+  canGenerateImage?: boolean;
+  canGenerateVideo4s?: boolean;
+  error?: string;
 }
 
 export interface AiAttachmentDraft {

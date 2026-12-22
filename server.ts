@@ -625,23 +625,26 @@ const upload = multer({
   },
   fileFilter: (req, file, cb) => {
     const rawMime = (file.mimetype || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+    const inferredMime = inferMediaMimeByExtension(file.originalname || '');
+    const normalizedMime =
+      rawMime === 'image/jpg'
+        ? 'image/jpeg'
+        : rawMime && rawMime !== 'application/octet-stream'
+          ? rawMime
+          : inferredMime || rawMime;
     const isAvatar = req.query.purpose === 'avatar';
     if (isAvatar) {
-      const effectiveMime =
-        rawMime && rawMime !== 'application/octet-stream'
-          ? rawMime
-          : inferMediaMimeByExtension(file.originalname || '');
-      if (AVATAR_MIME_TYPES.has(effectiveMime)) {
+      if (AVATAR_MIME_TYPES.has(normalizedMime)) {
         cb(null, true);
       } else {
-        cb(new Error(`Profile photos must be JPEG, PNG, WebP, or GIF images (received ${effectiveMime || rawMime}).`));
+        cb(new Error(`Profile photos must be JPEG, PNG, WebP, or GIF images (received ${normalizedMime || rawMime}).`));
       }
       return;
     }
-    if (isAllowedChatMime(rawMime)) {
+    if (isAllowedChatMime(normalizedMime)) {
       cb(null, true);
     } else {
-      cb(new Error(`Unsupported file type: ${rawMime}`));
+      cb(new Error(`Unsupported file type: ${normalizedMime || rawMime}`));
     }
   },
 });
@@ -897,6 +900,48 @@ async function startServer(): Promise<void> {
     message: { error: 'Chunk upload rate limit exceeded. Please wait a moment and resume.' },
   });
 
+  // Safe CORS support for trusted origins (Railway, AI Studio previews, APP_URL, CORS_ORIGINS)
+  const configuredOrigins = new Set(
+    [
+      process.env.APP_URL || '',
+      ...(process.env.CORS_ORIGINS || '').split(','),
+      ...(process.env.ALLOWED_ORIGINS || '').split(','),
+    ]
+      .map((s) => s.trim().replace(/\/+$/, ''))
+      .filter((s) => /^https?:\/\//i.test(s))
+  );
+  const isAllowedCorsOrigin = (origin: string): boolean => {
+    const clean = origin.trim().replace(/\/+$/, '');
+    if (!clean) return false;
+    if (configuredOrigins.has(clean)) return true;
+    try {
+      const u = new URL(clean);
+      const h = u.hostname.toLowerCase();
+      if (h === 'localhost' || h === '127.0.0.1') return true;
+      if (u.protocol === 'https:' && (h.endsWith('.railway.app') || h.endsWith('.run.app'))) {
+        return true;
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  };
+  app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+    const origin = String(req.headers.origin || '');
+    if (origin && isAllowedCorsOrigin(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization,Content-Type,X-Requested-With');
+    }
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   app.use('/api', apiLimiter);
 
   // Health check (non-secret runtime diagnostics)
@@ -1100,7 +1145,7 @@ async function startServer(): Promise<void> {
           try {
             const maxAllowed = maxBytesForMime(effectiveMime, purpose);
             if (req.file.size > maxAllowed) {
-              res.status(400).json({
+              res.status(413).json({
                 error: sizeLimitMessage(effectiveMime, purpose),
                 source: 'storage',
               });
@@ -1706,6 +1751,12 @@ async function startServer(): Promise<void> {
     const cfg = waqasAiService.getConfig();
     res.json({
       geminiConfigured: cfg.geminiConfigured,
+      groqConfigured: cfg.groqConfigured,
+      openRouterConfigured: cfg.openRouterConfigured,
+      magicHourConfigured: cfg.magicHourConfigured,
+      activeTextProvider: cfg.activeTextProvider,
+      activeImageProvider: cfg.activeImageProvider,
+      activeVideoProvider: cfg.activeVideoProvider,
       models: {
         text: cfg.textModel,
         image: cfg.imageModel,
@@ -1726,6 +1777,11 @@ async function startServer(): Promise<void> {
     });
   });
 
+  app.get('/api/ai/credits', requireFirebaseAuth, async (_req: AuthenticatedRequest, res: Response) => {
+    const info = await waqasAiService.getMagicHourCredits();
+    res.json(info);
+  });
+
   app.get('/api/ai/usage', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
     const uid = req.authUid!;
     const includeAdmin = waqasAiService.isOwner(uid, req.authEmail);
@@ -1736,47 +1792,60 @@ async function startServer(): Promise<void> {
     '/api/ai/upload',
     aiRateLimiter,
     requireFirebaseAuth,
-    aiMediaUpload.single('file'),
     (req: AuthenticatedRequest, res: Response) => {
-      const uid = req.authUid!;
-      const file = req.file;
-      if (!file || !file.buffer || file.buffer.length === 0) {
-        res.status(400).json({ error: 'Please select a valid file to upload.' });
-        return;
-      }
-      const conversationId = String(req.body?.conversationId || 'default').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128) || 'default';
-      const sniffed = sniffAiBufferMime(file.buffer, file.mimetype || '');
-      if (!sniffed) {
-        res.status(400).json({
-          error: 'Unsupported or invalid file format. Allowed: images (JPG/PNG/WEBP/GIF), PDF, TXT/MD/CSV/JSON, and audio (MP3/WAV/OGG/WEBM/M4A).',
-        });
-        return;
-      }
-      try {
-        const record = waqasAiMediaStore.saveBuffer({
-          ownerUid: uid,
-          conversationId,
-          buffer: file.buffer,
-          mimeType: sniffed,
-          originalName: file.originalname || 'attachment',
-          source: 'uploaded',
-        });
-        const minted = waqasAiMediaStore.mintMediaToken(record.filename, uid);
-        res.json({
-          ok: true,
-          filename: record.filename,
-          kind: record.kind,
-          mimeType: record.mimeType,
-          originalName: record.originalName,
-          sizeBytes: record.sizeBytes,
-          mediaUrl: `/api/ai/media/${record.filename}`,
-          previewUrl: minted
-            ? `/api/ai/media/${record.filename}?token=${encodeURIComponent(minted.token)}`
-            : `/api/ai/media/${record.filename}`,
-        });
-      } catch (err) {
-        res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to store uploaded file.' });
-      }
+      aiMediaUpload.single('file')(req, res, (multerErr: unknown) => {
+        if (multerErr) {
+          const code = (multerErr as { code?: string })?.code;
+          const status = code === 'LIMIT_FILE_SIZE' ? 413 : 400;
+          const message =
+            code === 'LIMIT_FILE_SIZE'
+              ? 'File exceeds the 20 MB WAQAS AI attachment limit. Send larger videos/documents in regular chat or pick a smaller file.'
+              : multerErr instanceof Error
+                ? multerErr.message
+                : 'File upload failed.';
+          res.status(status).json({ error: message, code: code || 'upload_error' });
+          return;
+        }
+        const uid = req.authUid!;
+        const file = req.file;
+        if (!file || !file.buffer || file.buffer.length === 0) {
+          res.status(400).json({ error: 'Please select a valid file to upload.' });
+          return;
+        }
+        const conversationId = String(req.body?.conversationId || 'default').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128) || 'default';
+        const sniffed = sniffAiBufferMime(file.buffer, file.mimetype || '', file.originalname || '');
+        if (!sniffed) {
+          res.status(400).json({
+            error: 'Unsupported or invalid file format. Allowed: images (JPG/PNG/WEBP/GIF), PDF, TXT/MD/CSV/JSON, audio (MP3/WAV/OGG/WEBM/M4A/AAC/FLAC), and short videos (MP4/WEBM/MOV).',
+          });
+          return;
+        }
+        try {
+          const record = waqasAiMediaStore.saveBuffer({
+            ownerUid: uid,
+            conversationId,
+            buffer: file.buffer,
+            mimeType: sniffed,
+            originalName: file.originalname || 'attachment',
+            source: 'uploaded',
+          });
+          const minted = waqasAiMediaStore.mintMediaToken(record.filename, uid);
+          res.json({
+            ok: true,
+            filename: record.filename,
+            kind: record.kind,
+            mimeType: record.mimeType,
+            originalName: record.originalName,
+            sizeBytes: record.sizeBytes,
+            mediaUrl: `/api/ai/media/${record.filename}`,
+            previewUrl: minted
+              ? `/api/ai/media/${record.filename}?token=${encodeURIComponent(minted.token)}`
+              : `/api/ai/media/${record.filename}`,
+          });
+        } catch (err) {
+          res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to store uploaded file.' });
+        }
+      });
     }
   );
 
@@ -1797,6 +1866,7 @@ async function startServer(): Promise<void> {
       videoDuration?: string;
       videoResolution?: string;
       idempotencyKey?: string;
+      selectedProvider?: 'groq' | 'magic-hour';
     };
 
     const conversationId = String(body.conversationId || 'default').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128) || 'default';
@@ -1804,6 +1874,8 @@ async function startServer(): Promise<void> {
     const prompt = String(body.prompt || '').trim().slice(0, 12000);
     const explicitMode: AiRequestMode =
       body.mode === 'chat' || body.mode === 'image' || body.mode === 'video' ? body.mode : 'auto';
+    const selectedProvider: 'groq' | 'magic-hour' | undefined =
+      body.selectedProvider === 'groq' || body.selectedProvider === 'magic-hour' ? body.selectedProvider : undefined;
     const attachments = Array.isArray(body.attachments) ? body.attachments.slice(0, 6) : [];
     const history = Array.isArray(body.history) ? body.history.slice(-24) : [];
 
@@ -1835,7 +1907,14 @@ async function startServer(): Promise<void> {
     });
 
     try {
-      waqasAiService.ensureConfigured();
+      const cfg = waqasAiService.getConfig();
+      if (
+        cfg.activeTextProvider === 'unconfigured' &&
+        cfg.activeImageProvider === 'unconfigured' &&
+        cfg.activeVideoProvider === 'unconfigured'
+      ) {
+        waqasAiService.ensureAnyTextProviderConfigured();
+      }
       sendEvent('status', { phase: 'thinking', message: 'Thinking...' });
 
       const intent = await waqasAiService.classifyIntent({
@@ -1846,6 +1925,15 @@ async function startServer(): Promise<void> {
       });
 
       if (intent === 'image_generate' || intent === 'image_edit') {
+        if (selectedProvider === 'groq') {
+          sendEvent('error', {
+            code: 'provider_mismatch',
+            message:
+              'GROQ AI is selected and only supports text chat. Switch to MAGIC HOUR AI at the top of the chat to generate images.',
+          });
+          res.end();
+          return;
+        }
         const quota = waqasAiService.checkQuota(uid, 'image');
         if (!quota.allowed) {
           sendEvent('error', { code: 'daily_limit', message: quota.reason });
@@ -1871,6 +1959,7 @@ async function startServer(): Promise<void> {
             style: body.style,
             highQuality: body.highQuality,
             imageSize: body.imageSize,
+            selectedProvider,
           });
           waqasAiService.recordUsage(uid, 'image', true);
           const minted = waqasAiMediaStore.mintMediaToken(generated.record.filename, uid);
@@ -1886,7 +1975,7 @@ async function startServer(): Promise<void> {
             style: body.style || 'auto',
             caption: generated.caption,
             model: generated.model,
-            provider: 'google-gemini-image',
+            provider: generated.provider,
             editedFrom: refFilename || null,
           });
           sendEvent('done', { intent, model: generated.model });
@@ -1900,6 +1989,15 @@ async function startServer(): Promise<void> {
       }
 
       if (intent === 'video_generate') {
+        if (selectedProvider === 'groq') {
+          sendEvent('error', {
+            code: 'provider_mismatch',
+            message:
+              'GROQ AI is selected and only supports text chat. Switch to MAGIC HOUR AI at the top of the chat to generate videos.',
+          });
+          res.end();
+          return;
+        }
         const quota = waqasAiService.checkQuota(uid, 'video');
         if (!quota.allowed) {
           sendEvent('error', { code: 'daily_limit', message: quota.reason });
@@ -1930,6 +2028,7 @@ async function startServer(): Promise<void> {
             duration: body.videoDuration,
             resolution: body.videoResolution,
             idempotencyKey: body.idempotencyKey,
+            selectedProvider,
           });
           sendEvent('video_job', { job, duplicate });
           sendEvent('done', { intent: 'video_generate', model: job.model, jobId: job.jobId });
@@ -1950,12 +2049,23 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      if (selectedProvider === 'magic-hour') {
+        sendEvent('error', {
+          code: 'provider_mismatch',
+          message:
+            'MAGIC HOUR AI is selected and supports image and video generation. Switch to GROQ AI at the top of the chat for text conversations.',
+        });
+        res.end();
+        return;
+      }
+
       sendEvent('status', { phase: 'streaming', intent: 'chat', message: 'Thinking...' });
       const result = await waqasAiService.streamChat({
         ownerUid: uid,
         history,
         prompt,
         attachments,
+        selectedProvider,
         signal: abortController.signal,
         onDelta: (delta) => sendEvent('delta', { text: delta }),
       });
@@ -1995,12 +2105,15 @@ async function startServer(): Promise<void> {
       style?: string;
       highQuality?: boolean;
       imageSize?: '1K' | '2K' | '4K';
+      selectedProvider?: 'groq' | 'magic-hour';
     };
     const prompt = String(body.prompt || '').trim().slice(0, 4000);
     if (!prompt) {
       res.status(400).json({ error: 'Please describe the image you want to generate or edit.' });
       return;
     }
+    const selectedProvider: 'groq' | 'magic-hour' | undefined =
+      body.selectedProvider === 'groq' || body.selectedProvider === 'magic-hour' ? body.selectedProvider : undefined;
     const conversationId = String(body.conversationId || 'default').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128) || 'default';
     try {
       const generated = await waqasAiService.generateOrEditImage({
@@ -2012,6 +2125,7 @@ async function startServer(): Promise<void> {
         style: body.style,
         highQuality: body.highQuality,
         imageSize: body.imageSize,
+        selectedProvider,
       });
       waqasAiService.recordUsage(uid, 'image', true);
       const minted = waqasAiMediaStore.mintMediaToken(generated.record.filename, uid);
@@ -2027,7 +2141,7 @@ async function startServer(): Promise<void> {
         aspectRatio: generated.aspectRatio,
         caption: generated.caption,
         model: generated.model,
-        provider: 'google-gemini-image',
+        provider: generated.provider,
       });
     } catch (err) {
       waqasAiService.recordUsage(uid, 'image', false);
@@ -2052,6 +2166,7 @@ async function startServer(): Promise<void> {
       duration?: string;
       resolution?: string;
       idempotencyKey?: string;
+      selectedProvider?: 'groq' | 'magic-hour';
     };
     const prompt = String(body.prompt || '').trim().slice(0, 4000);
     const refFilename = body.referenceFilename ? path.basename(String(body.referenceFilename)) : undefined;
@@ -2059,6 +2174,8 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: 'Please describe the video scene or attach a photo to animate.' });
       return;
     }
+    const selectedProvider: 'groq' | 'magic-hour' | undefined =
+      body.selectedProvider === 'groq' || body.selectedProvider === 'magic-hour' ? body.selectedProvider : undefined;
     const conversationId = String(body.conversationId || 'default').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128) || 'default';
     const messageId = String(body.messageId || `ai_vid_${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
     try {
@@ -2072,6 +2189,7 @@ async function startServer(): Promise<void> {
         duration: body.duration,
         resolution: body.resolution,
         idempotencyKey: body.idempotencyKey,
+        selectedProvider,
       });
       res.status(202).json({ ok: true, job, duplicate });
     } catch (err) {
@@ -2114,28 +2232,45 @@ async function startServer(): Promise<void> {
     '/api/ai/transcribe',
     aiRateLimiter,
     requireFirebaseAuth,
-    aiMediaUpload.single('audio'),
-    async (req: AuthenticatedRequest, res: Response) => {
-      const file = req.file;
-      if (!file || !file.buffer || file.buffer.length === 0) {
-        res.status(400).json({ error: 'Audio recording is required for transcription.' });
-        return;
-      }
-      const sniffed = sniffAiBufferMime(file.buffer, file.mimetype || 'audio/webm');
-      if (!sniffed || (!sniffed.startsWith('audio/') && sniffed !== 'video/webm')) {
-        res.status(400).json({ error: 'Unsupported audio recording format.' });
-        return;
-      }
-      try {
-        const result = await waqasAiService.transcribeAudio({
-          buffer: file.buffer,
-          mimeType: sniffed === 'video/webm' ? 'audio/webm' : sniffed,
-        });
-        res.json({ ok: true, text: result.text, model: result.model });
-      } catch (err) {
-        const mapped = mapUpstreamAiError(err, 'audio');
-        res.status(mapped.status).json({ error: mapped.message, code: mapped.code });
-      }
+    (req: AuthenticatedRequest, res: Response) => {
+      aiMediaUpload.single('audio')(req, res, async (multerErr: unknown) => {
+        if (multerErr) {
+          const code = (multerErr as { code?: string })?.code;
+          const status = code === 'LIMIT_FILE_SIZE' ? 413 : 400;
+          const message =
+            code === 'LIMIT_FILE_SIZE'
+              ? 'Audio recording exceeds the 20 MB upload limit.'
+              : multerErr instanceof Error
+                ? multerErr.message
+                : 'Audio upload failed.';
+          res.status(status).json({ error: message, code: code || 'upload_error' });
+          return;
+        }
+        const file = req.file;
+        if (!file || !file.buffer || file.buffer.length === 0) {
+          res.status(400).json({ error: 'Audio recording is required for transcription.' });
+          return;
+        }
+        const sniffed = sniffAiBufferMime(
+          file.buffer,
+          file.mimetype || 'audio/webm',
+          file.originalname || 'voice.webm'
+        );
+        if (!sniffed || (!sniffed.startsWith('audio/') && sniffed !== 'video/webm')) {
+          res.status(400).json({ error: 'Unsupported audio recording format.' });
+          return;
+        }
+        try {
+          const result = await waqasAiService.transcribeAudio({
+            buffer: file.buffer,
+            mimeType: sniffed === 'video/webm' ? 'audio/webm' : sniffed,
+          });
+          res.json({ ok: true, text: result.text, model: result.model });
+        } catch (err) {
+          const mapped = mapUpstreamAiError(err, 'audio');
+          res.status(mapped.status).json({ error: mapped.message, code: mapped.code });
+        }
+      });
     }
   );
 
@@ -5021,6 +5156,29 @@ async function startServer(): Promise<void> {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
+
+  // Ensure API errors always return JSON instead of HTML error pages
+  app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    const rec = err as { status?: number; statusCode?: number; type?: string; message?: string } | undefined;
+    const status =
+      rec?.type === 'entity.too.large'
+        ? 413
+        : typeof rec?.status === 'number'
+          ? rec.status
+          : typeof rec?.statusCode === 'number'
+            ? rec.statusCode
+            : 500;
+    const message =
+      rec?.type === 'entity.too.large'
+        ? 'Request payload is too large.'
+        : rec?.message || 'Unexpected server error.';
+    if (!res.headersSent) {
+      res.status(status).json({ error: message });
+    }
+  });
+
+  server.requestTimeout = 300_000;
+  server.headersTimeout = 65_000;
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`WAQAS CHAT server listening on http://0.0.0.0:${PORT}`);

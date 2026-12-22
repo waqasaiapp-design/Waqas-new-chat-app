@@ -36,6 +36,7 @@ import {
   deleteAiMessageOnly,
   deriveConversationTitle,
   fetchAiConfig,
+  fetchAiCredits,
   fetchAiUsage,
   generateAiImageApi,
   mintAiMediaToken,
@@ -56,6 +57,7 @@ import { uploadMediaFile } from '../lib/mediaUpload';
 import {
   AiAttachmentDraft,
   AiConversation,
+  AiCreditsReport,
   AiMessage,
   AiPublicConfig,
   AiRequestMode,
@@ -160,6 +162,7 @@ export const WaqasAiThread: React.FC<WaqasAiThreadProps> = ({
   const [showUsage, setShowUsage] = useState(false);
   const [aiConfig, setAiConfig] = useState<AiPublicConfig | null>(null);
   const [usage, setUsage] = useState<AiUsageReport | null>(null);
+  const [creditsInfo, setCreditsInfo] = useState<AiCreditsReport | null>(null);
 
   // Voice STT & TTS
   const [recording, setRecording] = useState(false);
@@ -661,7 +664,7 @@ export const WaqasAiThread: React.FC<WaqasAiThreadProps> = ({
           },
           onError: async (err) => {
             gotMediaResult = true;
-            setBannerError(err.message);
+            setBannerError('');
             await saveAiMessage(myProfile.uid, conv.convId, {
               id: assistantMsgId,
               role: 'assistant',
@@ -676,13 +679,18 @@ export const WaqasAiThread: React.FC<WaqasAiThreadProps> = ({
       );
 
       if (!gotMediaResult && accumulated.trim()) {
+        const provider = finalModel.startsWith('groq-free:')
+          ? 'groq-free'
+          : finalModel.startsWith('openrouter-free:')
+            ? 'openrouter-free'
+            : 'google-gemini';
         await saveAiMessage(myProfile.uid, conv.convId, {
           id: assistantMsgId,
           role: 'assistant',
           type: 'text',
           text: accumulated,
           model: finalModel,
-          provider: 'google-gemini',
+          provider,
           createdAtMs: Date.now(),
         });
         await touchAiConversationSummary(
@@ -696,13 +704,18 @@ export const WaqasAiThread: React.FC<WaqasAiThreadProps> = ({
       if (!abortController.signal.aborted) {
         setBannerError(err instanceof Error ? err.message : 'Request failed.');
       } else if (accumulated.trim()) {
+        const provider = finalModel.startsWith('groq-free:')
+          ? 'groq-free'
+          : finalModel.startsWith('openrouter-free:')
+            ? 'openrouter-free'
+            : 'google-gemini';
         await saveAiMessage(myProfile.uid, conv.convId, {
           id: assistantMsgId,
           role: 'assistant',
           type: 'text',
           text: accumulated,
           model: finalModel,
-          provider: 'google-gemini',
+          provider,
           createdAtMs: Date.now(),
         });
       }
@@ -1072,9 +1085,15 @@ export const WaqasAiThread: React.FC<WaqasAiThreadProps> = ({
           <button
             type="button"
             onClick={() => {
-              setShowUsage((v) => !v);
+              const next = !showUsage;
+              setShowUsage(next);
               setShowHistory(false);
               void refreshUsage();
+              if (next) {
+                fetchAiCredits()
+                  .then((info) => setCreditsInfo(info))
+                  .catch(() => undefined);
+              }
             }}
             className="p-2 rounded-full hover:bg-emerald-50 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
             title={isUr ? 'استعمال اور حد' : 'Usage & Limits'}
@@ -1131,6 +1150,47 @@ export const WaqasAiThread: React.FC<WaqasAiThreadProps> = ({
           ) : (
             <p className="text-slate-500">{isUr ? 'لوڈ ہو رہا ہے...' : 'Loading usage...'}</p>
           )}
+          <div className="mt-2.5 pt-2 border-t border-slate-200 dark:border-slate-700 space-y-1 text-[10px]">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-600 dark:text-slate-300">
+                {isUr ? 'ٹیکسٹ چیٹ (Groq)' : 'Text Chat (Groq)'}
+              </span>
+              <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                {isUr ? 'مفت (Free Tier)' : 'Free Tier'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-600 dark:text-slate-300">
+                {isUr ? 'تصویر (z-image-turbo 640px)' : 'Image (z-image-turbo 640px)'}
+              </span>
+              <span className="font-medium text-amber-700 dark:text-amber-400">
+                {isUr
+                  ? `~${creditsInfo?.estimatedImageCredits ?? 5} کریڈٹس فی تصویر`
+                  : `~${creditsInfo?.estimatedImageCredits ?? 5} credits / image`}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-600 dark:text-slate-300">
+                {isUr ? 'ویڈیو (ltx-2.5 480p)' : 'Video (ltx-2.5 480p)'}
+              </span>
+              <span className="font-medium text-amber-700 dark:text-amber-400">
+                {isUr
+                  ? `~${creditsInfo?.estimatedVideo4sCredits ?? 96} (4s) / ~${creditsInfo?.estimatedVideo5sCredits ?? 120} (5s) کریڈٹس`
+                  : `~${creditsInfo?.estimatedVideo4sCredits ?? 96} (4s) / ~${creditsInfo?.estimatedVideo5sCredits ?? 120} (5s) credits`}
+              </span>
+            </div>
+            {creditsInfo?.configured && typeof creditsInfo.credits === 'number' && (
+              <div className="flex items-center justify-between gap-2 pt-1 text-slate-700 dark:text-slate-200">
+                <span className="font-semibold">
+                  {isUr ? 'Magic Hour موجودہ بیلنس:' : 'Magic Hour Balance:'}
+                </span>
+                <span className="font-bold tabular-nums">
+                  {creditsInfo.credits} {isUr ? 'کریڈٹس' : 'credits'}
+                  {creditsInfo.plan ? ` · ${creditsInfo.plan}` : ''}
+                </span>
+              </div>
+            )}
+          </div>
           <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-[10px] text-slate-500">
             {aiConfig && (
               <span>
@@ -1138,9 +1198,13 @@ export const WaqasAiThread: React.FC<WaqasAiThreadProps> = ({
               </span>
             )}
             <span>
-              {isUr
-                ? 'تصویر اور ویڈیو جنریشن بلنگ والے Gemini API کوٹے کے مطابق کام کرتی ہے۔'
-                : 'Image and video generation require an active billing-enabled provider quota.'}
+              {aiConfig?.magicHourConfigured
+                ? isUr
+                  ? 'آٹومیٹک بلنگ یا کریڈٹ خریداری کبھی فعال نہیں کی جاتی۔'
+                  : 'Automatic billing and credit purchases are never enabled.'
+                : isUr
+                  ? 'تصویر اور ویڈیو جنریشن کے لیے MAGIC_HOUR_API_KEY درکار ہے۔'
+                  : 'Image and video generation require MAGIC_HOUR_API_KEY on the server.'}
             </span>
           </div>
           {usage?.ownerSummary && (
@@ -1561,9 +1625,29 @@ export const WaqasAiThread: React.FC<WaqasAiThreadProps> = ({
                   {(isUser || msg.type === 'text') && (
                     <>
                       {msg.error && !msg.text ? (
-                        <div className="flex items-start gap-2 text-xs text-rose-700 dark:text-rose-300">
-                          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                          <span>{msg.error}</span>
+                        <div className="space-y-1.5 text-xs text-rose-700 dark:text-rose-300">
+                          <div className="flex items-start gap-2">
+                            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                            <div className="space-y-1">
+                              <span>{msg.error}</span>
+                              {msg.error.toLowerCase().includes('invalid or expired authentication token') && (
+                                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                                  {isUr
+                                    ? 'پرانا سیشن ایرر (آتھینٹیکیشن بگ ٹھیک کر دیا گیا ہے) — اسے ہٹانے کے لیے نیچے "ہٹائیں" دبائیں۔'
+                                    : 'Old error from before the auth fix. Tap Dismiss to remove it.'}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+                          {activeConv && (
+                            <button
+                              type="button"
+                              onClick={() => void deleteAiMessageOnly(myProfile.uid, activeConv.convId, msg)}
+                              className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 underline hover:text-rose-600"
+                            >
+                              {isUr ? 'یہ پرانا ایرر ہٹائیں' : 'Dismiss'}
+                            </button>
+                          )}
                         </div>
                       ) : isUser ? (
                         msg.text ? (

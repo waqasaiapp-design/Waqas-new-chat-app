@@ -25,6 +25,7 @@ import {
   AiMessage,
   AiPublicConfig,
   AiRequestMode,
+  AiSelectedProvider,
   AiUsageReport,
   AiVideoJobDTO,
   AiVideoJobStatus,
@@ -101,6 +102,45 @@ async function getAuthHeaders(
   };
 }
 
+function formatNetworkError(err: unknown, context = 'request'): string {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return 'You appear to be offline. Check your internet connection and try again.';
+  }
+  const msg = err instanceof Error ? err.message : String(err || '');
+  const name = err instanceof Error ? err.name : '';
+  if (name === 'AbortError' || name === 'TimeoutError' || msg.toLowerCase().includes('timed out')) {
+    return `Server ${context} timed out. Please check your connection and try again.`;
+  }
+  if (/failed to fetch|networkerror|load failed/i.test(msg)) {
+    return `Could not reach the WAQAS CHAT server during ${context}. Please verify your internet connection and try again.`;
+  }
+  return msg || `Network error during ${context}.`;
+}
+
+async function fetchWithOptionalTimeout(
+  input: string,
+  init: RequestInit,
+  timeoutMs: number | null,
+  context: string
+): Promise<Response> {
+  if (!timeoutMs || init.signal) {
+    try {
+      return await fetch(input, init);
+    } catch (err) {
+      throw new Error(formatNetworkError(err, context));
+    }
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } catch (err) {
+    throw new Error(formatNetworkError(err, context));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Executes an authenticated request to the WAQAS AI backend.
  * Retries exactly once with a force-refreshed Firebase ID token if the backend returns HTTP 401.
@@ -108,29 +148,43 @@ async function getAuthHeaders(
 async function authorizedFetch(
   input: string,
   init: RequestInit = {},
-  extraHeaders?: Record<string, string>
+  extraHeaders?: Record<string, string>,
+  timeoutMs: number | null = 30_000
 ): Promise<Response> {
+  const isUpload = typeof FormData !== 'undefined' && init.body instanceof FormData;
+  const effectiveTimeout = input.includes('/chat/stream') ? null : isUpload ? 90_000 : timeoutMs;
+  const context = isUpload ? 'file upload' : 'request';
   const baseHeaders = await getAuthHeaders(extraHeaders, false);
-  const res = await fetch(input, {
-    ...init,
-    headers: {
-      ...baseHeaders,
-      ...(init.headers as Record<string, string> | undefined),
+  const res = await fetchWithOptionalTimeout(
+    input,
+    {
+      ...init,
+      headers: {
+        ...baseHeaders,
+        ...(init.headers as Record<string, string> | undefined),
+      },
+      cache: 'no-store',
     },
-    cache: 'no-store',
-  });
+    effectiveTimeout,
+    context
+  );
 
   if (res.status === 401 && auth.currentUser) {
     try {
       const freshHeaders = await getAuthHeaders(extraHeaders, true);
-      return await fetch(input, {
-        ...init,
-        headers: {
-          ...freshHeaders,
-          ...(init.headers as Record<string, string> | undefined),
+      return await fetchWithOptionalTimeout(
+        input,
+        {
+          ...init,
+          headers: {
+            ...freshHeaders,
+            ...(init.headers as Record<string, string> | undefined),
+          },
+          cache: 'no-store',
         },
-        cache: 'no-store',
-      });
+        effectiveTimeout,
+        context
+      );
     } catch {
       return res;
     }
@@ -385,6 +439,15 @@ export async function fetchAiUsage(): Promise<AiUsageReport> {
   return (await res.json()) as AiUsageReport;
 }
 
+export async function fetchAiCredits(): Promise<import('../types/ai').AiCreditsReport> {
+  const res = await authorizedFetch('/api/ai/credits');
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { error?: string; message?: string };
+    throw new Error(err.error || err.message || 'Unable to check AI credits.');
+  }
+  return (await res.json()) as import('../types/ai').AiCreditsReport;
+}
+
 export async function uploadAiAttachment(
   file: File,
   conversationId: string
@@ -396,7 +459,8 @@ export async function uploadAiAttachment(
     method: 'POST',
     body: form,
   });
-  const data = (await res.json().catch(() => ({}))) as {
+  const rawText = await res.text().catch(() => '');
+  let data: {
     ok?: boolean;
     filename?: string;
     kind?: 'image' | 'video' | 'audio' | 'document';
@@ -406,9 +470,21 @@ export async function uploadAiAttachment(
     mediaUrl?: string;
     previewUrl?: string;
     error?: string;
-  };
+  } = {};
+  if (rawText) {
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      data = { error: `Upload failed (HTTP ${res.status}).` };
+    }
+  }
   if (!res.ok || !data.filename || !data.mediaUrl) {
-    throw new Error(data.error || 'Failed to upload file.');
+    throw new Error(
+      data.error ||
+        (res.status === 413
+          ? 'File exceeds the 20 MB WAQAS AI attachment limit.'
+          : `Failed to upload file (HTTP ${res.status}).`)
+    );
   }
   return {
     filename: data.filename,
@@ -497,6 +573,7 @@ export async function streamAiChat(
     videoDuration?: string;
     videoResolution?: string;
     idempotencyKey?: string;
+    selectedProvider?: AiSelectedProvider;
   },
   callbacks: StreamAiCallbacks,
   signal?: AbortSignal
@@ -611,6 +688,7 @@ export async function generateAiImageApi(params: {
   style?: string;
   highQuality?: boolean;
   imageSize?: '1K' | '2K' | '4K';
+  selectedProvider?: AiSelectedProvider;
 }): Promise<{
   filename: string;
   mediaUrl: string;
@@ -656,6 +734,7 @@ export async function submitAiVideoJobApi(params: {
   duration?: string;
   resolution?: string;
   idempotencyKey?: string;
+  selectedProvider?: AiSelectedProvider;
 }): Promise<{ job: AiVideoJobDTO; duplicate: boolean }> {
   const res = await authorizedFetch(
     '/api/ai/video',

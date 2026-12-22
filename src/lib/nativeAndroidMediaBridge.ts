@@ -2,7 +2,7 @@
  * Native Android MediaStore, Documents, PackageManager & Streaming Bridge Adapter.
  *
  * When WAQAS CHAT runs inside an Android WebView / APK host that injects
- * `window.WaqasAndroidMediaBridge` (see `/android-companion/WaqasMediaStoreBridge.kt`),
+ * `window.WaqasAndroidMediaBridge` (see `/android-companion/app/src/main/java/com/waqaspos/waqaschat/media/WaqasMediaStoreBridge.kt`),
  * this module discovers all accessible Android MediaStore media, documents/archives/APKs,
  * and installed apps/games automatically — and supports memory-safe chunked binary streaming.
  *

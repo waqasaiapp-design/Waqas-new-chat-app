@@ -92,6 +92,8 @@ export interface ServerMediaLimits {
 }
 
 let cachedServerMediaLimits: ServerMediaLimits | null | undefined;
+let cachedServerMediaLimitsAt = 0;
+const SERVER_LIMITS_TTL_MS = 60_000;
 let serverLimitsPromise: Promise<ServerMediaLimits | null> | null = null;
 
 export function inferMediaMime(file: { name?: string; type?: string }): string {
@@ -119,7 +121,10 @@ export function withInferredMime(file: File): File {
 }
 
 export async function getServerMediaLimits(): Promise<ServerMediaLimits | null> {
-  if (cachedServerMediaLimits !== undefined) {
+  if (
+    cachedServerMediaLimits !== undefined &&
+    Date.now() - cachedServerMediaLimitsAt < SERVER_LIMITS_TTL_MS
+  ) {
     return cachedServerMediaLimits;
   }
   if (serverLimitsPromise) {
@@ -156,6 +161,7 @@ export async function getServerMediaLimits(): Promise<ServerMediaLimits | null> 
         mediaStorageProvider: data.mediaStorageProvider,
       };
       cachedServerMediaLimits = limits;
+      cachedServerMediaLimitsAt = Date.now();
       return limits;
     } catch {
       return null;
@@ -218,6 +224,7 @@ function uploadSingleXhr(
         ? '/api/media/upload?purpose=chat'
         : `/api/media/upload?purpose=${encodeURIComponent(purpose)}`;
     xhr.open('POST', endpoint, true);
+    xhr.timeout = 120_000;
     xhr.setRequestHeader('Authorization', `Bearer ${token}`);
 
     xhr.upload.onprogress = (evt) => {
@@ -251,7 +258,21 @@ function uploadSingleXhr(
     };
 
     xhr.onerror = () => {
-      reject(new MediaStorageError('Media Storage error: Network error during file upload.'));
+      reject(
+        new MediaStorageError(
+          typeof navigator !== 'undefined' && !navigator.onLine
+            ? 'Media Storage error: You appear to be offline. Please reconnect and try again.'
+            : 'Media Storage error: Network error during file upload. Please check your connection and try again.'
+        )
+      );
+    };
+
+    xhr.ontimeout = () => {
+      reject(
+        new MediaStorageError(
+          'Media Storage error: File upload timed out. Try a smaller file or check your internet speed.'
+        )
+      );
     };
 
     xhr.onabort = () => {
@@ -344,20 +365,29 @@ async function uploadChunkedExpress(
   }
 
   if (!uploadId) {
-    let initRes = await fetch('/api/media/upload/init', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({
-        filename,
-        mimeType,
-        purpose,
-        totalSize,
-        totalChunks,
-      }),
-    });
+    let initRes: Response;
+    try {
+      initRes = await fetch('/api/media/upload/init', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          filename,
+          mimeType,
+          purpose,
+          totalSize,
+          totalChunks,
+        }),
+      });
+    } catch {
+      throw new MediaStorageError(
+        typeof navigator !== 'undefined' && !navigator.onLine
+          ? 'Media Storage error: You appear to be offline. Reconnect and retry the upload.'
+          : 'Media Storage error: Could not reach the upload server. Please try again.'
+      );
+    }
     if (initRes.status === 401 && auth.currentUser) {
       token = await auth.currentUser.getIdToken(true);
       initRes = await fetch('/api/media/upload/init', {
@@ -429,6 +459,7 @@ async function uploadChunkedExpress(
             `/api/media/upload/chunk/${encodeURIComponent(uploadId)}/${idx}`,
             true
           );
+          xhr.timeout = 120_000;
           xhr.setRequestHeader('Authorization', `Bearer ${token}`);
           xhr.setRequestHeader('Content-Type', 'application/octet-stream');
 
@@ -461,6 +492,10 @@ async function uploadChunkedExpress(
           xhr.onerror = () => {
             activeXhr = null;
             reject(new MediaStorageError('Network interruption while uploading chunk.'));
+          };
+          xhr.ontimeout = () => {
+            activeXhr = null;
+            reject(new MediaStorageError(`Chunk ${idx + 1}/${totalChunks} timed out.`));
           };
           xhr.onabort = () => {
             activeXhr = null;
@@ -497,10 +532,17 @@ async function uploadChunkedExpress(
   if (canceled) throw new MediaStorageError('Upload canceled.');
 
   token = await getToken();
-  const completeRes = await fetch(`/api/media/upload/complete/${encodeURIComponent(uploadId)}`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${token}` },
-  });
+  let completeRes: Response;
+  try {
+    completeRes = await fetch(`/api/media/upload/complete/${encodeURIComponent(uploadId)}`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+  } catch {
+    throw new MediaStorageError(
+      'Media Storage error: Network interruption while finalizing upload. Please retry to resume.'
+    );
+  }
   const completeJson = (await completeRes.json().catch(() => ({}))) as
     | (UploadedMediaResult & { error?: undefined })
     | { error?: string };

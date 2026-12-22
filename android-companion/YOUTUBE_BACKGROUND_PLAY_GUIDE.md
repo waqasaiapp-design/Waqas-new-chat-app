@@ -1,43 +1,44 @@
-# WAQAS CHAT — Android Background Playback & Picture-in-Picture Guide
+# WAQAS CHAT — Android Studio Gradle Project & APK Build Guide
 
-Developer: **WAQAS POS SOFTWARE**
+Developer: **WAQAS POS SOFTWARE**  
+Production Railway URL: `https://waqas-new-chat-app-production-ee394337.up.railway.app`
 
-## Architecture Summary
-WAQAS CHAT is a **hybrid Railway-hosted React + Express PWA** with a native Android companion wrapper (`android-companion/`).
+## Included Complete Gradle Project Structure (`android-companion/`)
+- `settings.gradle.kts`
+- `build.gradle.kts`
+- `gradle.properties`
+- `app/build.gradle.kts` (`minSdk = 24`, `targetSdk = 35`, `compileSdk = 35`, debug + release builds)
+- `app/proguard-rules.pro`
+- `app/src/main/AndroidManifest.xml` (`FOREGROUND_SERVICE_MEDIA_PLAYBACK`, `POST_NOTIFICATIONS`, `WAKE_LOCK`, `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`, `supportsPictureInPicture="true"`)
+- `app/src/main/java/com/waqaspos/waqaschat/MainActivity.kt` (Railway URL via `BuildConfig.WAQAS_CHAT_PRODUCTION_URL`)
+- `app/src/main/java/com/waqaspos/waqaschat/media/WaqasMediaStoreBridge.kt`
+- `app/src/main/java/com/waqaspos/waqaschat/media/WaqasYouTubeBackgroundService.kt` (Foreground Service + `MediaSessionCompat` + Play/Pause/Prev/Next/Stop notification + AudioFocus + WakeLock)
+- `app/src/main/java/com/waqaspos/waqaschat/media/WaqasAndroidMediaPlaybackBridge.kt` (JS bridge + PiP + Battery Optimization settings)
+- `app/src/main/res/values/strings.xml`, `themes.xml`, `drawable/ic_media_notif.xml`
 
-- **Web / PWA (Railway):** Uses the official **YouTube Data API v3** (server-side `YOUTUBE_API_KEY`) and **YouTube IFrame Player API**, plus `navigator.mediaSession` lock-screen/Bluetooth controls, in-app **Floating Mini-Player**, and **Document Picture-in-Picture** (where supported by the browser).
-- **Native Android APK (`android-companion/`):** Adds `WaqasYouTubeBackgroundService` (`foregroundServiceType="mediaPlayback"`), `MediaSessionCompat` lock-screen/notification controls (**Play, Pause, Previous, Next, Stop, Title, Channel, Progress**), `AudioManager` audio focus (pauses during phone calls), `PowerManager.PARTIAL_WAKE_LOCK`, and native **Android Picture-in-Picture** (`PictureInPictureParams` on Android 8.0+).
+## How to Build the Debug APK in Android Studio
+> Note: The web container does **not** include Java/Gradle/Android SDK, so compile the APK locally in Android Studio.
 
-> **Policy Notice:** Neither the PWA nor the Android companion ever extracts, downloads, proxies, or bypasses YouTube audio streams or advertisements. Continuous screen-off YouTube playback inside mobile browsers/WebViews still depends on official YouTube rules (such as YouTube Premium) and Android battery optimization settings. No playback survives an explicit Android **Force Stop**.
+1. Open **Android Studio** (Koala/Ladybug or newer with JDK 17).
+2. Click **File → Open** and select the **`android-companion/`** folder.
+3. Let Gradle sync all dependencies (`androidx.core:core-ktx`, `androidx.appcompat`, `androidx.activity:activity-ktx`, `androidx.media:media`, `material`).
+4. Build the debug APK:
+   - Menu: **Build → Build Bundle(s) / APK(s) → Build APK(s)**, **OR**
+   - Terminal inside `android-companion/`:
+     ```bash
+     ./gradlew assembleDebug
+     ```
+5. Output APK path:
+   ```
+   android-companion/app/build/outputs/apk/debug/app-debug.apk
+   ```
 
-## Required Gradle Dependencies (`app/build.gradle`)
-```gradle
-dependencies {
-    implementation "androidx.appcompat:appcompat:1.7.0"
-    implementation "androidx.core:core-ktx:1.13.1"
-    implementation "androidx.media:media:1.7.0"
-}
-```
+## Installing on Your Android Phone
+1. Copy `app-debug.apk` to your phone (USB cable, Drive, or WhatsApp).
+2. Tap the APK file and enable **Install from unknown sources** if prompted.
+3. Open **WAQAS CHAT**, allow **Notifications** (Android 13+), and allow **Media** permissions if you use Gallery/Share.
+4. For best background reliability: tap **App Info → Battery → Unrestricted**.
 
-## Required Android Permissions (Included in `android-companion/AndroidManifest.xml`)
-- `android.permission.INTERNET`
-- `android.permission.FOREGROUND_SERVICE`
-- `android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK` (Android 14+ requirement)
-- `android.permission.POST_NOTIFICATIONS` (runtime prompt on Android 13+)
-- `android.permission.WAKE_LOCK`
-- `android:supportsPictureInPicture="true"` on `.MainActivity`
-
-## Files in `android-companion/`
-- `AndroidManifest.xml` — permissions, PiP flag, `WaqasYouTubeBackgroundService` registration
-- `MainActivity.kt` — registers `window.WaqasAndroidMediaPlaybackBridge`, requests `POST_NOTIFICATIONS`, handles `onUserLeaveHint()` auto-PiP and `onPictureInPictureModeChanged()`
-- `WaqasYouTubeBackgroundService.kt` — Foreground `Service`, `MediaSessionCompat`, `NotificationCompat.MediaStyle`, audio focus, wake lock
-- `WaqasBackgroundMediaBridge.kt` — JavaScript bridge (`startBackgroundPlay`, `updateMetadata`, `stopBackgroundPlay`, `enterPictureInPicture`)
-
-## Required Real Android Device Verification Checklist
-1. Build APK in Android Studio using the `android-companion/` files and install on a real Android phone.
-2. Search real English, Urdu, and Roman Urdu queries (requires `YOUTUBE_API_KEY` set on the Railway backend).
-3. Play a video and tap **Background Play** (allow Notifications when prompted).
-4. Verify the **WAQAS CHAT** media notification appears with title, channel, Previous, Play/Pause, Next, and Stop.
-5. Minimize WAQAS CHAT / open WhatsApp — verify PiP window (if enabled) and notification controls.
-6. Lock the screen and test Play/Pause/Next/Previous from the Android lock screen.
-7. Return to WAQAS CHAT and tap **Stop Background Play** — verify the notification disappears and playback stops cleanly.
+## Important YouTube Policy Notice
+- Uses only official YouTube APIs and the embedded YouTube IFrame Player API — **never** extracts, downloads, or bypasses YouTube audio streams or ads.
+- Continuous screen-off YouTube playback inside an embedded WebView/browser still obeys official YouTube rules (such as YouTube Premium) and Android OS battery limits. No playback can survive an explicit Android **Force Stop**.

@@ -1,22 +1,36 @@
+export interface NativeServiceStateSnapshot {
+  active: boolean;
+  playing: boolean;
+  title: string;
+  channel: string;
+  positionMs: number;
+  durationMs: number;
+}
+
 export interface NativeAndroidMediaPlaybackBridge {
   isNativeBackgroundSupported?: () => boolean;
+  isBackgroundSessionActive?: () => boolean;
+  isPlaybackPlaying?: () => boolean;
+  getServiceStateJson?: () => string;
   isPictureInPictureSupported?: () => boolean;
+  isBatteryOptimizationIgnored?: () => boolean;
   startBackgroundPlay?: (
     title: string,
     channel: string,
     isPlaying: boolean,
     positionSec: number,
     durationSec: number
-  ) => void;
+  ) => boolean | void;
   updateMetadata?: (
     title: string,
     channel: string,
     isPlaying: boolean,
     positionSec: number,
     durationSec: number
-  ) => void;
-  stopBackgroundPlay?: () => void;
+  ) => boolean | void;
+  stopBackgroundPlay?: () => boolean | void;
   enterPictureInPicture?: () => boolean;
+  requestBatteryOptimizationExemption?: () => boolean;
 }
 
 export interface DocumentPipWindow {
@@ -58,6 +72,40 @@ export function detectBackgroundPlaybackRuntime(): BackgroundPlaybackRuntime {
   return 'web-pwa';
 }
 
+export function getNativeServiceState(): NativeServiceStateSnapshot | null {
+  const bridge = getNativeMediaBridge();
+  if (!bridge) return null;
+  try {
+    if (typeof bridge.getServiceStateJson === 'function') {
+      const raw = bridge.getServiceStateJson();
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<NativeServiceStateSnapshot>;
+        return {
+          active: Boolean(parsed.active),
+          playing: Boolean(parsed.playing),
+          title: typeof parsed.title === 'string' ? parsed.title : 'WAQAS CHAT',
+          channel: typeof parsed.channel === 'string' ? parsed.channel : 'YouTube Playback Video',
+          positionMs: typeof parsed.positionMs === 'number' && Number.isFinite(parsed.positionMs) ? Math.max(0, parsed.positionMs) : 0,
+          durationMs: typeof parsed.durationMs === 'number' && Number.isFinite(parsed.durationMs) ? Math.max(0, parsed.durationMs) : 0,
+        };
+      }
+    }
+    if (typeof bridge.isBackgroundSessionActive === 'function') {
+      return {
+        active: Boolean(bridge.isBackgroundSessionActive()),
+        playing: Boolean(bridge.isPlaybackPlaying?.()),
+        title: 'WAQAS CHAT',
+        channel: 'YouTube Playback Video',
+        positionMs: 0,
+        durationMs: 0,
+      };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 export function isPictureInPictureSupportedOnDevice(): boolean {
   if (typeof window === 'undefined') return false;
   const bridge = getNativeMediaBridge();
@@ -71,6 +119,16 @@ export function isPictureInPictureSupportedOnDevice(): boolean {
   return typeof window.documentPictureInPicture?.requestWindow === 'function';
 }
 
+export function isNativeBatteryOptimizationIgnored(): boolean | null {
+  const bridge = getNativeMediaBridge();
+  if (!bridge?.isBatteryOptimizationIgnored) return null;
+  try {
+    return Boolean(bridge.isBatteryOptimizationIgnored());
+  } catch {
+    return null;
+  }
+}
+
 export function notifyNativeBackgroundStart(payload: {
   title: string;
   channel: string;
@@ -81,14 +139,14 @@ export function notifyNativeBackgroundStart(payload: {
   const bridge = getNativeMediaBridge();
   if (!bridge?.startBackgroundPlay) return false;
   try {
-    bridge.startBackgroundPlay(
+    const result = bridge.startBackgroundPlay(
       payload.title,
       payload.channel,
       payload.isPlaying,
-      payload.positionSec,
-      payload.durationSec
+      Math.max(0, payload.positionSec),
+      Math.max(0, payload.durationSec)
     );
-    return true;
+    return result !== false;
   } catch {
     return false;
   }
@@ -100,29 +158,31 @@ export function notifyNativeBackgroundUpdate(payload: {
   isPlaying: boolean;
   positionSec: number;
   durationSec: number;
-}): void {
+}): boolean {
   const bridge = getNativeMediaBridge();
-  if (!bridge?.updateMetadata) return;
+  if (!bridge?.updateMetadata) return false;
   try {
-    bridge.updateMetadata(
+    const result = bridge.updateMetadata(
       payload.title,
       payload.channel,
       payload.isPlaying,
-      payload.positionSec,
-      payload.durationSec
+      Math.max(0, payload.positionSec),
+      Math.max(0, payload.durationSec)
     );
+    return result !== false;
   } catch {
-    // Ignore WebView bridge error
+    return false;
   }
 }
 
-export function notifyNativeBackgroundStop(): void {
+export function notifyNativeBackgroundStop(): boolean {
   const bridge = getNativeMediaBridge();
-  if (!bridge?.stopBackgroundPlay) return;
+  if (!bridge?.stopBackgroundPlay) return false;
   try {
-    bridge.stopBackgroundPlay();
+    const result = bridge.stopBackgroundPlay();
+    return result !== false;
   } catch {
-    // Ignore WebView bridge error
+    return false;
   }
 }
 
@@ -131,6 +191,16 @@ export function requestNativeAndroidPip(): boolean {
   if (!bridge?.enterPictureInPicture) return false;
   try {
     return Boolean(bridge.enterPictureInPicture());
+  } catch {
+    return false;
+  }
+}
+
+export function requestNativeBatteryOptimizationExemption(): boolean {
+  const bridge = getNativeMediaBridge();
+  if (!bridge?.requestBatteryOptimizationExemption) return false;
+  try {
+    return Boolean(bridge.requestBatteryOptimizationExemption());
   } catch {
     return false;
   }

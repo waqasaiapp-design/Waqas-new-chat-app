@@ -18,8 +18,11 @@ import {
 } from '../server/youtubeService';
 import {
   detectBackgroundPlaybackRuntime,
+  getNativeServiceState,
+  isNativeBatteryOptimizationIgnored,
   isPictureInPictureSupportedOnDevice,
   notifyNativeBackgroundStart,
+  notifyNativeBackgroundStop,
   requestNativeAndroidPip,
 } from '../src/lib/youtubeBackgroundBridge';
 
@@ -159,6 +162,8 @@ test('classifyGoogleYouTubeError distinguishes quota, disabled API, invalid key,
 test('youtubeBackgroundBridge defaults safely to web-pwa outside Android APK wrapper', () => {
   assert.equal(detectBackgroundPlaybackRuntime(), 'web-pwa');
   assert.equal(isPictureInPictureSupportedOnDevice(), false);
+  assert.equal(getNativeServiceState(), null);
+  assert.equal(isNativeBatteryOptimizationIgnored(), null);
   assert.equal(
     notifyNativeBackgroundStart({
       title: 'Test Video',
@@ -169,5 +174,64 @@ test('youtubeBackgroundBridge defaults safely to web-pwa outside Android APK wra
     }),
     false
   );
+  assert.equal(notifyNativeBackgroundStop(), false);
   assert.equal(requestNativeAndroidPip(), false);
+});
+
+test('youtubeBackgroundBridge parses real Android service snapshot and respects boolean return values', () => {
+  const prevWindow = (globalThis as Record<string, unknown>).window;
+  let running = false;
+  (globalThis as Record<string, unknown>).window = {
+    WaqasAndroidMediaPlaybackBridge: {
+      isNativeBackgroundSupported: () => true,
+      isPictureInPictureSupported: () => true,
+      isBatteryOptimizationIgnored: () => false,
+      getServiceStateJson: () =>
+        JSON.stringify({
+          active: running,
+          playing: running,
+          title: 'Live Track',
+          channel: 'Official Artist',
+          positionMs: 42000,
+          durationMs: 210000,
+        }),
+      startBackgroundPlay: () => {
+        running = true;
+        return true;
+      },
+      stopBackgroundPlay: () => {
+        running = false;
+        return true;
+      },
+    },
+  };
+  try {
+    assert.equal(detectBackgroundPlaybackRuntime(), 'native-android');
+    assert.equal(isNativeBatteryOptimizationIgnored(), false);
+    assert.equal(getNativeServiceState()?.active, false);
+
+    assert.equal(
+      notifyNativeBackgroundStart({
+        title: 'Live Track',
+        channel: 'Official Artist',
+        isPlaying: true,
+        positionSec: 42,
+        durationSec: 210,
+      }),
+      true
+    );
+    const activeSnap = getNativeServiceState();
+    assert.equal(activeSnap?.active, true);
+    assert.equal(activeSnap?.playing, true);
+    assert.equal(activeSnap?.positionMs, 42000);
+
+    assert.equal(notifyNativeBackgroundStop(), true);
+    assert.equal(getNativeServiceState()?.active, false);
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as Record<string, unknown>).window;
+    } else {
+      (globalThis as Record<string, unknown>).window = prevWindow;
+    }
+  }
 });
