@@ -13,6 +13,7 @@ import {
   Play,
   SkipBack,
   SkipForward,
+  Square,
   WifiOff,
   X,
 } from 'lucide-react';
@@ -31,11 +32,15 @@ import {
   BackgroundPlaybackRuntime,
   detectBackgroundPlaybackRuntime,
   DocumentPipWindow,
+  getNativeServiceState,
+  isNativeBatteryOptimizationIgnored,
   isPictureInPictureSupportedOnDevice,
+  NativeServiceStateSnapshot,
   notifyNativeBackgroundStart,
   notifyNativeBackgroundStop,
   notifyNativeBackgroundUpdate,
   requestNativeAndroidPip,
+  requestNativeBatteryOptimizationExemption,
 } from '../lib/youtubeBackgroundBridge';
 
 // Official YouTube IFrame API minimal types
@@ -157,7 +162,11 @@ export interface YouTubePlaybackContextValue {
   isMinimized: boolean;
   isOnline: boolean;
   backgroundPausedNotice: boolean;
+  backgroundNoticeMessage: string | null;
   backgroundRuntime: BackgroundPlaybackRuntime;
+  nativeServiceActive: boolean;
+  nativeServiceState: NativeServiceStateSnapshot | null;
+  batteryOptimizationIgnored: boolean | null;
   backgroundModeActive: boolean;
   backgroundPlaybackStatus: 'playing' | 'paused' | 'stopped';
   isPipSupported: boolean;
@@ -169,6 +178,9 @@ export interface YouTubePlaybackContextValue {
   dockElement: HTMLDivElement | null;
   setDockElement: (el: HTMLDivElement | null) => void;
   playVideo: (video: YouTubeVideoItem, nextQueue?: YouTubeVideoItem[], startAtSec?: number) => void;
+  pausePlayback: () => void;
+  resumePlayback: () => void;
+  stopPlayback: () => void;
   togglePlayPause: () => void;
   seekTo: (seconds: number) => void;
   playNext: () => void;
@@ -177,6 +189,7 @@ export interface YouTubePlaybackContextValue {
   disableBackgroundMode: () => void;
   toggleBackgroundMode: () => void;
   stopBackgroundPlay: () => void;
+  requestBatteryExemption: () => boolean;
   togglePictureInPicture: () => Promise<void>;
   minimize: () => void;
   expand: () => void;
@@ -234,10 +247,20 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
   const [backgroundPausedNotice, setBackgroundPausedNotice] = useState(false);
+  const [backgroundNoticeMessage, setBackgroundNoticeMessage] = useState<string | null>(null);
   const [backgroundRuntime] = useState<BackgroundPlaybackRuntime>(() =>
     detectBackgroundPlaybackRuntime()
   );
-  const [backgroundModeActive, setBackgroundModeActive] = useState(false);
+  const [nativeServiceState, setNativeServiceState] = useState<NativeServiceStateSnapshot | null>(() =>
+    getNativeServiceState()
+  );
+  const [batteryOptimizationIgnored, setBatteryOptimizationIgnored] = useState<boolean | null>(() =>
+    isNativeBatteryOptimizationIgnored()
+  );
+  // Strict real state: backgroundModeActive is ONLY true when the real Android Foreground Service is active.
+  const backgroundModeActive =
+    backgroundRuntime === 'native-android' ? Boolean(nativeServiceState?.active) : false;
+
   const [isPipSupported] = useState<boolean>(() => isPictureInPictureSupportedOnDevice());
   const [isPipActive, setIsPipActive] = useState(false);
   const pipWindowRef = useRef<DocumentPipWindow | null>(null);
@@ -254,13 +277,20 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
 
   const playerMountRef = useRef<HTMLDivElement | null>(null);
   const playerRef = useRef<YTPlayerInstance | null>(null);
+  const loadedVideoIdRef = useRef<string | null>(null);
   const currentVideoRef = useRef<YouTubeVideoItem | null>(null);
   const queueRef = useRef<YouTubeVideoItem[]>([]);
   const queueIndexRef = useRef<number>(-1);
   const pendingLoadRef = useRef<{ videoId: string; startAtSec: number } | null>(null);
   const wasPlayingBeforeHiddenRef = useRef(false);
+  const wasPlayingBeforeOfflineRef = useRef(false);
   const backgroundModeRef = useRef(false);
   const lastSavedSecRef = useRef(0);
+  const lastNativePushRef = useRef<{ atMs: number; videoId: string; isPlaying: boolean }>({
+    atMs: 0,
+    videoId: '',
+    isPlaying: false,
+  });
   const isUrRef = useRef(isUr);
 
   isUrRef.current = isUr;
@@ -279,14 +309,47 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
     saveYouTubeLibrary(uid, library);
   }, [uid, library]);
 
-  // Track online/offline state for honest reconnection notice
+  const persistCurrentTimestamp = useCallback(() => {
+    const yt = playerRef.current;
+    const active = currentVideoRef.current;
+    if (!yt || !active || typeof yt.getCurrentTime !== 'function') return;
+    const cur = Math.floor(yt.getCurrentTime() || 0);
+    const dur = Math.floor(yt.getDuration?.() || 0);
+    if (cur > 0) {
+      lastSavedSecRef.current = cur;
+      setLibrary((prev) =>
+        upsertHistoryItem(
+          prev,
+          {
+            ...active,
+            durationSeconds: dur || active.durationSeconds,
+            durationFormatted: dur > 0 ? formatVideoDuration(dur) : active.durationFormatted,
+          },
+          cur
+        )
+      );
+    }
+  }, []);
+
+  // Track online/offline state for honest reconnection notice & playback recovery
   useEffect(() => {
     const onOnline = () => {
       setIsOnline(true);
       setPlayerError(null);
+      if (wasPlayingBeforeOfflineRef.current && currentVideoRef.current) {
+        wasPlayingBeforeOfflineRef.current = false;
+        try {
+          playerRef.current?.playVideo();
+        } catch {
+          // ignore
+        }
+      }
     };
     const onOffline = () => {
       setIsOnline(false);
+      const st = playerRef.current?.getPlayerState?.();
+      wasPlayingBeforeOfflineRef.current =
+        st === window.YT?.PlayerState?.PLAYING || st === window.YT?.PlayerState?.BUFFERING;
     };
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
@@ -296,36 +359,45 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
     };
   }, []);
 
-  // Track page visibility to surface honest background restriction notice if YouTube pauses playback
+  // Track page visibility & pagehide to save exact position and honestly surface OS/YouTube pauses
   useEffect(() => {
     const onVisibilityChange = () => {
       if (document.hidden) {
-        const state = playerRef.current?.getPlayerState();
-        wasPlayingBeforeHiddenRef.current = state === window.YT?.PlayerState?.PLAYING;
-        if (backgroundModeRef.current && wasPlayingBeforeHiddenRef.current) {
-          // Background Playback is ON: ask the official player to keep playing if the WebView paused it.
-          // This only resumes the embedded player; it does not bypass any YouTube restriction.
-          [300, 1500].forEach((delay) =>
-            window.setTimeout(() => {
-              if (!backgroundModeRef.current) return;
-              const st = playerRef.current?.getPlayerState();
-              if (st === window.YT?.PlayerState?.PAUSED) playerRef.current?.playVideo();
-            }, delay)
-          );
+        persistCurrentTimestamp();
+        const state = playerRef.current?.getPlayerState?.();
+        wasPlayingBeforeHiddenRef.current =
+          state === window.YT?.PlayerState?.PLAYING || state === window.YT?.PlayerState?.BUFFERING;
+        // Refresh native service state when returning or hiding; do NOT fake browser bypasses.
+        if (backgroundRuntime === 'native-android') {
+          setNativeServiceState(getNativeServiceState());
+          setBatteryOptimizationIgnored(isNativeBatteryOptimizationIgnored());
         }
-      } else if (wasPlayingBeforeHiddenRef.current && currentVideoRef.current) {
-        window.setTimeout(() => {
-          const state = playerRef.current?.getPlayerState();
-          if (state !== window.YT?.PlayerState?.PLAYING && state !== window.YT?.PlayerState?.BUFFERING) {
-            setBackgroundPausedNotice(true);
-          }
-          wasPlayingBeforeHiddenRef.current = false;
-        }, 650);
+      } else {
+        if (backgroundRuntime === 'native-android') {
+          setNativeServiceState(getNativeServiceState());
+          setBatteryOptimizationIgnored(isNativeBatteryOptimizationIgnored());
+        }
+        if (wasPlayingBeforeHiddenRef.current && currentVideoRef.current) {
+          window.setTimeout(() => {
+            const state = playerRef.current?.getPlayerState?.();
+            if (state !== window.YT?.PlayerState?.PLAYING && state !== window.YT?.PlayerState?.BUFFERING) {
+              setBackgroundPausedNotice(true);
+            }
+            wasPlayingBeforeHiddenRef.current = false;
+          }, 650);
+        }
       }
     };
+    const onPageHide = () => {
+      persistCurrentTimestamp();
+    };
     document.addEventListener('visibilitychange', onVisibilityChange);
-    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
-  }, []);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pagehide', onPageHide);
+    };
+  }, [backgroundRuntime, persistCurrentTimestamp]);
 
   // Sync fixed persistent iframe host over the docked container inside YouTubePlaybackPage
   const isDocked = Boolean(currentVideo && activeTab === 'youtube' && !isMinimized);
@@ -410,6 +482,7 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
     setLibrary((prev) => upsertHistoryItem(prev, nextVideo, 0));
 
     if (playerRef.current) {
+      loadedVideoIdRef.current = nextVideo.videoId;
       playerRef.current.loadVideoById({ videoId: nextVideo.videoId, startSeconds: 0 });
     } else {
       pendingLoadRef.current = { videoId: nextVideo.videoId, startAtSec: 0 };
@@ -447,10 +520,16 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
           const pending = pendingLoadRef.current;
           pendingLoadRef.current = null;
           if (pending) {
-            playerRef.current.loadVideoById({
-              videoId: pending.videoId,
-              startSeconds: pending.startAtSec > 0 ? pending.startAtSec : 0,
-            });
+            // Same-video no-reload guard: keep position and resume without destroying buffer
+            if (loadedVideoIdRef.current === pending.videoId && pending.startAtSec <= 0) {
+              playerRef.current.playVideo();
+            } else {
+              loadedVideoIdRef.current = pending.videoId;
+              playerRef.current.loadVideoById({
+                videoId: pending.videoId,
+                startSeconds: pending.startAtSec > 0 ? pending.startAtSec : 0,
+              });
+            }
           }
           return;
         }
@@ -463,6 +542,7 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
 
         const pending = pendingLoadRef.current || { videoId, startAtSec };
         pendingLoadRef.current = null;
+        loadedVideoIdRef.current = pending.videoId;
 
         const player = new YT.Player(targetEl, {
           width: '100%',
@@ -484,6 +564,7 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
               if (pendingLoadRef.current) {
                 const next = pendingLoadRef.current;
                 pendingLoadRef.current = null;
+                loadedVideoIdRef.current = next.videoId;
                 ev.target.loadVideoById({
                   videoId: next.videoId,
                   startSeconds: next.startAtSec > 0 ? next.startAtSec : 0,
@@ -682,6 +763,17 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
       setIsMinimized(false);
       setPlayerError(null);
       setBackgroundPausedNotice(false);
+
+      // Same-video no-reload guard: keep current timestamp & playback when re-opening active video
+      if (playerRef.current && loadedVideoIdRef.current === video.videoId && startAtSec <= 0) {
+        try {
+          playerRef.current.playVideo();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
       setCurrentTimeSec(startAtSec);
       setDurationSec(video.durationSeconds || 0);
       lastSavedSecRef.current = startAtSec;
@@ -692,15 +784,30 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
     [ensurePlayerInitialized]
   );
 
-  const togglePlayPause = useCallback(() => {
-    const yt = playerRef.current;
-    if (!yt) return;
-    if (isPlaying) yt.pauseVideo();
-    else {
-      setBackgroundPausedNotice(false);
-      yt.playVideo();
+  const pausePlayback = useCallback(() => {
+    try {
+      playerRef.current?.pauseVideo();
+    } catch {
+      // ignore
     }
-  }, [isPlaying]);
+    setIsPlaying(false);
+    persistCurrentTimestamp();
+  }, [persistCurrentTimestamp]);
+
+  const resumePlayback = useCallback(() => {
+    setBackgroundPausedNotice(false);
+    try {
+      playerRef.current?.playVideo();
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const togglePlayPause = useCallback(() => {
+    if (!playerRef.current) return;
+    if (isPlaying) pausePlayback();
+    else resumePlayback();
+  }, [isPlaying, pausePlayback, resumePlayback]);
 
   const seekTo = useCallback((seconds: number) => {
     const yt = playerRef.current;
@@ -719,55 +826,92 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
     onNavigateToYouTube();
   }, [onNavigateToYouTube]);
 
-  const stopBackgroundPlay = useCallback(() => {
-    setBackgroundModeActive(false);
-    backgroundModeRef.current = false;
+  const stopPlayback = useCallback(() => {
+    persistCurrentTimestamp();
     setBackgroundPausedNotice(false);
-    notifyNativeBackgroundStop();
+    if (backgroundRuntime === 'native-android') {
+      notifyNativeBackgroundStop();
+      setNativeServiceState(getNativeServiceState());
+    }
     try {
-      playerRef.current?.pauseVideo();
+      playerRef.current?.stopVideo();
     } catch {
       // ignore
     }
     setIsPlaying(false);
+    setIsBuffering(false);
+    setCurrentTimeSec(0);
     if (pipWindowRef.current && !pipWindowRef.current.closed) {
       pipWindowRef.current.close();
       pipWindowRef.current = null;
       setIsPipActive(false);
     }
-  }, []);
+  }, [backgroundRuntime, persistCurrentTimestamp]);
+
+  const stopBackgroundPlay = stopPlayback;
 
   const enableBackgroundPlay = useCallback(() => {
     const video = currentVideoRef.current;
     if (!video) return;
-    setBackgroundModeActive(true);
     setBackgroundPausedNotice(false);
+
+    if (backgroundRuntime !== 'native-android') {
+      setBackgroundNoticeMessage(
+        isUrRef.current
+          ? 'عام موبائل براؤزر اسکرین بند ہونے پر YouTube پلے بیک روک دیتا ہے۔ مکمل بیک گراؤنڈ پلے بیک کے لیے WAQAS CHAT Android APK انسٹال کریں۔'
+          : 'Standard mobile browsers pause YouTube playback when the screen locks or you leave the tab. Install the WAQAS CHAT Android APK for real foreground service background playback.'
+      );
+      return;
+    }
+
+    setBackgroundNoticeMessage(null);
     try {
       playerRef.current?.playVideo();
     } catch {
       // ignore
     }
-    backgroundModeRef.current = true;
-    notifyNativeBackgroundStart({
+    const started = notifyNativeBackgroundStart({
       title: video.title,
       channel: video.channelTitle,
       isPlaying: true,
       positionSec: currentTimeSec,
       durationSec,
     });
-  }, [currentTimeSec, durationSec]);
+    const snap = getNativeServiceState();
+    setNativeServiceState(snap);
+    setBatteryOptimizationIgnored(isNativeBatteryOptimizationIgnored());
+    if (!started && !snap?.active) {
+      setBackgroundNoticeMessage(
+        isUrRef.current
+          ? 'Android بیک گراؤنڈ سروس شروع نہیں ہو سکی۔ براہِ کرم نوٹیفکیشن اور بیٹری پرمیشن چیک کریں۔'
+          : 'Could not start the Android background playback service. Please check notification and battery permissions.'
+      );
+    }
+  }, [backgroundRuntime, currentTimeSec, durationSec]);
 
   // Turn Background Playback OFF without stopping the video (stops native service/notification only)
   const disableBackgroundMode = useCallback(() => {
-    setBackgroundModeActive(false);
-    backgroundModeRef.current = false;
-    notifyNativeBackgroundStop();
-  }, []);
+    setBackgroundNoticeMessage(null);
+    if (backgroundRuntime === 'native-android') {
+      notifyNativeBackgroundStop();
+      setNativeServiceState(getNativeServiceState());
+    }
+  }, [backgroundRuntime]);
 
   const toggleBackgroundMode = useCallback(() => {
     if (backgroundModeRef.current) disableBackgroundMode();
     else enableBackgroundPlay();
   }, [disableBackgroundMode, enableBackgroundPlay]);
+
+  const requestBatteryExemption = useCallback(() => {
+    const requested = requestNativeBatteryOptimizationExemption();
+    if (requested) {
+      window.setTimeout(() => {
+        setBatteryOptimizationIgnored(isNativeBatteryOptimizationIgnored());
+      }, 800);
+    }
+    return requested;
+  }, []);
 
   const togglePictureInPicture = useCallback(async () => {
     if (isPipActive) {
@@ -896,9 +1040,15 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
     if (playBtn) playBtn.textContent = isPlaying ? 'Pause' : 'Play';
   }, [currentVideo, currentTimeSec, durationSec, isPlaying]);
 
-  // Sync live state & metadata to Android Foreground MediaSession Service
+  // Throttled live sync (every 5s, or immediately on track / play-state change) to Android Foreground Service
   useEffect(() => {
-    if (!backgroundModeActive || !currentVideo) return;
+    if (backgroundRuntime !== 'native-android' || !backgroundModeActive || !currentVideo) return;
+    const now = Date.now();
+    const prev = lastNativePushRef.current;
+    const trackOrStateChanged = prev.videoId !== currentVideo.videoId || prev.isPlaying !== isPlaying;
+    if (!trackOrStateChanged && now - prev.atMs < 5000) return;
+
+    lastNativePushRef.current = { atMs: now, videoId: currentVideo.videoId, isPlaying };
     notifyNativeBackgroundUpdate({
       title: currentVideo.title,
       channel: currentVideo.channelTitle,
@@ -906,20 +1056,19 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
       positionSec: currentTimeSec,
       durationSec,
     });
-  }, [backgroundModeActive, currentVideo, currentTimeSec, durationSec, isPlaying]);
+  }, [backgroundModeActive, backgroundRuntime, currentVideo, currentTimeSec, durationSec, isPlaying]);
 
-  // Listen to real Android lock-screen / notification / PiP events dispatched from MainActivity.kt
+  // Listen to real Android lock-screen / notification / service-state / PiP events dispatched from MainActivity.kt
   useEffect(() => {
     const onNativeControl = (ev: Event) => {
       const detail = (ev as CustomEvent<{ action?: string; seekMs?: number }>).detail;
       if (!detail?.action) return;
       switch (detail.action) {
         case 'play':
-          setBackgroundPausedNotice(false);
-          playerRef.current?.playVideo();
+          resumePlayback();
           break;
         case 'pause':
-          playerRef.current?.pauseVideo();
+          pausePlayback();
           break;
         case 'next':
           playNext();
@@ -933,8 +1082,23 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
           }
           break;
         case 'stop':
-          stopBackgroundPlay();
+          stopPlayback();
           break;
+      }
+    };
+    const onNativeServiceState = (ev: Event) => {
+      const detail = (ev as CustomEvent<NativeServiceStateSnapshot>).detail;
+      if (detail && typeof detail.active === 'boolean') {
+        setNativeServiceState({
+          active: Boolean(detail.active),
+          playing: Boolean(detail.playing),
+          title: typeof detail.title === 'string' ? detail.title : '',
+          channel: typeof detail.channel === 'string' ? detail.channel : '',
+          positionMs: Number(detail.positionMs || 0),
+          durationMs: Number(detail.durationMs || 0),
+        });
+      } else {
+        setNativeServiceState(getNativeServiceState());
       }
     };
     const onNativePipChanged = (ev: Event) => {
@@ -942,16 +1106,21 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
       setIsPipActive(active);
     };
     window.addEventListener('waqas:native-yt-control', onNativeControl);
+    window.addEventListener('waqas:native-service-state', onNativeServiceState);
     window.addEventListener('waqas:native-pip-changed', onNativePipChanged);
     return () => {
       window.removeEventListener('waqas:native-yt-control', onNativeControl);
+      window.removeEventListener('waqas:native-service-state', onNativeServiceState);
       window.removeEventListener('waqas:native-pip-changed', onNativePipChanged);
     };
-  }, [playNext, playPrevious, seekTo, stopBackgroundPlay]);
+  }, [pausePlayback, playNext, playPrevious, resumePlayback, seekTo, stopPlayback]);
 
   const closePlayer = useCallback(() => {
-    notifyNativeBackgroundStop();
-    setBackgroundModeActive(false);
+    persistCurrentTimestamp();
+    if (backgroundRuntime === 'native-android') {
+      notifyNativeBackgroundStop();
+      setNativeServiceState(getNativeServiceState());
+    }
     if (pipWindowRef.current && !pipWindowRef.current.closed) {
       pipWindowRef.current.close();
       pipWindowRef.current = null;
@@ -962,15 +1131,17 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
     } catch {
       // ignore
     }
+    loadedVideoIdRef.current = null;
     setCurrentVideo(null);
     setIsPlaying(false);
     setIsBuffering(false);
     setIsMinimized(false);
     setPlayerError(null);
     setBackgroundPausedNotice(false);
+    setBackgroundNoticeMessage(null);
     setCurrentTimeSec(0);
     setDurationSec(0);
-  }, []);
+  }, [backgroundRuntime, persistCurrentTimestamp]);
 
   // Library CRUD helpers
   const isFavorite = useCallback(
@@ -1078,7 +1249,11 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
       isMinimized,
       isOnline,
       backgroundPausedNotice,
+      backgroundNoticeMessage,
       backgroundRuntime,
+      nativeServiceActive: backgroundModeActive,
+      nativeServiceState,
+      batteryOptimizationIgnored,
       backgroundModeActive,
       backgroundPlaybackStatus,
       isPipSupported,
@@ -1090,6 +1265,9 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
       dockElement,
       setDockElement,
       playVideo,
+      pausePlayback,
+      resumePlayback,
+      stopPlayback,
       togglePlayPause,
       seekTo,
       playNext,
@@ -1098,12 +1276,16 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
       disableBackgroundMode,
       toggleBackgroundMode,
       stopBackgroundPlay,
+      requestBatteryExemption,
       togglePictureInPicture,
       minimize,
       expand,
       closePlayer,
       clearError: () => setPlayerError(null),
-      dismissBackgroundNotice: () => setBackgroundPausedNotice(false),
+      dismissBackgroundNotice: () => {
+        setBackgroundPausedNotice(false);
+        setBackgroundNoticeMessage(null);
+      },
       isFavorite,
       toggleFavorite,
       removeHistoryItem,
@@ -1124,7 +1306,10 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
       isMinimized,
       isOnline,
       backgroundPausedNotice,
+      backgroundNoticeMessage,
       backgroundRuntime,
+      nativeServiceState,
+      batteryOptimizationIgnored,
       backgroundModeActive,
       backgroundPlaybackStatus,
       isPipSupported,
@@ -1135,6 +1320,9 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
       library,
       dockElement,
       playVideo,
+      pausePlayback,
+      resumePlayback,
+      stopPlayback,
       togglePlayPause,
       seekTo,
       playNext,
@@ -1143,6 +1331,7 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
       disableBackgroundMode,
       toggleBackgroundMode,
       stopBackgroundPlay,
+      requestBatteryExemption,
       togglePictureInPicture,
       minimize,
       expand,
@@ -1287,6 +1476,15 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
                 aria-label="Next video"
               >
                 <SkipForward className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={stopPlayback}
+                className="p-1.5 rounded-full text-slate-700 dark:text-slate-300 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40"
+                title={isUr ? 'پلے بیک روکیں' : 'Stop'}
+                aria-label="Stop playback"
+              >
+                <Square className="w-3.5 h-3.5 fill-current" />
               </button>
               <button
                 type="button"

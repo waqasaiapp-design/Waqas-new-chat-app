@@ -598,12 +598,16 @@ export const YouTubePlaybackPage: React.FC<YouTubePlaybackPageProps> = ({ langua
                   </span>
                   <span className="text-[11px] text-slate-500 dark:text-slate-400">
                     {yt.backgroundRuntime === 'native-android'
-                      ? isUr
-                        ? 'Native Android MediaService فعال'
-                        : 'Native Android MediaService'
+                      ? yt.nativeServiceActive
+                        ? isUr
+                          ? 'Native Android سروس فعال ہے'
+                          : 'Native Android Service Active'
+                        : isUr
+                          ? 'Native Android سروس بند ہے'
+                          : 'Native Android Service OFF'
                       : isUr
-                        ? 'Web PWA MediaSession (اسکرین لاک محدود ہو سکتا ہے)'
-                        : 'Web PWA MediaSession'}
+                        ? 'براؤزر موڈ — اسکرین بند بیک گراؤنڈ پلے کے لیے APK درکار ہے'
+                        : 'Browser Mode — Native Android APK required for screen-off play'}
                   </span>
                 </div>
 
@@ -622,18 +626,38 @@ export const YouTubePlaybackPage: React.FC<YouTubePlaybackPageProps> = ({ langua
                     <Headphones className="w-4 h-4" />
                     <span>
                       {isUr ? 'بیک گراؤنڈ پلے بیک: ' : 'Background Playback: '}
-                      {yt.backgroundModeActive ? (isUr ? 'آن (ON)' : 'ON') : isUr ? 'آف (OFF)' : 'OFF'}
+                      {yt.backgroundRuntime !== 'native-android'
+                        ? isUr
+                          ? 'OFF (APK درکار)'
+                          : 'OFF (APK req.)'
+                        : yt.backgroundModeActive
+                          ? isUr
+                            ? 'آن (ON)'
+                            : 'ON'
+                          : isUr
+                            ? 'آف (OFF)'
+                            : 'OFF'}
                     </span>
                   </button>
 
+                  {yt.backgroundRuntime === 'native-android' && yt.batteryOptimizationIgnored === false && (
+                    <button
+                      type="button"
+                      onClick={() => yt.requestBatteryExemption()}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-full border border-amber-400 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200 text-xs font-semibold hover:bg-amber-100"
+                    >
+                      <span>{isUr ? 'بیٹری استثنیٰ دیں' : 'Allow Battery Unrestricted'}</span>
+                    </button>
+                  )}
+
                   <button
                     type="button"
-                    onClick={yt.stopBackgroundPlay}
-                    disabled={!yt.backgroundModeActive && !yt.isPlaying}
+                    onClick={yt.stopPlayback}
+                    disabled={!yt.backgroundModeActive && !yt.isPlaying && yt.currentTimeSec <= 0}
                     className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-red-600 hover:bg-red-700 text-white text-xs font-bold shadow-sm transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
                   >
                     <Square className="w-3.5 h-3.5 fill-current" />
-                    <span>Stop Background Play</span>
+                    <span>{isUr ? 'روکیں (Stop)' : 'Stop Background Play'}</span>
                   </button>
 
                   <button
@@ -659,6 +683,23 @@ export const YouTubePlaybackPage: React.FC<YouTubePlaybackPageProps> = ({ langua
                   </button>
                 </div>
               </div>
+
+              {yt.backgroundNoticeMessage && (
+                <div className="rounded-xl border border-amber-300 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/30 px-3 py-2 flex items-start justify-between gap-2 text-xs text-amber-900 dark:text-amber-200">
+                  <div className="flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{yt.backgroundNoticeMessage}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={yt.dismissBackgroundNotice}
+                    className="p-0.5 rounded hover:bg-amber-200/60 dark:hover:bg-amber-900/60 shrink-0"
+                    aria-label="Dismiss notice"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
 
               {/* Compact Playback Transport Bar + Seek */}
               <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2" dir="ltr">
@@ -707,9 +748,25 @@ export const YouTubePlaybackPage: React.FC<YouTubePlaybackPageProps> = ({ langua
                     >
                       <SkipForward className="w-4 h-4" />
                     </button>
+                    <button
+                      type="button"
+                      onClick={yt.stopPlayback}
+                      className="p-2 rounded-full text-slate-700 dark:text-slate-300 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40"
+                      aria-label="Stop"
+                      title={isUr ? 'مکمل روکیں' : 'Stop'}
+                    >
+                      <Square className="w-3.5 h-3.5 fill-current" />
+                    </button>
                   </div>
                   <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                    {Math.round(progressPct)}% · {yt.queue.length > 1 ? `${yt.queueIndex + 1}/${yt.queue.length}` : 'MediaSession Active'}
+                    {Math.round(progressPct)}% ·{' '}
+                    {yt.queue.length > 1
+                      ? `${yt.queueIndex + 1}/${yt.queue.length}`
+                      : yt.backgroundRuntime === 'native-android'
+                        ? yt.nativeServiceActive
+                          ? 'Native Service ON'
+                          : 'Native Service OFF'
+                        : 'Browser Mode'}
                   </div>
                 </div>
               </div>
