@@ -60,6 +60,7 @@ import {
   mapUpstreamAiError,
   WaqasAiService,
 } from './server/waqasAiService';
+import { getSelfCheckResults, runStartupSelfCheck } from './server/startupSelfCheck';
 import {
   fetchYouTubeVideoById,
   getYouTubeApiStatus,
@@ -975,6 +976,7 @@ async function startServer(): Promise<void> {
       },
       maxMediaUploadBytes: runtimeEnv.maxMediaUploadBytes,
       chunkSizeBytes: CHUNK_SIZE_BYTES,
+      providerCheck: getSelfCheckResults(),
     });
   });
 
@@ -5182,6 +5184,7 @@ async function startServer(): Promise<void> {
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`WAQAS CHAT server listening on http://0.0.0.0:${PORT}`);
+    if (process.env.NODE_ENV === 'production') void runStartupSelfCheck(waqasAiService);
   });
 }
 

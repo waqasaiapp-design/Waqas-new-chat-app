@@ -157,7 +157,7 @@ export function loadAiProviderConfig(): AiProviderConfig {
     ]),
     activeImageProvider: pickProvider(process.env.AI_MEDIA_PROVIDER, media),
     activeVideoProvider: pickProvider(process.env.AI_MEDIA_PROVIDER, media),
-    groqModel: (process.env.GROQ_TEXT_MODEL || 'llama-3.3-70b-versatile').trim(),
+    groqModel: (process.env.GROQ_TEXT_MODEL || 'openai/gpt-oss-120b').trim(),
     openRouterModel: (process.env.OPENROUTER_TEXT_MODEL || 'meta-llama/llama-3.3-70b-instruct:free').trim(),
     textModel: (process.env.AI_TEXT_MODEL || 'gemini-2.5-flash').trim(),
     imageModel: (process.env.AI_IMAGE_MODEL || 'gemini-2.5-flash-image').trim(),

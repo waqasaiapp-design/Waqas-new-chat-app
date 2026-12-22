@@ -276,7 +276,9 @@ export class MagicHourService {
     const candidates = [data.credits, data.remaining_credits, data.credit_balance, data.balance];
     const credits = candidates.find((v): v is number => typeof v === 'number' && Number.isFinite(v));
     const rawPlan =
-      typeof data.plan === 'string'
+      typeof data.tier === 'string'
+        ? data.tier
+        : typeof data.plan === 'string'
         ? data.plan
         : typeof data.subscription_tier === 'string'
           ? data.subscription_tier
