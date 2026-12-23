@@ -14,6 +14,7 @@ import android.os.Bundle
 import android.provider.MediaStore
 import android.util.Rational
 import android.view.View
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -38,7 +39,9 @@ import java.io.InputStream
  */
 class BackgroundAwareWebView(context: Context) : WebView(context) {
     override fun onWindowVisibilityChanged(visibility: Int) {
-        if (visibility != View.VISIBLE && WaqasYouTubeBackgroundService.isBackgroundSessionActive) {
+        if (visibility != View.VISIBLE &&
+            (WaqasYouTubeBackgroundService.isBackgroundSessionActive || MainActivity.isCurrentlyInPip)
+        ) {
             super.onWindowVisibilityChanged(View.VISIBLE)
         } else {
             super.onWindowVisibilityChanged(visibility)
@@ -46,7 +49,9 @@ class BackgroundAwareWebView(context: Context) : WebView(context) {
     }
 
     override fun onVisibilityChanged(changedView: View, visibility: Int) {
-        if (visibility != View.VISIBLE && WaqasYouTubeBackgroundService.isBackgroundSessionActive) {
+        if (visibility != View.VISIBLE &&
+            (WaqasYouTubeBackgroundService.isBackgroundSessionActive || MainActivity.isCurrentlyInPip)
+        ) {
             super.onVisibilityChanged(changedView, View.VISIBLE)
         } else {
             super.onVisibilityChanged(changedView, visibility)
@@ -66,6 +71,25 @@ class MainActivity : AppCompatActivity() {
     private lateinit var webView: BackgroundAwareWebView
     private lateinit var mediaBridge: WaqasMediaStoreBridge
     private lateinit var backgroundMediaBridge: WaqasAndroidMediaPlaybackBridge
+
+    private var customFullscreenView: View? = null
+    private var customFullscreenCallback: WebChromeClient.CustomViewCallback? = null
+
+    companion object {
+        private const val REQ_POST_NOTIFICATIONS = 4103
+
+        @Volatile
+        var isCurrentlyInPip: Boolean = false
+
+        @Volatile
+        var isEmbeddedVideoPipActive: Boolean = false
+
+        @Volatile
+        var embeddedVideoAspectW: Int = 16
+
+        @Volatile
+        var embeddedVideoAspectH: Int = 9
+    }
 
     // Railway production URL (injected from BuildConfig)
     private val appUrl: String = BuildConfig.WAQAS_CHAT_PRODUCTION_URL
@@ -100,10 +124,39 @@ class MainActivity : AppCompatActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
-            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 4103)
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_POST_NOTIFICATIONS)
         }
 
-        webView.webChromeClient = WebChromeClient()
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                if (view == null) return
+                if (customFullscreenView != null) {
+                    callback?.onCustomViewHidden()
+                    return
+                }
+                customFullscreenView = view
+                customFullscreenCallback = callback
+                val decor = window.decorView as? ViewGroup
+                decor?.addView(
+                    view,
+                    ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                )
+                webView.visibility = View.GONE
+            }
+
+            override fun onHideCustomView() {
+                val view = customFullscreenView ?: return
+                val decor = window.decorView as? ViewGroup
+                decor?.removeView(view)
+                customFullscreenView = null
+                customFullscreenCallback?.onCustomViewHidden()
+                customFullscreenCallback = null
+                webView.visibility = View.VISIBLE
+            }
+        }
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(
                 view: WebView?,
@@ -171,6 +224,16 @@ class MainActivity : AppCompatActivity() {
             "youtube-nocookie.com",
             "googlevideo.com",
             "ytimg.com",
+            "facebook.com",
+            "fb.com",
+            "fb.watch",
+            "fbcdn.net",
+            "fbsbx.com",
+            "tiktok.com",
+            "tiktokcdn.com",
+            "tiktokv.com",
+            "byteoversea.com",
+            "musical.ly",
             "accounts.google.com",
             "firebaseapp.com",
             "firebaseio.com",
@@ -216,8 +279,12 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
-        if (WaqasYouTubeBackgroundService.isBackgroundSessionActive) {
-            // Keep WebView JS & official YouTube IFrame timers alive during screen-off / app switch
+        val isYouTubeCompanionActive =
+            WaqasYouTubeBackgroundService.isBackgroundSessionActive &&
+                WaqasYouTubeBackgroundService.currentModeSnapshot == WaqasYouTubeBackgroundService.MODE_YOUTUBE_IFRAME
+        val inPip = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) isInPictureInPictureMode else false
+        if (isYouTubeCompanionActive || inPip || isCurrentlyInPip) {
+            // Keep WebView active during Android PiP or official companion session.
             keepWebViewAlive()
         } else {
             webView.onPause()
@@ -226,24 +293,36 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStop() {
         super.onStop()
-        if (WaqasYouTubeBackgroundService.isBackgroundSessionActive) {
+        val isYouTubeCompanionActive =
+            WaqasYouTubeBackgroundService.isBackgroundSessionActive &&
+                WaqasYouTubeBackgroundService.currentModeSnapshot == WaqasYouTubeBackgroundService.MODE_YOUTUBE_IFRAME
+        val inPip = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) isInPictureInPictureMode else false
+        if (isYouTubeCompanionActive || inPip || isCurrentlyInPip) {
             keepWebViewAlive()
         }
     }
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+        val isYouTubePlaying =
             WaqasYouTubeBackgroundService.isBackgroundSessionActive &&
-            WaqasYouTubeBackgroundService.isPlaybackCurrentlyPlaying
-        ) {
+                WaqasYouTubeBackgroundService.currentModeSnapshot == WaqasYouTubeBackgroundService.MODE_YOUTUBE_IFRAME &&
+                WaqasYouTubeBackgroundService.isPlaybackCurrentlyPlaying
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && (isYouTubePlaying || isEmbeddedVideoPipActive)) {
             try {
+                val aspect = if (isEmbeddedVideoPipActive && !isYouTubePlaying) {
+                    val w = embeddedVideoAspectW.coerceAtLeast(1)
+                    val h = embeddedVideoAspectH.coerceAtLeast(1)
+                    Rational(w, h)
+                } else {
+                    Rational(16, 9)
+                }
                 val params = PictureInPictureParams.Builder()
-                    .setAspectRatio(Rational(16, 9))
+                    .setAspectRatio(aspect)
                     .build()
                 enterPictureInPictureMode(params)
             } catch (_: Exception) {
-                // Keep foreground media service active even if PiP is unavailable
+                // Keep foreground media service active if PiP is unavailable
             }
         }
     }
@@ -253,7 +332,8 @@ class MainActivity : AppCompatActivity() {
         newConfig: Configuration
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
-        if (WaqasYouTubeBackgroundService.isBackgroundSessionActive) {
+        isCurrentlyInPip = isInPictureInPictureMode
+        if (isInPictureInPictureMode || WaqasYouTubeBackgroundService.isBackgroundSessionActive) {
             keepWebViewAlive()
         }
         webView.post {
@@ -266,8 +346,14 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         if (isFinishing) {
+            isEmbeddedVideoPipActive = false
+            isCurrentlyInPip = false
             backgroundMediaBridge.detachListeners()
-            if (WaqasYouTubeBackgroundService.isBackgroundSessionActive) {
+            // Only stop the YouTube IFrame companion service when the WebView Activity is closing.
+            // Legally permitted direct audio playing in Media3 ExoPlayer can continue independently.
+            if (WaqasYouTubeBackgroundService.isBackgroundSessionActive &&
+                WaqasYouTubeBackgroundService.currentModeSnapshot == WaqasYouTubeBackgroundService.MODE_YOUTUBE_IFRAME
+            ) {
                 backgroundMediaBridge.stopBackgroundPlay()
             }
         }
@@ -285,6 +371,14 @@ class MainActivity : AppCompatActivity() {
         ) {
             webView.post {
                 webView.evaluateJavascript("window.dispatchEvent(new Event('focus'));", null)
+            }
+        } else if (requestCode == REQ_POST_NOTIFICATIONS) {
+            val granted = grantResults.any { it == PackageManager.PERMISSION_GRANTED }
+            webView.post {
+                webView.evaluateJavascript(
+                    "window.dispatchEvent(new CustomEvent('waqas:native-notif-permission',{detail:{granted:$granted}}));",
+                    null
+                )
             }
         }
     }

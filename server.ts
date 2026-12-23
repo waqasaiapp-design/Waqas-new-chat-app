@@ -66,6 +66,12 @@ import {
   getYouTubeApiStatus,
   searchYouTubeVideosOfficial,
 } from './server/youtubeService';
+import {
+  AUDIUS_SOURCE_NAME,
+  fetchTrendingFreeMusic,
+  searchFreeMusic,
+} from './server/freeMusicService';
+import { resolveUniversalMediaEmbed } from './server/universalEmbedService';
 
 dotenv.config();
 
@@ -3074,6 +3080,130 @@ async function startServer(): Promise<void> {
   );
 
   // ---------------------------------------------------------------------------
+  // WAQAS MUSIC PLAYER (Legitimate Free Open-Licensed Music — Audius API)
+  // Zero YouTube audio extraction, zero DRM/paywall bypass, zero fake results.
+  // ---------------------------------------------------------------------------
+  const musicApiLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 45,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+      ok: false,
+      code: 'rate_limited',
+      message: 'Too many music requests. Please wait a moment and try again.',
+    },
+  });
+
+  app.get(
+    '/api/music/trending',
+    requireFirebaseAuth,
+    musicApiLimiter,
+    async (req: AuthenticatedRequest, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const rawLimit = req.query.limit ? Number(req.query.limit) : 20;
+      const limit = Number.isFinite(rawLimit) ? rawLimit : 20;
+      try {
+        const tracks = await fetchTrendingFreeMusic(limit);
+        res.status(200).json({
+          ok: true,
+          tracks,
+          source: 'audius',
+          sourceName: AUDIUS_SOURCE_NAME,
+        });
+      } catch (err: unknown) {
+        const message =
+          err instanceof Error ? err.message : 'Unable to load trending free music right now.';
+        console.warn('[WAQAS MUSIC] Trending error:', message);
+        res.status(502).json({
+          ok: false,
+          code: 'music_trending_error',
+          message,
+        });
+      }
+    }
+  );
+
+  app.get(
+    '/api/music/search',
+    requireFirebaseAuth,
+    musicApiLimiter,
+    async (req: AuthenticatedRequest, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+      if (!q || q.length > 120) {
+        res.status(400).json({
+          ok: false,
+          code: 'invalid_query',
+          message: 'Please enter a song or artist name (1 to 120 characters).',
+        });
+        return;
+      }
+      const rawLimit = req.query.limit ? Number(req.query.limit) : 20;
+      const limit = Number.isFinite(rawLimit) ? rawLimit : 20;
+      try {
+        const tracks = await searchFreeMusic(q, limit);
+        res.status(200).json({
+          ok: true,
+          tracks,
+          query: q,
+          source: 'audius',
+          sourceName: AUDIUS_SOURCE_NAME,
+        });
+      } catch (err: unknown) {
+        const message =
+          err instanceof Error ? err.message : 'Music search could not be completed right now.';
+        console.warn('[WAQAS MUSIC] Search error:', message);
+        res.status(502).json({
+          ok: false,
+          code: 'music_search_error',
+          message,
+        });
+      }
+    }
+  );
+
+  app.get(
+    '/api/music/resolve-embed',
+    requireFirebaseAuth,
+    musicApiLimiter,
+    async (req: AuthenticatedRequest, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+      if (!rawUrl || rawUrl.length > 500) {
+        res.status(400).json({
+          ok: false,
+          code: 'invalid_url',
+          message: 'Please paste a valid YouTube, TikTok, or Facebook link.',
+        });
+        return;
+      }
+
+      try {
+        const result = await resolveUniversalMediaEmbed(rawUrl);
+        if (!result.ok) {
+          res.status(400).json({
+            ok: false,
+            code: result.code,
+            message: result.message,
+          });
+          return;
+        }
+        res.status(200).json(result);
+      } catch (err: unknown) {
+        const message =
+          err instanceof Error ? err.message : 'Unable to verify this video link right now.';
+        console.warn('[WAQAS MUSIC] Embed resolve error:', message);
+        res.status(502).json({
+          ok: false,
+          code: 'embed_resolve_error',
+          message,
+        });
+      }
+    }
+  );
+
+  // ---------------------------------------------------------------------------
   // ALL VIDEO DOWNLOADER (Separate Page — Zero Server / Firebase Storage)
   // Authenticated, rate-limited, SSRF-protected, magic-byte-verified streaming.
   // Never bypasses login, DRM, or platform restrictions.
@@ -3783,6 +3913,8 @@ async function startServer(): Promise<void> {
 
       let customToken: string | null = null;
       let customTokenMode: 'custom_token' | 'owner_reauth_required' = 'owner_reauth_required';
+      let customTokenUnavailableReason: 'disabled_by_env' | 'iam_sign_blob_error' | undefined =
+        'disabled_by_env';
 
       if (runtimeEnv.customTokenLinkingEnabled) {
         try {
@@ -3790,10 +3922,12 @@ async function startServer(): Promise<void> {
             linkedDeviceId: cleanDeviceId,
           });
           customTokenMode = 'custom_token';
+          customTokenUnavailableReason = undefined;
         } catch (err) {
+          customTokenUnavailableReason = 'iam_sign_blob_error';
           console.warn(
             '[WAQAS LINKED DEVICES] Custom token creation unavailable (IAM SignBlob not configured):',
-            err
+            err instanceof Error ? err.message : String(err)
           );
         }
       }
@@ -3805,6 +3939,7 @@ async function startServer(): Promise<void> {
         emailHint,
         customToken,
         customTokenMode,
+        customTokenUnavailableReason,
       });
 
       if (!finalized.ok) {
@@ -3829,6 +3964,7 @@ async function startServer(): Promise<void> {
         osType: session.osType,
         browserName: session.browserName,
         customTokenMode,
+        customTokenUnavailableReason,
       });
     }
   );

@@ -289,12 +289,31 @@ export const YouTubePlaybackPage: React.FC<YouTubePlaybackPageProps> = ({ langua
               </div>
             </div>
 
-            {!yt.isOnline && (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-200 shrink-0">
-                <WifiOff className="w-3.5 h-3.5" />
-                {isUr ? 'آف لائن' : 'Offline'}
+            <div className="flex items-center gap-2 shrink-0">
+              <span
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold shrink-0 ${
+                  yt.backgroundRuntime === 'native-android'
+                    ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                    : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                }`}
+              >
+                <Headphones className="w-3 h-3" />
+                {yt.backgroundRuntime === 'native-android'
+                  ? isUr
+                    ? 'Native Android APK'
+                    : 'Native Android APK'
+                  : isUr
+                    ? 'Browser / PWA Mode'
+                    : 'Browser / PWA Mode'}
               </span>
-            )}
+
+              {!yt.isOnline && (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-200 shrink-0">
+                  <WifiOff className="w-3.5 h-3.5" />
+                  {isUr ? 'آف لائن' : 'Offline'}
+                </span>
+              )}
+            </div>
           </div>
 
           {/* Search Bar */}
@@ -473,8 +492,8 @@ export const YouTubePlaybackPage: React.FC<YouTubePlaybackPageProps> = ({ langua
                   <Info className="w-4 h-4 shrink-0 mt-0.5 text-sky-600 dark:text-sky-400" />
                   <span>
                     {isUr
-                      ? 'آپ کی ڈیوائس/براؤزر نے بیک گراؤنڈ میں YouTube آڈیو روک دی ہے۔ YouTube کی آفیشل پالیسی کے مطابق براؤزر میں بیک گراؤنڈ پلے بیک محدود ہو سکتا ہے (YouTube Premium یا نیٹو Android Foreground Service + MediaSession درکار ہوتا ہے)۔ جاری رکھنے کے لیے Play دبائیں۔'
-                      : 'Your browser or OS paused YouTube playback while in the background. Under official YouTube policies, browser/PWA background playback may be restricted (YouTube Premium or a native Android Foreground Service + MediaSession is required for continuous background play). Tap Play to resume.'}
+                      ? 'آپ کی ڈیوائس، براؤزر یا YouTube نے بیک گراؤنڈ میں پلے بیک روک دیا ہے۔ آفیشل YouTube IFrame پلیئر YouTube کی پالیسی کے تابع ہوتا ہے — مکمل اسکرین بند YouTube بیک گراؤنڈ کے لیے YouTube Premium (آفیشل سپورٹڈ ایپس/ڈیوائسز پر) درکار ہوتا ہے، جبکہ مقامی Audio Player / مجاز ڈائریکٹ آڈیو Android Media3 ExoPlayer سروس سے بیک گراؤنڈ میں چل سکتی ہے۔ جاری رکھنے کے لیے Play دبائیں۔'
+                      : 'Your browser, OS, or YouTube paused playback in the background. The official YouTube IFrame player obeys YouTube policies — guaranteed screen-off YouTube audio requires YouTube Premium on supported official clients, while legally permitted direct audio uses the native Android Media3 ExoPlayer service. Tap Play to resume.'}
                   </span>
                 </div>
                 <button
@@ -600,14 +619,14 @@ export const YouTubePlaybackPage: React.FC<YouTubePlaybackPageProps> = ({ langua
                     {yt.backgroundRuntime === 'native-android'
                       ? yt.nativeServiceActive
                         ? isUr
-                          ? 'Native Android سروس فعال ہے'
-                          : 'Native Android Service Active'
+                          ? 'Native Android Companion سروس فعال ہے (YouTube قوانین لاگو)'
+                          : 'Native Android Companion Service Active (YouTube rules apply)'
                         : isUr
-                          ? 'Native Android سروس بند ہے'
-                          : 'Native Android Service OFF'
+                          ? 'Native Android Companion سروس بند ہے'
+                          : 'Native Android Companion Service OFF'
                       : isUr
-                        ? 'براؤزر موڈ — اسکرین بند بیک گراؤنڈ پلے کے لیے APK درکار ہے'
-                        : 'Browser Mode — Native Android APK required for screen-off play'}
+                        ? 'براؤزر / PWA موڈ — اسکرین بند YouTube پلے بیک محدود ہے (YouTube Premium / OS قوانین)'
+                        : 'Browser / PWA Mode — screen-off YouTube playback is restricted (YouTube Premium / OS rules)'}
                   </span>
                 </div>
 
@@ -639,6 +658,13 @@ export const YouTubePlaybackPage: React.FC<YouTubePlaybackPageProps> = ({ langua
                             : 'OFF'}
                     </span>
                   </button>
+
+                  {yt.backgroundRuntime === 'native-android' && yt.notificationPermissionGranted === false && (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-[11px] font-semibold">
+                      <AlertCircle className="w-3 h-3" />
+                      {isUr ? 'نوٹیفکیشن پرمیشن بند ہے' : 'Notifications Off'}
+                    </span>
+                  )}
 
                   {yt.backgroundRuntime === 'native-android' && yt.batteryOptimizationIgnored === false && (
                     <button

@@ -42,7 +42,7 @@ import {
   revokeOtherDevicesOnServer,
   verifyWithDeviceBiometrics,
 } from '../lib/deviceService';
-import { formatAppError } from '../lib/firebase';
+import { auth, formatAppError, isUserIdentityVerified } from '../lib/firebase';
 import { Language, LinkedDeviceRecord, UserPrivateInfo, UserProfile } from '../types/chat';
 
 interface LinkedDevicesSectionProps {
@@ -95,6 +95,12 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
     (QrPairingInspectResponse & { nonce?: string; code?: string }) | null
   >(null);
   const [approving, setApproving] = useState(false);
+  const [pendingFirestoreDevice, setPendingFirestoreDevice] = useState<{
+    deviceId: string;
+    deviceName: string;
+    osType: 'Android' | 'iPhone' | 'Web';
+    browserName: string;
+  } | null>(null);
   const [confirmUnlinkAll, setConfirmUnlinkAll] = useState(false);
   const [unlinkingAll, setUnlinkingAll] = useState(false);
 
@@ -102,6 +108,7 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const rafRef = useRef<number | null>(null);
+  const inspectQrRef = useRef<(raw: string) => Promise<void>>(async () => {});
 
   const currentDeviceId = getOrCreateLocalDeviceId();
 
@@ -130,6 +137,9 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
     }
+    if (videoRef.current && videoRef.current.srcObject) {
+      videoRef.current.srcObject = null;
+    }
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((tr) => tr.stop());
       streamRef.current = null;
@@ -140,6 +150,53 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
   useEffect(() => {
     return () => stopCamera();
   }, []);
+
+  // Attach MediaStream & start jsQR scan loop AFTER React renders <video> and <canvas>
+  useEffect(() => {
+    if (!scanningCamera || !streamRef.current) return;
+    let cancelled = false;
+    const stream = streamRef.current;
+
+    const scanFrame = () => {
+      if (cancelled || !streamRef.current) return;
+      const video = videoRef.current;
+      const canvas = canvasRef.current;
+      if (video && canvas) {
+        if (video.srcObject !== stream) {
+          video.srcObject = stream;
+          video.play().catch(() => {});
+        }
+        if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+          canvas.width = video.videoWidth;
+          canvas.height = video.videoHeight;
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+            const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+            const code = jsQR(img.data, img.width, img.height, {
+              inversionAttempts: 'attemptBoth',
+            });
+            if (code?.data) {
+              cancelled = true;
+              void inspectQrRef.current(code.data);
+              return;
+            }
+          }
+        }
+      }
+      rafRef.current = requestAnimationFrame(scanFrame);
+    };
+
+    rafRef.current = requestAnimationFrame(scanFrame);
+
+    return () => {
+      cancelled = true;
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    };
+  }, [scanningCamera]);
 
   const activeDevices = devices.filter((d) => d.status === 'active');
   const otherActiveDevices = activeDevices.filter((d) => d.deviceId !== currentDeviceId);
@@ -174,14 +231,42 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
     }
   };
 
+  const handleVerifyActiveSession = async () => {
+    setStepError('');
+    setVerifyingAuth(true);
+    try {
+      const user = auth.currentUser;
+      if (!user) {
+        throw new Error(
+          isUr
+            ? 'آپ اس وقت لاگ ان نہیں ہیں۔ براہ کرم دوبارہ سائن ان کریں۔'
+            : 'No active signed-in session found. Please sign in again.'
+        );
+      }
+      await user.getIdToken(true);
+      if (!isUserIdentityVerified(user)) {
+        throw new Error(
+          isUr
+            ? 'اکاؤنٹ کی ای میل یا فون تصدیق ضروری ہے۔'
+            : 'Verified email or phone account identity is required.'
+        );
+      }
+      setLinkStep('scan');
+    } catch (err) {
+      setStepError(formatAppError(err, 'auth'));
+    } finally {
+      setVerifyingAuth(false);
+    }
+  };
+
   const handleVerifyPinFallback = async (e: React.FormEvent) => {
     e.preventDefault();
     setStepError('');
     if (!privateInfo?.pinHash) {
       setStepError(
         isUr
-          ? 'ابھی App PIN سیٹ نہیں ہے۔ Settings → Security میں PIN سیٹ کریں یا بایومیٹرک استعمال کریں۔'
-          : 'No App PIN is set yet and device biometrics were unavailable. Set a PIN in Settings → Security first.'
+          ? 'ابھی App PIN سیٹ نہیں ہے۔ بایومیٹرک استعمال کریں یا نیچے تصدیق شدہ سیشن کے ساتھ جاری رکھیں۔'
+          : 'No App PIN is set yet. Use biometrics above or continue with your verified session below.'
       );
       return;
     }
@@ -230,6 +315,8 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
     }
   };
 
+  inspectQrRef.current = parseAndInspectQrString;
+
   const startQrCamera = async () => {
     setStepError('');
     stopCamera();
@@ -251,42 +338,16 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
     }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'environment' },
+        video: { facingMode: { ideal: 'environment' } },
         audio: false,
       });
       streamRef.current = stream;
       setScanningCamera(true);
-
-      const scanFrame = () => {
-        const video = videoRef.current;
-        const canvas = canvasRef.current;
-        if (!video || !canvas || !streamRef.current) return;
-        if (video.srcObject !== stream) {
-          video.srcObject = stream;
-          video.play().catch(() => {});
-        }
-        if (video.readyState >= 2 && video.videoWidth > 0) {
-          canvas.width = video.videoWidth;
-          canvas.height = video.videoHeight;
-          const ctx = canvas.getContext('2d');
-          if (ctx) {
-            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-            const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
-            const code = jsQR(img.data, img.width, img.height, { inversionAttempts: 'attemptBoth' });
-            if (code?.data) {
-              void parseAndInspectQrString(code.data);
-              return;
-            }
-          }
-        }
-        rafRef.current = requestAnimationFrame(scanFrame);
-      };
-      rafRef.current = requestAnimationFrame(scanFrame);
     } catch {
       setStepError(
         isUr
-          ? 'کیمرا اجازت مسترد ہے۔ براؤزر/فون سیٹنگز میں Camera Permission اجازت دیں، یا QR اسکرین شاٹ اپ لوڈ کریں، یا 8 ہندسوں کا عارضی کوڈ درج کریں۔'
-          : 'Camera permission was denied. Enable Camera access in your browser/phone Settings (address bar lock icon → Camera → Allow), upload a QR screenshot, or enter the 8-character pairing code below.'
+          ? 'کیمرا اجازت مسترد ہے یا کیمرا دستیاب نہیں۔ براؤزر/فون سیٹنگز میں Camera Permission اجازت دیں، یا QR اسکرین شاٹ اپ لوڈ کریں، یا 8 ہندسوں کا عارضی کوڈ درج کریں۔'
+          : 'Camera permission was denied or unavailable. Enable Camera access in your browser/phone Settings (address bar lock icon → Camera → Allow), upload a QR screenshot, or enter the 8-character pairing code below.'
       );
       stopCamera();
     }
@@ -320,38 +381,22 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
     }
   };
 
-  const handleDecision = async (action: 'approve' | 'reject') => {
-    if (!inspectedTarget) return;
+  const handleRetryFirestoreSave = async () => {
+    if (!pendingFirestoreDevice) return;
     setApproving(true);
     setStepError('');
     try {
-      const newDeviceId = `dev_${crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`;
-      const res = await approveOrRejectPairingQr({
-        pairId: inspectedTarget.pairId,
-        nonce: inspectedTarget.nonce,
-        code: inspectedTarget.code,
-        deviceId: newDeviceId,
-        action,
-      });
-      if (action === 'approve' && res.status === 'approved') {
-        await registerApprovedLinkedDevice(
-          myProfile.uid,
-          {
-            deviceId: newDeviceId,
-            deviceName: inspectedTarget.deviceName,
-            osType: inspectedTarget.osType,
-            browserName: inspectedTarget.browserName,
-          },
-          MAX_LINKED_DEVICES
-        );
-        onNotify(
-          isUr
-            ? `${inspectedTarget.deviceName} (${inspectedTarget.browserName}) کامیابی سے لنک ہو گئی!`
-            : `${inspectedTarget.deviceName} (${inspectedTarget.browserName}) approved and linked!`
-        );
-      } else {
-        onNotify(isUr ? 'ڈیوائس لنک کی درخواست مسترد کر دی گئی۔' : 'Device link request rejected.');
-      }
+      await registerApprovedLinkedDevice(
+        myProfile.uid,
+        pendingFirestoreDevice,
+        MAX_LINKED_DEVICES
+      );
+      onNotify(
+        isUr
+          ? `${pendingFirestoreDevice.deviceName} (${pendingFirestoreDevice.browserName}) کامیابی سے لنک ہو گئی!`
+          : `${pendingFirestoreDevice.deviceName} (${pendingFirestoreDevice.browserName}) approved and linked!`
+      );
+      setPendingFirestoreDevice(null);
       setLinkStep('idle');
       setInspectedTarget(null);
       setScannedRawCode('');
@@ -360,6 +405,75 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
     } finally {
       setApproving(false);
     }
+  };
+
+  const handleDecision = async (action: 'approve' | 'reject') => {
+    if (!inspectedTarget) return;
+    setApproving(true);
+    setStepError('');
+    if (action === 'approve' && activeDevices.length >= MAX_LINKED_DEVICES) {
+      setStepError(
+        isUr
+          ? `زیادہ سے زیادہ ${MAX_LINKED_DEVICES} ڈیوائسز منسلک کی جا سکتی ہیں۔ پہلے پرانی ڈیوائس ہٹائیں۔`
+          : `Device limit reached (${MAX_LINKED_DEVICES} linked devices max). Remove an existing device first.`
+      );
+      setApproving(false);
+      return;
+    }
+
+    const newDeviceMeta = {
+      deviceId: `dev_${crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`,
+      deviceName: inspectedTarget.deviceName,
+      osType: inspectedTarget.osType,
+      browserName: inspectedTarget.browserName,
+    };
+
+    let res: Awaited<ReturnType<typeof approveOrRejectPairingQr>>;
+    try {
+      res = await approveOrRejectPairingQr({
+        pairId: inspectedTarget.pairId,
+        nonce: inspectedTarget.nonce,
+        code: inspectedTarget.code,
+        deviceId: newDeviceMeta.deviceId,
+        action,
+      });
+    } catch (err) {
+      setStepError(err instanceof Error ? err.message : 'Could not process pairing approval.');
+      setApproving(false);
+      return;
+    }
+
+    if (action === 'approve' && res.status === 'approved') {
+      try {
+        await registerApprovedLinkedDevice(myProfile.uid, newDeviceMeta, MAX_LINKED_DEVICES);
+        setPendingFirestoreDevice(null);
+        onNotify(
+          isUr
+            ? `${inspectedTarget.deviceName} (${inspectedTarget.browserName}) کامیابی سے لنک ہو گئی!`
+            : `${inspectedTarget.deviceName} (${inspectedTarget.browserName}) approved and linked!`
+        );
+        setLinkStep('idle');
+        setInspectedTarget(null);
+        setScannedRawCode('');
+      } catch (err) {
+        setPendingFirestoreDevice(newDeviceMeta);
+        setStepError(
+          isUr
+            ? `سرور پر منظوری مکمل ہو گئی لیکن ڈیوائس فہرست محفوظ نہیں ہو سکی: ${formatAppError(err, 'firestore')}`
+            : `Server approval succeeded, but saving to your device list failed: ${formatAppError(err, 'firestore')}`
+        );
+      } finally {
+        setApproving(false);
+      }
+      return;
+    }
+
+    onNotify(isUr ? 'ڈیوائس لنک کی درخواست مسترد کر دی گئی۔' : 'Device link request rejected.');
+    setPendingFirestoreDevice(null);
+    setLinkStep('idle');
+    setInspectedTarget(null);
+    setScannedRawCode('');
+    setApproving(false);
   };
 
   // Remote log out / unlink: marks status='revoked' in Firestore so even offline devices sign out on reconnect
@@ -541,38 +655,57 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
             </button>
           )}
 
-          <form
-            onSubmit={handleVerifyPinFallback}
-            className="flex gap-2 pt-2 border-t border-slate-200 dark:border-slate-800"
-          >
-            <div className="relative flex-1">
-              <KeyRound className="w-4 h-4 text-slate-400 absolute top-2.5 left-3" />
-              <input
-                type="password"
-                inputMode="numeric"
-                maxLength={6}
-                value={pinInput}
-                onChange={(e) => setPinInput(e.target.value.replace(/[^0-9]/g, ''))}
-                placeholder={
-                  privateInfo?.pinHash
+          {!privateInfo?.pinHash ? (
+            <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2">
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                {isUr
+                  ? 'اگر اس براؤزر میں بایومیٹرک کام نہ کرے اور App PIN سیٹ نہ ہو، تو اپنے فعال تصدیق شدہ Firebase سیشن کی دوبارہ تصدیق کر کے آگے بڑھیں۔'
+                  : 'No App PIN is configured on this account. If biometrics are unavailable here, re-verify your active Firebase session to continue (you can also set an App PIN in Settings → Security).'}
+              </p>
+              <button
+                type="button"
+                disabled={verifyingAuth}
+                onClick={handleVerifyActiveSession}
+                className="w-full py-2.5 rounded-xl border border-emerald-600 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 text-xs font-semibold flex items-center justify-center gap-2 disabled:opacity-50"
+              >
+                <ShieldCheck className="w-4 h-4" />
+                <span>
+                  {verifyingAuth
                     ? isUr
-                      ? '4-6 ہندسوں کا App PIN'
-                      : 'Enter 4-6 digit App PIN'
+                      ? 'سیشن کی تصدیق ہو رہی ہے...'
+                      : 'Verifying Active Session...'
                     : isUr
-                      ? 'پہلے Security میں App PIN سیٹ کریں'
-                      : 'Set App PIN in Security tab'
-                }
-                className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111B21] text-xs"
-              />
+                      ? 'تصدیق شدہ سیشن کے ساتھ جاری رکھیں'
+                      : 'Continue with Verified Session'}
+                </span>
+              </button>
             </div>
-            <button
-              type="submit"
-              disabled={verifyingAuth || !privateInfo?.pinHash}
-              className="px-4 py-2 rounded-xl border border-emerald-600 text-emerald-700 dark:text-emerald-400 text-xs font-semibold disabled:opacity-50"
+          ) : (
+            <form
+              onSubmit={handleVerifyPinFallback}
+              className="flex gap-2 pt-2 border-t border-slate-200 dark:border-slate-800"
             >
-              {isUr ? 'تصدیق' : 'Verify PIN'}
-            </button>
-          </form>
+              <div className="relative flex-1">
+                <KeyRound className="w-4 h-4 text-slate-400 absolute top-2.5 left-3" />
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  maxLength={6}
+                  value={pinInput}
+                  onChange={(e) => setPinInput(e.target.value.replace(/[^0-9]/g, ''))}
+                  placeholder={isUr ? '4-6 ہندسوں کا App PIN' : 'Enter 4-6 digit App PIN'}
+                  className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111B21] text-xs"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={verifyingAuth}
+                className="px-4 py-2 rounded-xl border border-emerald-600 text-emerald-700 dark:text-emerald-400 text-xs font-semibold disabled:opacity-50"
+              >
+                {isUr ? 'تصدیق' : 'Verify PIN'}
+              </button>
+            </form>
+          )}
         </div>
       )}
 
@@ -595,6 +728,18 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
               <X className="w-4 h-4" />
             </button>
           </div>
+
+          <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
+            {isUr ? (
+              <>
+                دوسرے فون پر سائن ان اسکرین کھولیں اور <strong>موجودہ اکاؤنٹ جوڑیں (Link Existing Account)</strong> دبائیں تاکہ QR کوڈ اور 8 ہندسوں کا کوڈ ظاہر ہو، پھر یہاں سے اسکین کریں۔
+              </>
+            ) : (
+              <>
+                On the second phone, open the Sign In screen and tap <strong>Link Existing Account</strong> to display its QR code and 8-character code, then scan it here.
+              </>
+            )}
+          </p>
 
           {stepError && (
             <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-300 leading-relaxed">
@@ -705,30 +850,65 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
           )}
 
           <div className="flex gap-2">
+            {pendingFirestoreDevice ? (
+              <button
+                type="button"
+                disabled={approving}
+                onClick={handleRetryFirestoreSave}
+                className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5"
+              >
+                <CheckCircle2 className="w-4 h-4" />
+                <span>
+                  {approving
+                    ? isUr
+                      ? 'محفوظ ہو رہا ہے...'
+                      : 'Saving...'
+                    : isUr
+                      ? 'ڈیوائس فہرست میں دوبارہ محفوظ کریں'
+                      : 'Retry Saving Device Record'}
+                </span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={approving}
+                onClick={() => handleDecision('approve')}
+                className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5"
+              >
+                <CheckCircle2 className="w-4 h-4" />
+                <span>
+                  {approving
+                    ? isUr
+                      ? 'منظوری ہو رہی ہے...'
+                      : 'Approving...'
+                    : isUr
+                      ? 'منظور اور لنک کریں'
+                      : 'Approve & Link Device'}
+                </span>
+              </button>
+            )}
             <button
               type="button"
               disabled={approving}
-              onClick={() => handleDecision('approve')}
-              className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5"
-            >
-              <CheckCircle2 className="w-4 h-4" />
-              <span>
-                {approving
-                  ? isUr
-                    ? 'منظوری ہو رہی ہے...'
-                    : 'Approving...'
-                  : isUr
-                    ? 'منظور اور لنک کریں'
-                    : 'Approve & Link Device'}
-              </span>
-            </button>
-            <button
-              type="button"
-              disabled={approving}
-              onClick={() => handleDecision('reject')}
+              onClick={() => {
+                setPendingFirestoreDevice(null);
+                if (pendingFirestoreDevice) {
+                  setLinkStep('idle');
+                  setInspectedTarget(null);
+                  setScannedRawCode('');
+                } else {
+                  void handleDecision('reject');
+                }
+              }}
               className="px-4 py-2.5 rounded-xl border border-rose-200 dark:border-rose-800 text-rose-600 text-xs font-semibold"
             >
-              {isUr ? 'مسترد' : 'Reject'}
+              {pendingFirestoreDevice
+                ? isUr
+                  ? 'بند کریں'
+                  : 'Close'
+                : isUr
+                  ? 'مسترد'
+                  : 'Reject'}
             </button>
           </div>
         </div>

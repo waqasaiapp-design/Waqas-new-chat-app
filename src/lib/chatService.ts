@@ -2826,7 +2826,7 @@ export async function registerOrTouchCurrentDevice(
     browserName: string;
   },
   maxDevices = 5
-): Promise<{ status: 'ok' | 'revoked' | 'limit_reached' }> {
+): Promise<{ status: 'ok' | 'revoked' | 'limit_reached' | 'error'; error?: string }> {
   const ref = doc(db, 'users', uid, 'linkedDevices', meta.deviceId);
   try {
     const snap = await getDoc(ref);
@@ -2862,8 +2862,10 @@ export async function registerOrTouchCurrentDevice(
       lastActiveAt: serverTimestamp(),
     });
     return { status: 'ok' };
-  } catch {
-    return { status: 'ok' };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.warn('[WAQAS DEVICES] Failed to register/touch current device in Firestore:', message);
+    return { status: 'error', error: message };
   }
 }
 

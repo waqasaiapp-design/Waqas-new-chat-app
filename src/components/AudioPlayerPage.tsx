@@ -76,6 +76,16 @@ import {
   syncAllAccessibleMedia,
 } from '../lib/deviceMediaAccess';
 import { UnifiedMediaSyncBanner } from './UnifiedMediaSyncBanner';
+import {
+  isDirectAudioBackgroundSupported,
+  isPermittedDirectAudioUrl,
+  NativeServiceStateSnapshot,
+  pauseNativeDirectAudio,
+  resumeNativeDirectAudio,
+  seekNativeDirectAudio,
+  startNativeDirectAudio,
+  stopNativeDirectAudio,
+} from '../lib/youtubeBackgroundBridge';
 
 interface AudioPlayerPageProps {
   myProfile: UserProfile;
@@ -147,6 +157,13 @@ export const AudioPlayerPage: React.FC<AudioPlayerPageProps> = ({
   const [newPlaylistName, setNewPlaylistName] = useState<string>('');
 
   const lastProgressFlushRef = useRef<number>(0);
+  const [nativeExoSupported] = useState<boolean>(() => isDirectAudioBackgroundSupported());
+  const [usingNativeExo, setUsingNativeExo] = useState<boolean>(false);
+  const usingNativeExoRef = useRef<boolean>(false);
+  const handleNextTrackRef = useRef<(fromEnded?: boolean) => void>(() => {});
+  const handlePrevTrackRef = useRef<() => void>(() => {});
+  const currentTrackRef = useRef<AudioLibraryItem | null>(null);
+  currentTrackRef.current = currentTrack;
 
   const showBanner = useCallback((msg: string) => {
     setBannerMsg(msg);
@@ -240,8 +257,6 @@ export const AudioPlayerPage: React.FC<AudioPlayerPageProps> = ({
         showBanner(compat.reason);
       }
 
-      setAudioSrcUrl(res.url);
-      setAudioSrcRevoke(res.revokeOnCleanup);
       setDurationSec(track.durationSec || 0);
       const resumeStart =
         settings.resumeLastPosition &&
@@ -250,6 +265,45 @@ export const AudioPlayerPage: React.FC<AudioPlayerPageProps> = ({
           ? track.lastPositionSec
           : 0;
       setCurrentTimeSec(resumeStart);
+
+      // Prefer native AndroidX Media3 ExoPlayer foreground service for legally permitted direct audio
+      // (MediaStore content:// / waqas-media/audio / non-YouTube https://) when running in the Android APK.
+      if (isDirectAudioBackgroundSupported() && isPermittedDirectAudioUrl(res.url)) {
+        const el = audioElRef.current;
+        if (el) {
+          el.pause();
+        }
+        setAudioSrcUrl('');
+        setAudioSrcRevoke(false);
+        const started = startNativeDirectAudio({
+          uri: res.url,
+          title: track.title,
+          artist: track.artist || 'Unknown Artist',
+          positionSec: resumeStart,
+          durationSec: track.durationSec || 0,
+        });
+        if (started) {
+          usingNativeExoRef.current = true;
+          setUsingNativeExo(true);
+          setIsPlaying(true);
+          void updateAudioPlaybackProgress({
+            trackId: track.id,
+            positionSec: resumeStart,
+            durationSec: track.durationSec,
+            recordHistory: true,
+          });
+          return;
+        }
+      }
+
+      if (usingNativeExoRef.current) {
+        stopNativeDirectAudio();
+        usingNativeExoRef.current = false;
+        setUsingNativeExo(false);
+      }
+
+      setAudioSrcUrl(res.url);
+      setAudioSrcRevoke(res.revokeOnCleanup);
 
       window.setTimeout(() => {
         const el = audioElRef.current;
@@ -285,8 +339,24 @@ export const AudioPlayerPage: React.FC<AudioPlayerPageProps> = ({
   );
 
   const handleTogglePlayPause = useCallback(() => {
+    if (!currentTrack) return;
+    if (usingNativeExoRef.current) {
+      if (isPlaying) {
+        pauseNativeDirectAudio();
+        setIsPlaying(false);
+        void updateAudioPlaybackProgress({
+          trackId: currentTrack.id,
+          positionSec: currentTimeSec,
+          durationSec: durationSec || currentTrack.durationSec,
+        });
+      } else {
+        resumeNativeDirectAudio();
+        setIsPlaying(true);
+      }
+      return;
+    }
     const el = audioElRef.current;
-    if (!el || !currentTrack || !audioSrcUrl) return;
+    if (!el || !audioSrcUrl) return;
     if (el.paused) {
       el.play()
         .then(() => setIsPlaying(true))
@@ -300,13 +370,20 @@ export const AudioPlayerPage: React.FC<AudioPlayerPageProps> = ({
         durationSec: el.duration || currentTrack.durationSec,
       });
     }
-  }, [audioSrcUrl, currentTrack]);
+  }, [audioSrcUrl, currentTimeSec, currentTrack, durationSec, isPlaying]);
 
   const handleNextTrack = useCallback(
     (fromEnded = false) => {
       if (!currentTrack || playQueue.length === 0) return;
 
       if (fromEnded && settings.repeatMode === 'one') {
+        if (usingNativeExoRef.current) {
+          seekNativeDirectAudio(0);
+          resumeNativeDirectAudio();
+          setCurrentTimeSec(0);
+          setIsPlaying(true);
+          return;
+        }
         const el = audioElRef.current;
         if (el) {
           el.currentTime = 0;
@@ -337,9 +414,13 @@ export const AudioPlayerPage: React.FC<AudioPlayerPageProps> = ({
 
   const handlePrevTrack = useCallback(() => {
     if (!currentTrack || playQueue.length === 0) return;
-    const el = audioElRef.current;
-    if (el && el.currentTime > 3) {
-      el.currentTime = 0;
+    const activeTime = usingNativeExoRef.current ? currentTimeSec : audioElRef.current?.currentTime || 0;
+    if (activeTime > 3) {
+      if (usingNativeExoRef.current) {
+        seekNativeDirectAudio(0);
+      } else if (audioElRef.current) {
+        audioElRef.current.currentTime = 0;
+      }
       setCurrentTimeSec(0);
       return;
     }
@@ -349,7 +430,75 @@ export const AudioPlayerPage: React.FC<AudioPlayerPageProps> = ({
     } else if (settings.repeatMode === 'all' && playQueue.length > 0) {
       void startTrackPlayback(playQueue[playQueue.length - 1], playQueue);
     }
-  }, [currentTrack, playQueue, settings.repeatMode, startTrackPlayback]);
+  }, [currentTimeSec, currentTrack, playQueue, settings.repeatMode, startTrackPlayback]);
+
+  handleNextTrackRef.current = handleNextTrack;
+  handlePrevTrackRef.current = handlePrevTrack;
+
+  // Sync playback state & notification controls from AndroidX Media3 ExoPlayer when active
+  useEffect(() => {
+    const onNativeState = (ev: Event) => {
+      if (!usingNativeExoRef.current) return;
+      const detail = (ev as CustomEvent<NativeServiceStateSnapshot>).detail;
+      if (!detail || detail.mode !== 'direct-audio') return;
+      if (!detail.active) {
+        usingNativeExoRef.current = false;
+        setUsingNativeExo(false);
+        setIsPlaying(false);
+        if (detail.error) {
+          setPlaybackError({ reason: detail.error });
+        }
+        return;
+      }
+      if (detail.error) {
+        setIsPlaying(false);
+        setPlaybackError({ reason: detail.error });
+        return;
+      }
+      setIsPlaying(Boolean(detail.playing));
+      const posSec = Math.max(0, (detail.positionMs || 0) / 1000);
+      const durSec = Math.max(0, (detail.durationMs || 0) / 1000);
+      setCurrentTimeSec(posSec);
+      if (durSec > 0) setDurationSec(durSec);
+      const track = currentTrackRef.current;
+      const now = Date.now();
+      if (track && now - lastProgressFlushRef.current > 4000) {
+        lastProgressFlushRef.current = now;
+        void updateAudioPlaybackProgress({
+          trackId: track.id,
+          positionSec: posSec,
+          durationSec: durSec || track.durationSec,
+        });
+      }
+    };
+    const onNativeControl = (ev: Event) => {
+      if (!usingNativeExoRef.current) return;
+      const action = (ev as CustomEvent<{ action?: string }>).detail?.action;
+      if (!action) return;
+      if (action === 'ended' || action === 'next') {
+        handleNextTrackRef.current(action === 'ended');
+      } else if (action === 'previous') {
+        handlePrevTrackRef.current();
+      } else if (action === 'stop') {
+        usingNativeExoRef.current = false;
+        setUsingNativeExo(false);
+        setIsPlaying(false);
+      } else if (action === 'error') {
+        usingNativeExoRef.current = false;
+        setUsingNativeExo(false);
+        setIsPlaying(false);
+        setPlaybackError({
+          reason: 'Native Android Media3 ExoPlayer could not play this audio source.',
+        });
+      }
+    };
+    window.addEventListener('waqas:native-service-state', onNativeState);
+    window.addEventListener('waqas:native-yt-control', onNativeControl);
+    return () => {
+      window.removeEventListener('waqas:native-service-state', onNativeState);
+      window.removeEventListener('waqas:native-yt-control', onNativeControl);
+    };
+  }, []);
 
   // Lock-screen / Notification / Headphone Media Session controls
   useEffect(() => {
@@ -771,7 +920,12 @@ export const AudioPlayerPage: React.FC<AudioPlayerPageProps> = ({
                 {t(language, 'audioPlayerTitle')}
               </h1>
               <p className="text-xs text-emerald-700 dark:text-emerald-400 tabular-nums">
-                {tracks.length} song(s) · {t(language, 'tagline')}
+                {tracks.length} song(s) ·{' '}
+                {usingNativeExo
+                  ? 'Native Android · Media3 ExoPlayer Active'
+                  : nativeExoSupported
+                    ? 'Native Android APK Ready (Media3 ExoPlayer)'
+                    : 'Browser / PWA Audio'}
               </p>
             </div>
           </div>
@@ -1173,7 +1327,11 @@ export const AudioPlayerPage: React.FC<AudioPlayerPageProps> = ({
               onChange={(e) => {
                 const next = Number(e.target.value);
                 setCurrentTimeSec(next);
-                if (audioElRef.current) audioElRef.current.currentTime = next;
+                if (usingNativeExoRef.current) {
+                  seekNativeDirectAudio(next);
+                } else if (audioElRef.current) {
+                  audioElRef.current.currentTime = next;
+                }
               }}
               className="flex-1 accent-emerald-600 cursor-pointer"
               aria-label="Seek audio position"

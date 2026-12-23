@@ -183,7 +183,26 @@ export interface QrPairingStatusResponse {
   approvedEmailHint?: string;
   customToken?: string | null;
   customTokenMode?: 'custom_token' | 'owner_reauth_required';
+  customTokenUnavailableReason?: 'disabled_by_env' | 'iam_sign_blob_error';
   error?: string;
+}
+
+function formatPairingFetchError(err: unknown, fallback: string): Error {
+  if (err instanceof Error) {
+    const msg = err.message.toLowerCase();
+    if (
+      msg.includes('failed to fetch') ||
+      msg.includes('networkerror') ||
+      msg.includes('load failed') ||
+      err.name === 'TypeError'
+    ) {
+      return new Error(
+        'Cannot reach the WAQAS CHAT server. Check your internet connection and verify the server URL is online.'
+      );
+    }
+    return err;
+  }
+  return new Error(fallback);
 }
 
 export async function createDevicePairingRequest(previous?: {
@@ -191,17 +210,22 @@ export async function createDevicePairingRequest(previous?: {
   nonce?: string;
 }): Promise<QrPairingCreateResponse> {
   const meta = getCurrentDeviceMeta();
-  const res = await fetch('/api/devices/pairing/create', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    cache: 'no-store',
-    body: JSON.stringify({
-      deviceName: meta.deviceName,
-      osType: meta.osType,
-      previousPairId: previous?.pairId,
-      previousNonce: previous?.nonce,
-    }),
-  });
+  let res: Response;
+  try {
+    res = await fetch('/api/devices/pairing/create', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      cache: 'no-store',
+      body: JSON.stringify({
+        deviceName: meta.deviceName,
+        osType: meta.osType,
+        previousPairId: previous?.pairId,
+        previousNonce: previous?.nonce,
+      }),
+    });
+  } catch (err) {
+    throw formatPairingFetchError(err, 'Could not generate pairing QR session.');
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data.error || 'Could not generate pairing QR session.');
@@ -231,13 +255,18 @@ export async function inspectScannedPairingQr(
   if (!user) throw new Error('You must be signed in on your main device.');
   await ensureFreshVerifiedToken(user);
   const token = await user.getIdToken();
-  const res = await fetch(
-    `/api/devices/pairing/inspect/${encodeURIComponent(pairId)}?nonce=${encodeURIComponent(nonce)}`,
-    {
-      cache: 'no-store',
-      headers: { Authorization: `Bearer ${token}` },
-    }
-  );
+  let res: Response;
+  try {
+    res = await fetch(
+      `/api/devices/pairing/inspect/${encodeURIComponent(pairId)}?nonce=${encodeURIComponent(nonce)}`,
+      {
+        cache: 'no-store',
+        headers: { Authorization: `Bearer ${token}` },
+      }
+    );
+  } catch (err) {
+    throw formatPairingFetchError(err, 'QR code is invalid or expired.');
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data.error || 'QR code is invalid or expired.');
@@ -250,15 +279,20 @@ export async function inspectPairingCode(code: string): Promise<QrPairingInspect
   if (!user) throw new Error('You must be signed in on your main device.');
   await ensureFreshVerifiedToken(user);
   const token = await user.getIdToken();
-  const res = await fetch('/api/devices/pairing/inspect-code', {
-    method: 'POST',
-    cache: 'no-store',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify({ code }),
-  });
+  let res: Response;
+  try {
+    res = await fetch('/api/devices/pairing/inspect-code', {
+      method: 'POST',
+      cache: 'no-store',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ code }),
+    });
+  } catch (err) {
+    throw formatPairingFetchError(err, 'Pairing code is invalid or expired.');
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data.error || 'Pairing code is invalid or expired.');
@@ -280,20 +314,26 @@ export async function approveOrRejectPairingQr(params: {
   osType?: 'Android' | 'iPhone' | 'Web';
   browserName?: string;
   customTokenMode?: 'custom_token' | 'owner_reauth_required';
+  customTokenUnavailableReason?: 'disabled_by_env' | 'iam_sign_blob_error';
 }> {
   const user = auth.currentUser;
   if (!user) throw new Error('Authentication required.');
   await ensureFreshVerifiedToken(user);
   const token = await user.getIdToken();
-  const res = await fetch('/api/devices/pairing/approve', {
-    method: 'POST',
-    cache: 'no-store',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify(params),
-  });
+  let res: Response;
+  try {
+    res = await fetch('/api/devices/pairing/approve', {
+      method: 'POST',
+      cache: 'no-store',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(params),
+    });
+  } catch (err) {
+    throw formatPairingFetchError(err, 'Could not process pairing approval.');
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data.error || 'Could not process pairing approval.');
@@ -309,6 +349,9 @@ export async function pollPairingStatus(
     `/api/devices/pairing/status/${encodeURIComponent(pairId)}?nonce=${encodeURIComponent(nonce)}`,
     { cache: 'no-store' }
   );
+  if (!res.ok && res.status >= 500) {
+    throw new Error(`Server temporarily unavailable (HTTP ${res.status}).`);
+  }
   const data = await res.json().catch(() => ({ status: 'expired' }));
   return data as QrPairingStatusResponse;
 }

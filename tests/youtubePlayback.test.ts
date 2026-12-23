@@ -20,10 +20,13 @@ import {
   detectBackgroundPlaybackRuntime,
   getNativeServiceState,
   isNativeBatteryOptimizationIgnored,
+  isNativeNotificationPermissionGranted,
+  isPermittedDirectAudioUrl,
   isPictureInPictureSupportedOnDevice,
   notifyNativeBackgroundStart,
   notifyNativeBackgroundStop,
   requestNativeAndroidPip,
+  startNativeDirectAudio,
 } from '../src/lib/youtubeBackgroundBridge';
 
 test('extractYouTubeVideoId parses valid official YouTube URL formats and rejects unsafe input', () => {
@@ -164,6 +167,7 @@ test('youtubeBackgroundBridge defaults safely to web-pwa outside Android APK wra
   assert.equal(isPictureInPictureSupportedOnDevice(), false);
   assert.equal(getNativeServiceState(), null);
   assert.equal(isNativeBatteryOptimizationIgnored(), null);
+  assert.equal(isNativeNotificationPermissionGranted(), null);
   assert.equal(
     notifyNativeBackgroundStart({
       title: 'Test Video',
@@ -186,6 +190,7 @@ test('youtubeBackgroundBridge parses real Android service snapshot and respects 
       isNativeBackgroundSupported: () => true,
       isPictureInPictureSupported: () => true,
       isBatteryOptimizationIgnored: () => false,
+      hasNotificationPermission: () => false,
       getServiceStateJson: () =>
         JSON.stringify({
           active: running,
@@ -208,6 +213,7 @@ test('youtubeBackgroundBridge parses real Android service snapshot and respects 
   try {
     assert.equal(detectBackgroundPlaybackRuntime(), 'native-android');
     assert.equal(isNativeBatteryOptimizationIgnored(), false);
+    assert.equal(isNativeNotificationPermissionGranted(), false);
     assert.equal(getNativeServiceState()?.active, false);
 
     assert.equal(
@@ -227,6 +233,80 @@ test('youtubeBackgroundBridge parses real Android service snapshot and respects 
 
     assert.equal(notifyNativeBackgroundStop(), true);
     assert.equal(getNativeServiceState()?.active, false);
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as Record<string, unknown>).window;
+    } else {
+      (globalThis as Record<string, unknown>).window = prevWindow;
+    }
+  }
+});
+
+test('isPermittedDirectAudioUrl allows legal direct audio and strictly blocks YouTube streams', () => {
+  assert.equal(isPermittedDirectAudioUrl('content://media/external/audio/media/42'), true);
+  assert.equal(
+    isPermittedDirectAudioUrl('https://appassets.androidplatform.net/waqas-media/audio/42'),
+    true
+  );
+  assert.equal(isPermittedDirectAudioUrl('https://res.cloudinary.com/demo/video/upload/sample.mp3'), true);
+
+  assert.equal(isPermittedDirectAudioUrl('https://www.youtube.com/watch?v=dQw4w9WgXcQ'), false);
+  assert.equal(isPermittedDirectAudioUrl('https://youtu.be/dQw4w9WgXcQ'), false);
+  assert.equal(isPermittedDirectAudioUrl('https://rr1---sn-abc.googlevideo.com/videoplayback'), false);
+  assert.equal(isPermittedDirectAudioUrl('http://example.com/audio.mp3'), false);
+  assert.equal(isPermittedDirectAudioUrl('javascript:alert(1)'), false);
+  assert.equal(isPermittedDirectAudioUrl(''), false);
+});
+
+test('startNativeDirectAudio rejects YouTube URLs and forwards direct audio snapshot mode', () => {
+  const prevWindow = (globalThis as Record<string, unknown>).window;
+  let calledUri: string | null = null;
+  (globalThis as Record<string, unknown>).window = {
+    WaqasAndroidMediaPlaybackBridge: {
+      isNativeBackgroundSupported: () => true,
+      isDirectAudioBackgroundSupported: () => true,
+      getServiceStateJson: () =>
+        JSON.stringify({
+          active: calledUri !== null,
+          playing: calledUri !== null,
+          mode: 'direct-audio',
+          exoPlayerActive: calledUri !== null,
+          title: 'Local Track',
+          channel: 'Artist',
+          positionMs: 1000,
+          durationMs: 120000,
+        }),
+      startDirectAudio: (uri: string) => {
+        calledUri = uri;
+        return true;
+      },
+    },
+  };
+  try {
+    assert.equal(
+      startNativeDirectAudio({
+        uri: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        title: 'Blocked',
+        artist: 'YouTube',
+      }),
+      false
+    );
+    assert.equal(calledUri, null);
+
+    assert.equal(
+      startNativeDirectAudio({
+        uri: 'content://media/external/audio/media/99',
+        title: 'Local Track',
+        artist: 'Artist',
+        positionSec: 1,
+        durationSec: 120,
+      }),
+      true
+    );
+    assert.equal(calledUri, 'content://media/external/audio/media/99');
+    const snap = getNativeServiceState();
+    assert.equal(snap?.mode, 'direct-audio');
+    assert.equal(snap?.exoPlayerActive, true);
   } finally {
     if (prevWindow === undefined) {
       delete (globalThis as Record<string, unknown>).window;

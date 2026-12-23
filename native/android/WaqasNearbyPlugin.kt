@@ -4,15 +4,21 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.*
 import android.bluetooth.le.*
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.net.Uri
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.ParcelUuid
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.core.content.ContextCompat
 import com.getcapacitor.*
 import com.getcapacitor.annotation.CapacitorPlugin
@@ -35,6 +41,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
@@ -59,6 +66,10 @@ class WaqasNearbyPlugin : Plugin() {
         private val BLE_IDENTITY_CHAR_UUID = UUID.fromString("77617161-7363-6861-742d-6e6561720002")
         private val BLE_TX_CHAR_UUID = UUID.fromString("77617161-7363-6861-742d-6e6561720003")
         private val BLE_RX_CHAR_UUID = UUID.fromString("77617161-7363-6861-742d-6e6561720004")
+
+        private const val MAX_RECONNECT_ATTEMPTS = 10
+        private const val INITIAL_RECONNECT_DELAY_MS = 1500L
+        private const val MAX_RECONNECT_DELAY_MS = 30000L
     }
 
     private data class ActiveOfflineInvitation(
@@ -93,9 +104,56 @@ class WaqasNearbyPlugin : Plugin() {
     private val codeToInviteId = ConcurrentHashMap<String, String>()
 
     private var localIdentityJson: String = "{}"
+    @Volatile private var localEndpointName: String = "WAQAS User|user"
+    @Volatile private var isNearbyAdvertising = false
+    @Volatile private var isNearbyDiscovering = false
+    @Volatile private var isBlePeripheralRunning = false
+    @Volatile private var isBleScanning = false
+
     private val discoveredEndpoints = ConcurrentHashMap<String, JSONObject>()
     private val connectedEndpoints = ConcurrentHashMap<String, String>()
     private val bleConnectedDevices = ConcurrentHashMap<String, BluetoothDevice>()
+    private val manualDisconnectPeers = ConcurrentHashMap.newKeySet<String>()
+    private val inFlightRequests = ConcurrentHashMap.newKeySet<String>()
+    private val pendingReconnectTasks = ConcurrentHashMap<String, ScheduledFuture<*>>()
+    private val reconnectAttemptCounts = ConcurrentHashMap<String, Int>()
+    private val reconnectExecutor = Executors.newSingleThreadScheduledExecutor()
+    private var btStateReceiverRegistered = false
+
+    private val bluetoothStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context?, intent: Intent?) {
+            if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+            val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+            if (state == BluetoothAdapter.STATE_OFF || state == BluetoothAdapter.STATE_TURNING_OFF) {
+                // Bluetooth radio was turned off — connection is genuinely impossible until re-enabled.
+                cancelAllReconnects()
+                val activeNearby = connectedEndpoints.keys.toList()
+                val activeBle = bleConnectedDevices.keys.toList()
+                connectedEndpoints.clear()
+                bleConnectedDevices.clear()
+                inFlightRequests.clear()
+                isNearbyAdvertising = false
+                isNearbyDiscovering = false
+                isBlePeripheralRunning = false
+                isBleScanning = false
+                activeNearby.forEach { peerId ->
+                    notifyListeners("connectionStateChanged", JSObject().apply {
+                        put("peerId", peerId)
+                        put("state", "disconnected")
+                        put("transport", "nearby-connections")
+                    })
+                }
+                activeBle.forEach { peerId ->
+                    notifyListeners("connectionStateChanged", JSObject().apply {
+                        put("peerId", peerId)
+                        put("state", "disconnected")
+                        put("transport", "ble-gatt")
+                    })
+                }
+                syncConnectionServiceState()
+            }
+        }
+    }
 
     override fun load() {
         connectionsClient = Nearby.getConnectionsClient(context)
@@ -104,6 +162,184 @@ class WaqasNearbyPlugin : Plugin() {
         nsdManager = context.getSystemService(Context.NSD_SERVICE) as? NsdManager
         wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
         audioManager = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+
+        WaqasOfflineConnectionService.onManualDisconnectAll = {
+            disconnectAllPeersManually()
+        }
+
+        if (!btStateReceiverRegistered) {
+            try {
+                context.applicationContext.registerReceiver(
+                    bluetoothStateReceiver,
+                    IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
+                )
+                btStateReceiverRegistered = true
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun hasActiveConnectionsOrRetries(): Boolean {
+        return connectedEndpoints.isNotEmpty() ||
+            bleConnectedDevices.isNotEmpty() ||
+            pendingReconnectTasks.isNotEmpty()
+    }
+
+    private fun syncConnectionServiceState() {
+        val connectedCount = connectedEndpoints.size + bleConnectedDevices.size
+        val reconnectingCount = pendingReconnectTasks.size
+        if (connectedCount <= 0 && reconnectingCount <= 0) {
+            WaqasOfflineConnectionService.stop(context.applicationContext)
+            return
+        }
+        val firstPeerId = connectedEndpoints.keys.firstOrNull()
+            ?: bleConnectedDevices.keys.firstOrNull()
+            ?: pendingReconnectTasks.keys.firstOrNull()
+            ?: ""
+        val peerName = discoveredEndpoints[firstPeerId]?.optString("displayName").orEmpty()
+        WaqasOfflineConnectionService.startOrUpdate(
+            context.applicationContext,
+            connectedCount,
+            reconnectingCount,
+            peerName
+        )
+    }
+
+    private fun computeReconnectDelayMs(attempt: Int): Long {
+        val exp = (attempt - 1).coerceIn(0, 6)
+        val raw = INITIAL_RECONNECT_DELAY_MS * (1L shl exp)
+        return minOf(raw, MAX_RECONNECT_DELAY_MS)
+    }
+
+    private fun cancelReconnect(peerId: String) {
+        pendingReconnectTasks.remove(peerId)?.cancel(false)
+        reconnectAttemptCounts.remove(peerId)
+    }
+
+    private fun cancelAllReconnects() {
+        pendingReconnectTasks.keys.toList().forEach { cancelReconnect(it) }
+    }
+
+    private fun scheduleReconnect(endpointId: String) {
+        if (manualDisconnectPeers.contains(endpointId)) return
+        if (connectedEndpoints.containsKey(endpointId)) {
+            cancelReconnect(endpointId)
+            return
+        }
+        if (bluetoothAdapter?.isEnabled == false) {
+            notifyListeners("connectionStateChanged", JSObject().apply {
+                put("peerId", endpointId)
+                put("state", "disconnected")
+                put("transport", "nearby-connections")
+            })
+            syncConnectionServiceState()
+            return
+        }
+        val nextAttempt = (reconnectAttemptCounts[endpointId] ?: 0) + 1
+        if (nextAttempt > MAX_RECONNECT_ATTEMPTS) {
+            cancelReconnect(endpointId)
+            notifyListeners("connectionStateChanged", JSObject().apply {
+                put("peerId", endpointId)
+                put("state", "disconnected")
+                put("transport", "nearby-connections")
+            })
+            syncConnectionServiceState()
+            return
+        }
+        reconnectAttemptCounts[endpointId] = nextAttempt
+        pendingReconnectTasks.remove(endpointId)?.cancel(false)
+
+        val delayMs = computeReconnectDelayMs(nextAttempt)
+        notifyListeners("connectionStateChanged", JSObject().apply {
+            put("peerId", endpointId)
+            put("state", "reconnecting")
+            put("transport", "nearby-connections")
+        })
+
+        val future = reconnectExecutor.schedule({
+            pendingReconnectTasks.remove(endpointId)
+            if (manualDisconnectPeers.contains(endpointId) || connectedEndpoints.containsKey(endpointId)) {
+                syncConnectionServiceState()
+                return@schedule
+            }
+            if (inFlightRequests.contains(endpointId)) {
+                syncConnectionServiceState()
+                return@schedule
+            }
+            inFlightRequests.add(endpointId)
+            connectionsClient.requestConnection(localEndpointName, endpointId, connectionLifecycleCallback)
+                .addOnFailureListener {
+                    inFlightRequests.remove(endpointId)
+                    if (!manualDisconnectPeers.contains(endpointId) && !connectedEndpoints.containsKey(endpointId)) {
+                        scheduleReconnect(endpointId)
+                    }
+                }
+        }, delayMs, TimeUnit.MILLISECONDS)
+
+        pendingReconnectTasks[endpointId] = future
+        syncConnectionServiceState()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun disconnectAllPeersManually() {
+        val nearbyPeers = (connectedEndpoints.keys + pendingReconnectTasks.keys + inFlightRequests).toSet()
+        val blePeers = bleConnectedDevices.keys.toList()
+        cancelAllReconnects()
+        inFlightRequests.clear()
+
+        nearbyPeers.forEach { peerId ->
+            manualDisconnectPeers.add(peerId)
+            try { connectionsClient.disconnectFromEndpoint(peerId) } catch (_: Exception) {}
+            connectedEndpoints.remove(peerId)
+            notifyListeners("connectionStateChanged", JSObject().apply {
+                put("peerId", peerId)
+                put("state", "disconnected")
+                put("transport", "nearby-connections")
+            })
+        }
+
+        blePeers.forEach { peerKey ->
+            manualDisconnectPeers.add(peerKey)
+            bleConnectedDevices.remove(peerKey)?.let { dev ->
+                try { gattServer?.cancelConnection(dev) } catch (_: Exception) {}
+            }
+            notifyListeners("connectionStateChanged", JSObject().apply {
+                put("peerId", peerKey)
+                put("state", "disconnected")
+                put("transport", "ble-gatt")
+            })
+        }
+
+        syncConnectionServiceState()
+    }
+
+    @PluginMethod
+    fun isBatteryOptimizationIgnored(call: PluginCall) {
+        val ignored = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            pm?.isIgnoringBatteryOptimizations(context.packageName) ?: true
+        } else {
+            true
+        }
+        call.resolve(JSObject().put("ignored", ignored))
+    }
+
+    @PluginMethod
+    fun requestBatteryOptimizationExemption(call: PluginCall) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                if (pm?.isIgnoringBatteryOptimizations(context.packageName) == false) {
+                    val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                        data = Uri.parse("package:${context.packageName}")
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(intent)
+                }
+            } catch (_: Exception) {
+            }
+        }
+        call.resolve(JSObject().put("ok", true))
     }
 
     @PluginMethod
@@ -645,23 +881,41 @@ class WaqasNearbyPlugin : Plugin() {
         localIdentityJson = identityObj.toString()
         val invisible = call.getBoolean("invisibleMode") ?: false
         val endpointName = "${identityObj.getString("displayName") ?: "WAQAS User"}|${identityObj.getString("username") ?: "user"}"
+        localEndpointName = endpointName
 
         if (!invisible) {
-            val advOptions = AdvertisingOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build()
-            connectionsClient.startAdvertising(endpointName, SERVICE_ID, connectionLifecycleCallback, advOptions)
-            startBlePeripheral(identityObj)
+            if (!isNearbyAdvertising) {
+                val advOptions = AdvertisingOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build()
+                connectionsClient.startAdvertising(endpointName, SERVICE_ID, connectionLifecycleCallback, advOptions)
+                    .addOnSuccessListener { isNearbyAdvertising = true }
+                    .addOnFailureListener { isNearbyAdvertising = false }
+            }
+            if (!isBlePeripheralRunning) {
+                startBlePeripheral(identityObj)
+            }
         } else {
-            connectionsClient.stopAdvertising()
+            if (isNearbyAdvertising) {
+                connectionsClient.stopAdvertising()
+                isNearbyAdvertising = false
+            }
             stopBlePeripheral()
+        }
+
+        if (isNearbyDiscovering) {
+            if (!isBleScanning) startBleScan()
+            call.resolve()
+            return
         }
 
         val discOptions = DiscoveryOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build()
         connectionsClient.startDiscovery(SERVICE_ID, endpointDiscoveryCallback, discOptions)
             .addOnSuccessListener {
-                startBleScan()
+                isNearbyDiscovering = true
+                if (!isBleScanning) startBleScan()
                 call.resolve()
             }
             .addOnFailureListener { e ->
+                isNearbyDiscovering = false
                 call.reject("Failed to start Google Nearby discovery: ${e.localizedMessage}")
             }
     }
@@ -669,10 +923,19 @@ class WaqasNearbyPlugin : Plugin() {
     @SuppressLint("MissingPermission")
     @PluginMethod
     fun stopDiscovery(call: PluginCall) {
-        connectionsClient.stopDiscovery()
-        connectionsClient.stopAdvertising()
+        if (isNearbyDiscovering) {
+            connectionsClient.stopDiscovery()
+            isNearbyDiscovering = false
+        }
+        if (isNearbyAdvertising) {
+            connectionsClient.stopAdvertising()
+            isNearbyAdvertising = false
+        }
         stopBleScan()
-        stopBlePeripheral()
+        // Keep BLE GATT server alive if any BLE peer is actively connected.
+        if (bleConnectedDevices.isEmpty()) {
+            stopBlePeripheral()
+        }
         call.resolve()
     }
 
@@ -682,11 +945,26 @@ class WaqasNearbyPlugin : Plugin() {
             call.reject("peerId required")
             return
         }
+        // Prevent duplicate connection requests to already-connected or in-flight peers.
+        if (connectedEndpoints.containsKey(peerId) || inFlightRequests.contains(peerId)) {
+            call.resolve()
+            return
+        }
+        manualDisconnectPeers.remove(peerId)
+        cancelReconnect(peerId)
+
         val identityObj = call.getObject("identity") ?: JSObject()
         val localName = "${identityObj.getString("displayName") ?: "WAQAS User"}|${identityObj.getString("username") ?: "user"}"
+        localEndpointName = localName
+        inFlightRequests.add(peerId)
         connectionsClient.requestConnection(localName, peerId, connectionLifecycleCallback)
-            .addOnSuccessListener { call.resolve() }
-            .addOnFailureListener { e -> call.reject("Connection request failed: ${e.localizedMessage}") }
+            .addOnSuccessListener {
+                call.resolve()
+            }
+            .addOnFailureListener { e ->
+                inFlightRequests.remove(peerId)
+                call.reject("Connection request failed: ${e.localizedMessage}")
+            }
     }
 
     @PluginMethod
@@ -695,9 +973,14 @@ class WaqasNearbyPlugin : Plugin() {
             call.reject("peerId required")
             return
         }
+        manualDisconnectPeers.remove(peerId)
+        cancelReconnect(peerId)
         connectionsClient.acceptConnection(peerId, payloadCallback)
             .addOnSuccessListener { call.resolve() }
-            .addOnFailureListener { e -> call.reject("Accept connection failed: ${e.localizedMessage}") }
+            .addOnFailureListener { e ->
+                inFlightRequests.remove(peerId)
+                call.reject("Accept connection failed: ${e.localizedMessage}")
+            }
     }
 
     @PluginMethod
@@ -706,6 +989,7 @@ class WaqasNearbyPlugin : Plugin() {
             call.reject("peerId required")
             return
         }
+        inFlightRequests.remove(peerId)
         connectionsClient.rejectConnection(peerId)
             .addOnSuccessListener { call.resolve() }
             .addOnFailureListener { e -> call.reject("Reject failed: ${e.localizedMessage}") }
@@ -754,15 +1038,32 @@ class WaqasNearbyPlugin : Plugin() {
     fun disconnectPeer(call: PluginCall) {
         val peerId = call.getString("peerId") ?: ""
         if (peerId.isNotEmpty()) {
+            manualDisconnectPeers.add(peerId)
+            cancelReconnect(peerId)
+            inFlightRequests.remove(peerId)
             connectionsClient.disconnectFromEndpoint(peerId)
             connectedEndpoints.remove(peerId)
-            bleConnectedDevices.remove(peerId)
+            bleConnectedDevices.remove(peerId)?.let { dev ->
+                try { gattServer?.cancelConnection(dev) } catch (_: Exception) {}
+            }
+            notifyListeners("connectionStateChanged", JSObject().apply {
+                put("peerId", peerId)
+                put("state", "disconnected")
+                put("transport", if (peerId.startsWith("ble_")) "ble-gatt" else "nearby-connections")
+            })
+            syncConnectionServiceState()
         }
         call.resolve()
     }
 
     @PluginMethod
     fun reconnectPeer(call: PluginCall) {
+        val peerId = call.getString("peerId") ?: run {
+            call.reject("peerId required")
+            return
+        }
+        manualDisconnectPeers.remove(peerId)
+        cancelReconnect(peerId)
         sendConnectionRequest(call)
     }
 
@@ -825,11 +1126,36 @@ class WaqasNearbyPlugin : Plugin() {
         }
     }
 
+    override fun handleOnPause() {
+        // Never disconnect active offline peers when screen locks or user switches apps.
+        super.handleOnPause()
+    }
+
+    override fun handleOnStop() {
+        // Keep foreground connectedDevice service and Nearby sockets alive in background.
+        if (hasActiveConnectionsOrRetries()) {
+            syncConnectionServiceState()
+        }
+        super.handleOnStop()
+    }
+
     override fun handleOnDestroy() {
         resetAudioRouteInternal()
-        unregisterNsdInvitation()
-        localServerRunning = false
-        try { localServerSocket?.close() } catch (_: Exception) {}
+        // Do NOT drop active offline connections during Activity recreation/backgrounding.
+        if (!hasActiveConnectionsOrRetries()) {
+            unregisterNsdInvitation()
+            localServerRunning = false
+            try { localServerSocket?.close() } catch (_: Exception) {}
+            if (btStateReceiverRegistered) {
+                try {
+                    context.applicationContext.unregisterReceiver(bluetoothStateReceiver)
+                } catch (_: Exception) {
+                }
+                btStateReceiverRegistered = false
+            }
+            stopBlePeripheral()
+            stopBleScan()
+        }
         super.handleOnDestroy()
     }
 
@@ -853,6 +1179,16 @@ class WaqasNearbyPlugin : Plugin() {
         }
 
         override fun onEndpointLost(endpointId: String) {
+            // CRITICAL: In Google Nearby P2P_CLUSTER, advertising often stops after connecting
+            // or during screen lock, firing onEndpointLost on a HEALTHY connected peer.
+            // Never mark an active, in-flight, or reconnecting peer as disconnected here.
+            if (
+                connectedEndpoints.containsKey(endpointId) ||
+                inFlightRequests.contains(endpointId) ||
+                pendingReconnectTasks.containsKey(endpointId)
+            ) {
+                return
+            }
             notifyListeners("connectionStateChanged", JSObject().apply {
                 put("peerId", endpointId)
                 put("state", "disconnected")
@@ -863,9 +1199,26 @@ class WaqasNearbyPlugin : Plugin() {
 
     private val connectionLifecycleCallback = object : ConnectionLifecycleCallback() {
         override fun onConnectionInitiated(endpointId: String, info: ConnectionInfo) {
+            // Ignore duplicate initiation if already connected to this exact endpoint.
+            if (connectedEndpoints.containsKey(endpointId)) {
+                return
+            }
             val parts = info.endpointName.split("|")
             val displayName = parts.getOrNull(0) ?: info.endpointName
             val username = parts.getOrNull(1) ?: "nearby_user"
+            discoveredEndpoints[endpointId] = JSONObject().apply {
+                put("displayName", displayName)
+                put("username", username)
+            }
+            // If we are actively auto-reconnecting to a previously approved peer, accept immediately.
+            if (reconnectAttemptCounts.containsKey(endpointId) && !manualDisconnectPeers.contains(endpointId)) {
+                connectionsClient.acceptConnection(endpointId, payloadCallback)
+                    .addOnFailureListener {
+                        inFlightRequests.remove(endpointId)
+                        scheduleReconnect(endpointId)
+                    }
+                return
+            }
             notifyListeners("connectionRequested", JSObject().apply {
                 put("requestId", endpointId)
                 put("peerId", endpointId)
@@ -878,29 +1231,56 @@ class WaqasNearbyPlugin : Plugin() {
         }
 
         override fun onConnectionResult(endpointId: String, result: ConnectionResolution) {
+            inFlightRequests.remove(endpointId)
             if (result.status.isSuccess) {
+                manualDisconnectPeers.remove(endpointId)
+                cancelReconnect(endpointId)
                 connectedEndpoints[endpointId] = "nearby-connections"
                 notifyListeners("connectionStateChanged", JSObject().apply {
                     put("peerId", endpointId)
                     put("state", "connected")
                     put("transport", "nearby-connections")
                 })
+                syncConnectionServiceState()
             } else {
-                notifyListeners("connectionStateChanged", JSObject().apply {
-                    put("peerId", endpointId)
-                    put("state", "rejected")
-                    put("transport", "nearby-connections")
-                })
+                if (reconnectAttemptCounts.containsKey(endpointId) && !manualDisconnectPeers.contains(endpointId)) {
+                    scheduleReconnect(endpointId)
+                } else {
+                    notifyListeners("connectionStateChanged", JSObject().apply {
+                        put("peerId", endpointId)
+                        put("state", "rejected")
+                        put("transport", "nearby-connections")
+                    })
+                    syncConnectionServiceState()
+                }
             }
         }
 
         override fun onDisconnected(endpointId: String) {
-            connectedEndpoints.remove(endpointId)
-            notifyListeners("connectionStateChanged", JSObject().apply {
-                put("peerId", endpointId)
-                put("state", "disconnected")
-                put("transport", "nearby-connections")
-            })
+            inFlightRequests.remove(endpointId)
+            val wasConnected = connectedEndpoints.remove(endpointId) != null
+            if (manualDisconnectPeers.contains(endpointId)) {
+                manualDisconnectPeers.remove(endpointId)
+                cancelReconnect(endpointId)
+                notifyListeners("connectionStateChanged", JSObject().apply {
+                    put("peerId", endpointId)
+                    put("state", "disconnected")
+                    put("transport", "nearby-connections")
+                })
+                syncConnectionServiceState()
+                return
+            }
+            if (wasConnected || reconnectAttemptCounts.containsKey(endpointId)) {
+                // Temporary drop (radio hiccup / brief interference) — keep foreground service alive and auto-reconnect.
+                scheduleReconnect(endpointId)
+            } else {
+                notifyListeners("connectionStateChanged", JSObject().apply {
+                    put("peerId", endpointId)
+                    put("state", "disconnected")
+                    put("transport", "nearby-connections")
+                })
+                syncConnectionServiceState()
+            }
         }
     }
 
@@ -927,14 +1307,32 @@ class WaqasNearbyPlugin : Plugin() {
         val manager = bluetoothManager ?: return
         val adapter = bluetoothAdapter ?: return
         if (!adapter.isEnabled) return
+        if (isBlePeripheralRunning && gattServer != null) return
+
+        // Close any stale GATT server before opening a fresh one to prevent slot leaks.
+        stopBlePeripheral()
 
         val server = manager.openGattServer(context, object : BluetoothGattServerCallback() {
             override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
                 val peerKey = "ble_${device.address}"
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
+                    manualDisconnectPeers.remove(peerKey)
                     bleConnectedDevices[peerKey] = device
+                    notifyListeners("connectionStateChanged", JSObject().apply {
+                        put("peerId", peerKey)
+                        put("state", "connected")
+                        put("transport", "ble-gatt")
+                    })
+                    syncConnectionServiceState()
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     bleConnectedDevices.remove(peerKey)
+                    val isManual = manualDisconnectPeers.remove(peerKey)
+                    notifyListeners("connectionStateChanged", JSObject().apply {
+                        put("peerId", peerKey)
+                        put("state", if (isManual) "disconnected" else "reconnecting")
+                        put("transport", "ble-gatt")
+                    })
+                    syncConnectionServiceState()
                 }
             }
 
@@ -998,39 +1396,54 @@ class WaqasNearbyPlugin : Plugin() {
         server?.addService(service)
         gattServer = server
         rxCharacteristic = rxChar
+        isBlePeripheralRunning = server != null
 
         bleAdvertiser = adapter.bluetoothLeAdvertiser
-        val settings = AdvertiseSettings.Builder()
-            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
-            .setConnectable(true)
-            .build()
-        val data = AdvertiseData.Builder()
-            .addServiceUuid(ParcelUuid(BLE_SERVICE_UUID))
-            .setIncludeDeviceName(true)
-            .build()
-        bleAdvertiser?.startAdvertising(settings, data, advertiseCallback)
+        if (bleAdvertiser != null) {
+            val settings = AdvertiseSettings.Builder()
+                .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+                .setConnectable(true)
+                .build()
+            val data = AdvertiseData.Builder()
+                .addServiceUuid(ParcelUuid(BLE_SERVICE_UUID))
+                .setIncludeDeviceName(true)
+                .build()
+            try {
+                bleAdvertiser?.startAdvertising(settings, data, advertiseCallback)
+            } catch (_: Exception) {
+            }
+        }
     }
 
     @SuppressLint("MissingPermission")
     private fun stopBlePeripheral() {
-        bleAdvertiser?.stopAdvertising(advertiseCallback)
-        gattServer?.close()
+        try { bleAdvertiser?.stopAdvertising(advertiseCallback) } catch (_: Exception) {}
+        try { gattServer?.close() } catch (_: Exception) {}
         gattServer = null
+        rxCharacteristic = null
+        isBlePeripheralRunning = false
     }
 
     @SuppressLint("MissingPermission")
     private fun startBleScan() {
         val adapter = bluetoothAdapter ?: return
-        if (!adapter.isEnabled) return
-        bleScanner = adapter.bluetoothLeScanner
+        if (!adapter.isEnabled || isBleScanning) return
+        bleScanner = adapter.bluetoothLeScanner ?: return
         val filter = ScanFilter.Builder().setServiceUuid(ParcelUuid(BLE_SERVICE_UUID)).build()
         val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
-        bleScanner?.startScan(listOf(filter), settings, bleScanCallback)
+        try {
+            bleScanner?.startScan(listOf(filter), settings, bleScanCallback)
+            isBleScanning = true
+        } catch (_: Exception) {
+            isBleScanning = false
+        }
     }
 
     @SuppressLint("MissingPermission")
     private fun stopBleScan() {
-        bleScanner?.stopScan(bleScanCallback)
+        if (!isBleScanning) return
+        try { bleScanner?.stopScan(bleScanCallback) } catch (_: Exception) {}
+        isBleScanning = false
     }
 
     private val advertiseCallback = object : AdvertiseCallback() {}

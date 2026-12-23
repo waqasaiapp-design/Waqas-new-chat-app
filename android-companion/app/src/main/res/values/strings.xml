@@ -1,5 +1,5 @@
 <resources>
     <string name="app_name">WAQAS CHAT</string>
     <string name="notification_channel_playback">WAQAS CHAT Media Playback</string>
-    <string name="notification_channel_playback_desc">Controls for YouTube Playback Video in WAQAS CHAT</string>
+    <string name="notification_channel_playback_desc">Foreground playback controls for legally permitted audio and official YouTube companion controls in WAQAS CHAT</string>
 </resources>

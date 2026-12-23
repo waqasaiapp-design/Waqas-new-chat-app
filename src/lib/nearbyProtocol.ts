@@ -25,6 +25,13 @@ export const MAX_NEARBY_FILE_BYTES = 25 * 1024 * 1024; // 25MB safety cap for lo
 export const OFFLINE_INVITE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 export const MAX_COMPACT_QR_BYTES = 240; // Strictly keeps QR Version <= 7 (far below 2,953 byte QR limit)
 
+// Heartbeat tuning: generous timeout tolerates screen-lock/background throttling without dropping healthy links.
+export const HEARTBEAT_INTERVAL_MS = 15_000;
+export const HEARTBEAT_MISS_LIMIT = 4;
+export const MAX_RECONNECT_ATTEMPTS = 8;
+export const INITIAL_RECONNECT_DELAY_MS = 1_500;
+export const MAX_RECONNECT_DELAY_MS = 30_000;
+
 export type NearbyWirePacket =
   | {
       kind: 'identity';
@@ -103,6 +110,16 @@ export type NearbyWirePacket =
       kind: 'disconnect-notice';
       peerId: string;
       reason: string;
+    }
+  | {
+      kind: 'heartbeat-ping';
+      seq: number;
+      sentAt: number;
+    }
+  | {
+      kind: 'heartbeat-pong';
+      seq: number;
+      sentAt: number;
     }
   | {
       kind: 'call-signal';
@@ -436,6 +453,37 @@ export function isValidCallSignalPacket(
   if (p.callType !== 'audio' && p.callType !== 'video') return false;
   if (typeof p.sentAt !== 'number' || !Number.isFinite(p.sentAt)) return false;
   return true;
+}
+
+export function isHeartbeatPacket(
+  packet: unknown
+): packet is Extract<NearbyWirePacket, { kind: 'heartbeat-ping' | 'heartbeat-pong' }> {
+  if (!packet || typeof packet !== 'object') return false;
+  const p = packet as Record<string, unknown>;
+  if (p.kind !== 'heartbeat-ping' && p.kind !== 'heartbeat-pong') return false;
+  if (typeof p.seq !== 'number' || !Number.isFinite(p.seq) || p.seq < 0) return false;
+  if (typeof p.sentAt !== 'number' || !Number.isFinite(p.sentAt)) return false;
+  return true;
+}
+
+export function getReconnectBackoffMs(attempt: number): number {
+  const safeAttempt = Math.max(1, Math.floor(attempt));
+  const exp = Math.min(safeAttempt - 1, 6);
+  return Math.min(INITIAL_RECONNECT_DELAY_MS * 2 ** exp, MAX_RECONNECT_DELAY_MS);
+}
+
+/**
+ * Returns true when a peer's existing lifecycle state must NOT be overwritten
+ * back to 'discovered' by late/repeated advertising scans.
+ */
+export function shouldPreservePeerStateOnDiscovery(state?: string): boolean {
+  return (
+    state === 'connected' ||
+    state === 'connecting' ||
+    state === 'reconnecting' ||
+    state === 'request-sent' ||
+    state === 'request-received'
+  );
 }
 
 export async function sealNearbyText(

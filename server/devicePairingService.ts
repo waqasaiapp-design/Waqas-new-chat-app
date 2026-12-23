@@ -32,6 +32,7 @@ export interface PairingSessionInternal {
   approvedEmailHint?: string;
   customToken?: string | null;
   customTokenMode?: 'custom_token' | 'owner_reauth_required';
+  customTokenUnavailableReason?: 'disabled_by_env' | 'iam_sign_blob_error';
 }
 
 export interface CreatePairingResult {
@@ -352,6 +353,7 @@ export class DevicePairingService {
       emailHint: string;
       customToken: string | null;
       customTokenMode: 'custom_token' | 'owner_reauth_required';
+      customTokenUnavailableReason?: 'disabled_by_env' | 'iam_sign_blob_error';
     }
   ): { ok: true } | PairingErrorResult {
     // Re-verify synchronously after async work (e.g., cancelled or expired while signing token)
@@ -391,6 +393,7 @@ export class DevicePairingService {
     session.approvedEmailHint = data.emailHint;
     session.customToken = data.customToken;
     session.customTokenMode = data.customTokenMode;
+    session.customTokenUnavailableReason = data.customTokenUnavailableReason;
     return { ok: true };
   }
 
@@ -408,6 +411,7 @@ export class DevicePairingService {
       approvedEmailHint?: string;
       customToken?: string | null;
       customTokenMode?: 'custom_token' | 'owner_reauth_required';
+      customTokenUnavailableReason?: 'disabled_by_env' | 'iam_sign_blob_error';
       error?: string;
     };
   } {
@@ -467,6 +471,7 @@ export class DevicePairingService {
         approvedEmailHint: sess.approvedEmailHint || '',
         customToken: sess.customToken || null,
         customTokenMode: sess.customTokenMode || 'owner_reauth_required',
+        customTokenUnavailableReason: sess.customTokenUnavailableReason,
       };
       // Single-use guarantee: consume & burn immediately upon retrieval
       sess.status = 'consumed';

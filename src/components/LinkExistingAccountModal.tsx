@@ -54,12 +54,14 @@ export const LinkExistingAccountModal: React.FC<LinkExistingAccountModalProps> =
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedPayload, setCopiedPayload] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [customTokenSignInFailed, setCustomTokenSignInFailed] = useState(false);
 
   const serverClockOffsetRef = useRef(0);
   const activeSessionRef = useRef<{ pairId: string; nonce: string } | null>(null);
   const mountedRef = useRef(true);
   const regenTimerRef = useRef<number | null>(null);
   const generationCounterRef = useRef(0);
+  const pollFailuresRef = useRef(0);
 
   const clearRegenTimer = () => {
     if (regenTimerRef.current !== null) {
@@ -81,6 +83,8 @@ export const LinkExistingAccountModal: React.FC<LinkExistingAccountModalProps> =
     setApprovalInfo(null);
     setQrPayloadText('');
     setPairingCode('');
+    setCustomTokenSignInFailed(false);
+    pollFailuresRef.current = 0;
 
     try {
       const req = await createDevicePairingRequest(
@@ -189,6 +193,11 @@ export const LinkExistingAccountModal: React.FC<LinkExistingAccountModalProps> =
         const res = await pollPairingStatus(pairId, nonce);
         if (!active || !mountedRef.current) return;
 
+        if (pollFailuresRef.current > 0) {
+          pollFailuresRef.current = 0;
+          setErrorMsg('');
+        }
+
         if (typeof res.serverNowMs === 'number') {
           serverClockOffsetRef.current = res.serverNowMs - Date.now();
         }
@@ -207,12 +216,19 @@ export const LinkExistingAccountModal: React.FC<LinkExistingAccountModalProps> =
               onClose();
               return;
             } catch (err) {
+              setCustomTokenSignInFailed(true);
               setErrorMsg(
                 err instanceof Error
-                  ? `Automatic sign-in failed: ${err.message}`
-                  : 'Automatic sign-in failed.'
+                  ? isUr
+                    ? `خودکار سائن ان ناکام ہوا: ${err.message}`
+                    : `Automatic sign-in failed: ${err.message}`
+                  : isUr
+                    ? 'خودکار سائن ان ناکام ہوا۔'
+                    : 'Automatic sign-in failed.'
               );
             }
+          } else {
+            setCustomTokenSignInFailed(false);
           }
           setStatus('approved');
         } else if (res.status === 'rejected') {
@@ -222,7 +238,7 @@ export const LinkExistingAccountModal: React.FC<LinkExistingAccountModalProps> =
           setStatus('rejected');
         } else if (res.status === 'cancelled' || res.status === 'expired') {
           window.clearInterval(poller);
-          if (res.status === 'expired') {
+          if (activeSessionRef.current?.pairId === pairId) {
             activeSessionRef.current = null;
             setQrPayloadText('');
             setStatus('expired');
@@ -232,15 +248,23 @@ export const LinkExistingAccountModal: React.FC<LinkExistingAccountModalProps> =
             }, 900);
           }
         }
-      } catch {
-        // retry silently on next tick
+      } catch (err) {
+        pollFailuresRef.current += 1;
+        if (pollFailuresRef.current >= 3 && active && mountedRef.current) {
+          const detail = err instanceof Error ? err.message : '';
+          setErrorMsg(
+            isUr
+              ? `سرور سے رابطہ منقطع ہے؛ دوبارہ کوشش جاری ہے... ${detail ? `(${detail})` : ''}`
+              : `Connection interrupted while checking approval; retrying... ${detail ? `(${detail})` : ''}`
+          );
+        }
       }
     }, 2000);
     return () => {
       active = false;
       window.clearInterval(poller);
     };
-  }, [status, pairId, nonce, onClose, generateNewQr]);
+  }, [status, pairId, nonce, onClose, generateNewQr, isUr]);
 
   const handleCopyPairingCode = async () => {
     if (!pairingCode) return;
@@ -490,20 +514,49 @@ export const LinkExistingAccountModal: React.FC<LinkExistingAccountModalProps> =
                   {isUr ? 'مرکزی فون سے منظوری مل گئی!' : 'Device Approved on Main Phone!'}
                 </p>
                 <p className="text-slate-700 dark:text-slate-300">
-                  {isUr ? (
+                  {customTokenSignInFailed ? (
+                    isUr ? (
+                      <>
+                        یہ ڈیوائس ({approvalInfo.deviceName}) اکاؤنٹ{' '}
+                        <strong>{approvalInfo.approvedEmailHint || approvalInfo.approvedUid}</strong>{' '}
+                        کے لیے منظور ہو گئی ہے، لیکن خودکار ٹوکن سائن ان مکمل نہ ہو سکا۔ نیچے کلک کر کے اپنے مکمل اکاؤنٹ پاس ورڈ / Google / Phone سے سائن ان کریں۔
+                      </>
+                    ) : (
+                      <>
+                        This device ({approvalInfo.deviceName}) was approved for{' '}
+                        <strong>{approvalInfo.approvedEmailHint || approvalInfo.approvedUid}</strong>,
+                        but automatic custom-token sign-in failed. Tap below to finish signing in
+                        with your full account credentials.
+                      </>
+                    )
+                  ) : approvalInfo.customTokenUnavailableReason === 'iam_sign_blob_error' ? (
+                    isUr ? (
+                      <>
+                        یہ ڈیوائس ({approvalInfo.deviceName}) اکاؤنٹ{' '}
+                        <strong>{approvalInfo.approvedEmailHint || approvalInfo.approvedUid}</strong>{' '}
+                        کے لیے منظور ہو گئی ہے۔ سرور پر <code>ENABLE_CUSTOM_TOKEN_LINKING=true</code> فعال ہے لیکن Firebase IAM SignBlob اجازت دستیاب نہیں۔ مکمل سائن ان کے لیے نیچے کلک کریں۔
+                      </>
+                    ) : (
+                      <>
+                        This device ({approvalInfo.deviceName}) is approved for{' '}
+                        <strong>{approvalInfo.approvedEmailHint || approvalInfo.approvedUid}</strong>.
+                        <code>ENABLE_CUSTOM_TOKEN_LINKING=true</code> is enabled, but the server
+                        cannot sign Firebase custom tokens (IAM SignBlob unavailable). Tap below to
+                        sign in with your account credentials.
+                      </>
+                    )
+                  ) : isUr ? (
                     <>
                       یہ ڈیوائس ({approvalInfo.deviceName}) اکاؤنٹ{' '}
                       <strong>{approvalInfo.approvedEmailHint || approvalInfo.approvedUid}</strong>{' '}
-                      کے لیے مجاز ہو گئی ہے۔ بغیر پاس ورڈ خودکار لاگ ان کے لیے سرور پر{' '}
-                      <code>ENABLE_CUSTOM_TOKEN_LINKING=true</code> اور IAM SignBlob درکار ہے۔ مکمل لاگ ان کے لیے نیچے کلک کریں۔
+                      کے لیے مجاز ہو گئی ہے۔ بغیر پاس ورڈ خودکار لاگ ان اس سرور پر بند ہے، اس لیے مکمل لاگ ان کے لیے نیچے کلک کریں اور اپنے مکمل ای میل/پاس ورڈ، Google یا Phone سے سائن ان کریں۔
                     </>
                   ) : (
                     <>
                       This device ({approvalInfo.deviceName}) is now authorized for account{' '}
                       <strong>{approvalInfo.approvedEmailHint || approvalInfo.approvedUid}</strong>.
-                      Passwordless auto-login requires server Custom Token signing
-                      (<code>ENABLE_CUSTOM_TOKEN_LINKING=true</code> + IAM SignBlob); tap below to
-                      complete sign-in with your account credentials.
+                      Passwordless auto-login is currently disabled on this server; tap below to
+                      complete sign-in using your full email/password, Google, or Phone login.
                     </>
                   )}
                 </p>

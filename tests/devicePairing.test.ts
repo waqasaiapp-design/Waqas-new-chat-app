@@ -250,4 +250,116 @@ describe('DevicePairingService atomic 120s security & multi-device flows', () =>
     const validInspect = svc.inspect({ pairId: s.pairId, nonce: s.nonce });
     assert.equal(validInspect.ok, true);
   });
+
+  it('propagates non-secret customTokenUnavailableReason for owner_reauth_required modes', () => {
+    const svc = new DevicePairingService();
+
+    // Case 1: disabled_by_env
+    const s1 = svc.createSession({ userAgent: 'Mozilla/5.0 (Linux; Android 14; SM-A546B) Chrome/126.0 Mobile' });
+    const lock1 = svc.beginDecision({ pairId: s1.pairId, nonce: s1.nonce });
+    assert.equal(lock1.ok, true);
+    if (lock1.ok) {
+      const fin1 = svc.finalizeApproval(lock1.session, {
+        uid: 'owner_uid_1',
+        deviceId: 'dev_second_phone_1',
+        emailHint: 'w***@gmail.com',
+        customToken: null,
+        customTokenMode: 'owner_reauth_required',
+        customTokenUnavailableReason: 'disabled_by_env',
+      });
+      assert.equal(fin1.ok, true);
+    }
+    const poll1 = svc.pollStatus(s1.pairId, s1.nonce);
+    assert.equal(poll1.httpStatus, 200);
+    assert.equal(poll1.body.status, 'approved');
+    assert.equal(poll1.body.deviceId, 'dev_second_phone_1');
+    assert.equal(poll1.body.customToken, null);
+    assert.equal(poll1.body.customTokenMode, 'owner_reauth_required');
+    assert.equal(poll1.body.customTokenUnavailableReason, 'disabled_by_env');
+
+    // Case 2: iam_sign_blob_error
+    const s2 = svc.createSession({ userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5) Safari/604.1' });
+    const lock2 = svc.beginDecision({ code: s2.pairingCode });
+    assert.equal(lock2.ok, true);
+    if (lock2.ok) {
+      const fin2 = svc.finalizeApproval(lock2.session, {
+        uid: 'owner_uid_1',
+        deviceId: 'dev_second_phone_2',
+        emailHint: 'w***@gmail.com',
+        customToken: null,
+        customTokenMode: 'owner_reauth_required',
+        customTokenUnavailableReason: 'iam_sign_blob_error',
+      });
+      assert.equal(fin2.ok, true);
+    }
+    const poll2 = svc.pollStatus(s2.pairId, s2.nonce);
+    assert.equal(poll2.httpStatus, 200);
+    assert.equal(poll2.body.status, 'approved');
+    assert.equal(poll2.body.deviceId, 'dev_second_phone_2');
+    assert.equal(poll2.body.customTokenUnavailableReason, 'iam_sign_blob_error');
+
+    // Replay of both sessions must fail
+    assert.equal(svc.pollStatus(s1.pairId, s1.nonce).httpStatus, 410);
+    assert.equal(svc.pollStatus(s2.pairId, s2.nonce).httpStatus, 410);
+  });
+
+  it('completes two-session pairing end-to-end with QR payload and rejects stale code reuse', () => {
+    const svc = new DevicePairingService();
+
+    // Device B (unauthenticated secondary phone) creates pairing session & renders QR payload
+    const deviceBSession = svc.createSession({
+      userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36',
+    });
+    const qrPayload = buildDevicePairingQrPayload(deviceBSession.pairId, deviceBSession.nonce);
+
+    // Device A (authenticated primary phone) scans QR payload & parses it
+    const parsedQr = parseDevicePairingInput(qrPayload);
+    assert.equal(parsedQr.mode, 'qr');
+    assert.equal(parsedQr.pairId, deviceBSession.pairId);
+    assert.equal(parsedQr.nonce, deviceBSession.nonce);
+
+    // Device A inspects scanned QR details
+    const inspected = svc.inspect({ pairId: parsedQr.pairId, nonce: parsedQr.nonce });
+    assert.equal(inspected.ok, true);
+    if (inspected.ok) {
+      assert.equal(inspected.osType, 'Android');
+      assert.equal(inspected.status, 'pending');
+    }
+
+    // Device B polls while pending -> stays pending
+    const pendingPoll = svc.pollStatus(deviceBSession.pairId, deviceBSession.nonce);
+    assert.equal(pendingPoll.httpStatus, 200);
+    assert.equal(pendingPoll.body.status, 'pending');
+
+    // Device A approves linking for a unique deviceId distinct from primary device
+    const primaryDeviceId = 'dev_primary_phone_01';
+    const linkedDeviceId = 'dev_secondary_phone_02';
+    assert.notEqual(primaryDeviceId, linkedDeviceId);
+
+    const lock = svc.beginDecision({ pairId: parsedQr.pairId, nonce: parsedQr.nonce });
+    assert.equal(lock.ok, true);
+    if (lock.ok) {
+      const fin = svc.finalizeApproval(lock.session, {
+        uid: 'user_waqas_main',
+        deviceId: linkedDeviceId,
+        emailHint: 'w***@gmail.com',
+        customToken: null,
+        customTokenMode: 'owner_reauth_required',
+        customTokenUnavailableReason: 'disabled_by_env',
+      });
+      assert.equal(fin.ok, true);
+    }
+
+    // Device B claims approval once and adopts the exact linkedDeviceId
+    const claimed = svc.pollStatus(deviceBSession.pairId, deviceBSession.nonce);
+    assert.equal(claimed.httpStatus, 200);
+    assert.equal(claimed.body.status, 'approved');
+    assert.equal(claimed.body.deviceId, linkedDeviceId);
+    assert.equal(claimed.body.approvedUid, 'user_waqas_main');
+
+    // Code and QR are now permanently consumed (cannot be re-used by a 3rd phone)
+    assert.equal(svc.inspect({ code: deviceBSession.pairingCode }).ok, false);
+    assert.equal(svc.inspect({ pairId: parsedQr.pairId, nonce: parsedQr.nonce }).ok, false);
+    assert.equal(svc.pollStatus(deviceBSession.pairId, deviceBSession.nonce).httpStatus, 410);
+  });
 });

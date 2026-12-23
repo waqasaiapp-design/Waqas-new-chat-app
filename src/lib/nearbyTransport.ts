@@ -22,13 +22,19 @@ import {
   encodeOfflinePairingToken,
   generatePairingCode,
   getApproxRangeForTransport,
+  getReconnectBackoffMs,
   getTransportDisplayLabel,
+  HEARTBEAT_INTERVAL_MS,
+  HEARTBEAT_MISS_LIMIT,
+  isHeartbeatPacket,
   isValidCallSignalPacket,
+  MAX_RECONNECT_ATTEMPTS,
   NearbyWirePacket,
   normalizePairingCode,
   OFFLINE_INVITE_TTL_MS,
   reassembleMediaPayload,
   sealNearbyText,
+  shouldPreservePeerStateOnDiscovery,
   unsealNearbyText,
   WAQAS_NEARBY_BLE_IDENTITY_CHAR,
   WAQAS_NEARBY_BLE_RX_CHAR,
@@ -203,6 +209,7 @@ const HIGH_WATER_MARK = 256 * 1024;
 const LOW_WATER_MARK = 64 * 1024;
 
 function getNativeBridge(): WaqasNearbyNativeBridge | null {
+  if (typeof window === 'undefined') return null;
   return (
     window.Capacitor?.Plugins?.WaqasNearby || window.WaqasNearbyNative || null
   );
@@ -428,6 +435,16 @@ export class NearbyTransportManager {
   private nativeRemovers: Array<() => void> = [];
   private isScanning = false;
 
+  // Persistent connection lifecycle state
+  private manualDisconnectPeers = new Set<string>();
+  private inFlightConnectPeers = new Set<string>();
+  private reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private reconnectAttempts = new Map<string, number>();
+  private lastPeerActivityAt = new Map<string, number>();
+  private missedHeartbeats = new Map<string, number>();
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private heartbeatSeq = 0;
+
   private events: NearbyTransportEvents = {};
   private myIdentity: NearbyPublicIdentity | null = null;
   private settings: NearbySettings | null = null;
@@ -444,12 +461,237 @@ export class NearbyTransportManager {
     this.settings = params.settings;
     this.events = params.events;
     this.initBroadcastChannel();
+    void this.attachNativeListeners();
+    this.emitPeers();
 
     if (this.readyWaiters.length > 0) {
       const waiters = [...this.readyWaiters];
       this.readyWaiters = [];
       waiters.forEach((resolve) => resolve());
     }
+  }
+
+  /**
+   * Detach React UI event callbacks on tab unmount WITHOUT dropping active
+   * Bluetooth / Wi-Fi Direct / WebRTC offline peer connections.
+   */
+  detachEvents() {
+    this.events = {};
+  }
+
+  private markPeerAlive(peerId: string) {
+    this.lastPeerActivityAt.set(peerId, Date.now());
+    this.missedHeartbeats.set(peerId, 0);
+  }
+
+  private startHeartbeatMonitor() {
+    if (this.heartbeatTimer !== null) return;
+    if (typeof setInterval === 'undefined') return;
+    this.heartbeatTimer = setInterval(() => {
+      void this.runHeartbeatTick();
+    }, HEARTBEAT_INTERVAL_MS);
+  }
+
+  private stopHeartbeatMonitorIfIdle() {
+    let hasActive = false;
+    this.peersMap.forEach((peer) => {
+      if (peer.state === 'connected' || peer.state === 'reconnecting') {
+        hasActive = true;
+      }
+    });
+    if (!hasActive && this.heartbeatTimer !== null) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
+
+  private async runHeartbeatTick() {
+    const now = Date.now();
+    this.heartbeatSeq += 1;
+    const seq = this.heartbeatSeq;
+
+    for (const peer of Array.from(this.peersMap.values())) {
+      if (peer.state !== 'connected') continue;
+      if (this.manualDisconnectPeers.has(peer.peerId)) continue;
+
+      const lastSeen = this.lastPeerActivityAt.get(peer.peerId) ?? peer.lastConnectedAt ?? peer.lastSeenAt;
+      const idleMs = now - lastSeen;
+
+      // Send a lightweight ping so both sides stay responsive through NAT/idle radio sleep.
+      const sent = await this.sendRawPacket(peer.peerId, {
+        kind: 'heartbeat-ping',
+        seq,
+        sentAt: now,
+      }).catch(() => false);
+
+      if (!sent && idleMs >= HEARTBEAT_INTERVAL_MS * 2) {
+        const misses = (this.missedHeartbeats.get(peer.peerId) ?? 0) + 1;
+        this.missedHeartbeats.set(peer.peerId, misses);
+        if (misses >= HEARTBEAT_MISS_LIMIT) {
+          this.handleUnexpectedDrop(peer.peerId, 'Connection heartbeat timed out');
+        }
+        continue;
+      }
+
+      // If no packet (chat/media/pong) has arrived within a generous window, increment miss count.
+      if (idleMs >= HEARTBEAT_INTERVAL_MS * 2) {
+        const misses = (this.missedHeartbeats.get(peer.peerId) ?? 0) + 1;
+        this.missedHeartbeats.set(peer.peerId, misses);
+        if (misses >= HEARTBEAT_MISS_LIMIT) {
+          this.handleUnexpectedDrop(peer.peerId, 'No heartbeat response from peer');
+        }
+      }
+    }
+
+    this.stopHeartbeatMonitorIfIdle();
+  }
+
+  private cancelAutoReconnect(peerId: string) {
+    const existingTimer = this.reconnectTimers.get(peerId);
+    if (existingTimer !== undefined) {
+      clearTimeout(existingTimer);
+      this.reconnectTimers.delete(peerId);
+    }
+    this.reconnectAttempts.delete(peerId);
+  }
+
+  private handleUnexpectedDrop(peerId: string, reason?: string) {
+    if (this.manualDisconnectPeers.has(peerId)) return;
+    const existing = this.peersMap.get(peerId);
+    if (!existing || existing.blocked) return;
+
+    this.scheduleAutoReconnect(peerId, reason);
+  }
+
+  private scheduleAutoReconnect(peerId: string, reason?: string) {
+    if (this.manualDisconnectPeers.has(peerId)) return;
+    const existing = this.peersMap.get(peerId);
+    if (!existing || existing.blocked) return;
+    if (this.reconnectTimers.has(peerId)) return;
+
+    const nextAttempt = (this.reconnectAttempts.get(peerId) ?? 0) + 1;
+    if (nextAttempt > MAX_RECONNECT_ATTEMPTS) {
+      this.cancelAutoReconnect(peerId);
+      void this.upsertPeer({
+        ...existing,
+        state: 'disconnected',
+        transportStatusLabel: 'Disconnected',
+        lastSeenAt: Date.now(),
+      });
+      void appendNearbyHistory({
+        id: `hist_${Date.now()}_${peerId}`,
+        peerId,
+        deviceName: existing.deviceName,
+        username: existing.username,
+        transport: existing.transport,
+        event: 'disconnected',
+        note: reason || 'Could not restore connection after retries',
+        timestamp: Date.now(),
+      });
+      this.stopHeartbeatMonitorIfIdle();
+      return;
+    }
+
+    this.reconnectAttempts.set(peerId, nextAttempt);
+    if (existing.state !== 'reconnecting') {
+      void this.upsertPeer({
+        ...existing,
+        state: 'reconnecting',
+        transportStatusLabel: 'Reconnecting',
+        lastSeenAt: Date.now(),
+      });
+    }
+
+    const delayMs = getReconnectBackoffMs(nextAttempt);
+    const timer = setTimeout(() => {
+      this.reconnectTimers.delete(peerId);
+      void this.attemptAutoReconnect(peerId);
+    }, delayMs);
+    this.reconnectTimers.set(peerId, timer);
+  }
+
+  private async attemptAutoReconnect(peerId: string) {
+    if (this.manualDisconnectPeers.has(peerId)) return;
+    const peer = this.peersMap.get(peerId);
+    if (!peer || peer.blocked) return;
+    if (peer.state === 'connected') {
+      this.cancelAutoReconnect(peerId);
+      return;
+    }
+
+    const bridge = getNativeBridge();
+    if (bridge && peer.transport !== 'webrtc-local-p2p' && peer.transport !== 'web-bluetooth' && this.myIdentity) {
+      try {
+        await bridge.reconnectPeer({ peerId, identity: this.myIdentity });
+      } catch {
+        this.scheduleAutoReconnect(peerId, 'Temporary wireless drop');
+      }
+      return;
+    }
+
+    if (peer.transport === 'web-bluetooth') {
+      const ble = this.bleSessions.get(peerId);
+      if (ble?.device?.gatt) {
+        try {
+          if (!ble.device.gatt.connected) {
+            await ble.device.gatt.connect();
+          }
+          if (ble.device.gatt.connected) {
+            this.cancelAutoReconnect(peerId);
+            this.markPeerAlive(peerId);
+            await this.upsertPeer({
+              ...peer,
+              state: 'connected',
+              transportStatusLabel: getTransportDisplayLabel('web-bluetooth', 'connected'),
+              lastSeenAt: Date.now(),
+              lastConnectedAt: Date.now(),
+            });
+            this.startHeartbeatMonitor();
+            return;
+          }
+        } catch {
+          // Retry with backoff
+        }
+        this.scheduleAutoReconnect(peerId, 'Bluetooth temporarily out of reach');
+        return;
+      }
+    }
+
+    if (peer.transport === 'webrtc-local-p2p') {
+      const rtc = this.webRtcSessions.get(peerId);
+      if (rtc?.dc && rtc.dc.readyState === 'open') {
+        this.cancelAutoReconnect(peerId);
+        this.markPeerAlive(peerId);
+        await this.upsertPeer({
+          ...peer,
+          state: 'connected',
+          transportStatusLabel: getTransportDisplayLabel('webrtc-local-p2p', 'connected'),
+          lastSeenAt: Date.now(),
+          lastConnectedAt: Date.now(),
+        });
+        this.startHeartbeatMonitor();
+        return;
+      }
+      if (rtc && rtc.pc.connectionState !== 'closed') {
+        try {
+          rtc.pc.restartIce?.();
+        } catch {
+          // ignore if unsupported
+        }
+        this.scheduleAutoReconnect(peerId, 'Local Wi-Fi P2P temporarily interrupted');
+        return;
+      }
+    }
+
+    // No live socket/device handle left to recover — stop retrying cleanly.
+    this.cancelAutoReconnect(peerId);
+    await this.upsertPeer({
+      ...peer,
+      state: 'disconnected',
+      transportStatusLabel: 'Disconnected',
+      lastSeenAt: Date.now(),
+    });
+    this.stopHeartbeatMonitorIfIdle();
   }
 
   private async waitUntilReady(timeoutMs = 7000): Promise<NearbyPublicIdentity> {
@@ -597,6 +839,16 @@ export class NearbyTransportManager {
 
   seedStoredPeers(stored: NearbyPeer[]) {
     stored.forEach((p) => {
+      // Never overwrite an active live in-memory session when returning to the Nearby tab.
+      const existing = this.peersMap.get(p.peerId);
+      if (
+        existing &&
+        (existing.state === 'connected' ||
+          existing.state === 'connecting' ||
+          existing.state === 'reconnecting')
+      ) {
+        return;
+      }
       const normalized: NearbyPeer = {
         ...p,
         state:
@@ -685,20 +937,24 @@ export class NearbyTransportManager {
       if (!peerId || this.settings?.blockedPeerIds.includes(peerId)) return;
       const transport = (data.transport as NearbyTransportMethod) || 'nearby-connections';
       const existing = this.peersMap.get(peerId);
+      const preserveState = shouldPreservePeerStateOnDiscovery(existing?.state);
+      const nextState: NearbyConnectionState = preserveState && existing ? existing.state : 'discovered';
       const nextPeer: NearbyPeer = {
         peerId,
         deviceName: String(data.deviceName || existing?.deviceName || 'Nearby Device'),
         username: String(data.username || existing?.username || 'waqas_user'),
-        displayName: String(data.displayName || data.deviceName || 'Nearby User'),
+        displayName: String(data.displayName || data.deviceName || existing?.displayName || 'Nearby User'),
         photoUrl: typeof data.photoUrl === 'string' ? data.photoUrl : existing?.photoUrl,
         publicKeyJwk:
           typeof data.publicKeyJwk === 'string'
             ? data.publicKeyJwk
             : existing?.publicKeyJwk,
-        platform: (data.platform as 'android' | 'ios' | 'web') || 'android',
+        platform: (data.platform as 'android' | 'ios' | 'web') || existing?.platform || 'android',
         transport,
-        transportStatusLabel: getTransportDisplayLabel(transport, 'discovered'),
-        state: existing?.state === 'connected' ? 'connected' : 'discovered',
+        transportStatusLabel: preserveState && existing
+          ? existing.transportStatusLabel
+          : getTransportDisplayLabel(transport, nextState),
+        state: nextState,
         signalRssi: typeof data.rssi === 'number' ? data.rssi : existing?.signalRssi,
         approxRangeLabel: getApproxRangeForTransport(transport),
         discoveredAt: existing?.discoveredAt || Date.now(),
@@ -716,6 +972,8 @@ export class NearbyTransportManager {
         bridge.rejectConnection({ requestId: String(data.requestId || peerId), peerId }).catch(() => {});
         return;
       }
+      const existing = this.peersMap.get(peerId);
+      if (existing?.state === 'connected') return;
       const transport = (data.transport as NearbyTransportMethod) || 'nearby-connections';
       const peer: NearbyPeer = {
         peerId,
@@ -750,6 +1008,24 @@ export class NearbyTransportManager {
       const transport = (data.transport as NearbyTransportMethod) || 'nearby-connections';
       const existing = this.peersMap.get(peerId);
       if (!existing) return;
+
+      this.inFlightConnectPeers.delete(peerId);
+      if (state === 'connected') {
+        this.manualDisconnectPeers.delete(peerId);
+        this.cancelAutoReconnect(peerId);
+        this.markPeerAlive(peerId);
+        this.startHeartbeatMonitor();
+      } else if (state === 'disconnected') {
+        this.cancelAutoReconnect(peerId);
+        this.stopHeartbeatMonitorIfIdle();
+      } else if (state === 'reconnecting') {
+        this.startHeartbeatMonitor();
+      }
+
+      if (existing.state === state && existing.transport === transport) {
+        return;
+      }
+
       const updated: NearbyPeer = {
         ...existing,
         transport,
@@ -942,16 +1218,30 @@ export class NearbyTransportManager {
       });
 
       device.addEventListener('gattserverdisconnected', () => {
-        this.bleSessions.delete(peerId);
         const existing = this.peersMap.get(peerId);
-        if (existing) {
-          this.upsertPeer({
-            ...existing,
-            state: 'disconnected',
-            transportStatusLabel: 'Disconnected',
-          });
+        if (this.manualDisconnectPeers.has(peerId)) {
+          this.manualDisconnectPeers.delete(peerId);
+          this.bleSessions.delete(peerId);
+          this.cancelAutoReconnect(peerId);
+          if (existing) {
+            this.upsertPeer({
+              ...existing,
+              state: 'disconnected',
+              transportStatusLabel: 'Disconnected',
+              lastSeenAt: Date.now(),
+            });
+          }
+          this.stopHeartbeatMonitorIfIdle();
+          return;
         }
+        // Keep the BLE device reference so we can attempt automatic reconnection.
+        this.handleUnexpectedDrop(peerId, 'Bluetooth link temporarily dropped');
       });
+
+      this.manualDisconnectPeers.delete(peerId);
+      this.cancelAutoReconnect(peerId);
+      this.markPeerAlive(peerId);
+      this.startHeartbeatMonitor();
 
       this.bleSessions.set(peerId, { peerId, device, txChar, rxChar });
 
@@ -1876,6 +2166,11 @@ export class NearbyTransportManager {
   private wireDataChannel(session: WebRtcPeerSession, dc: RTCDataChannel) {
     dc.onopen = async () => {
       const peerId = session.peerId;
+      this.manualDisconnectPeers.delete(peerId);
+      this.cancelAutoReconnect(peerId);
+      this.markPeerAlive(peerId);
+      this.startHeartbeatMonitor();
+
       const existing = this.peersMap.get(peerId);
       const updatedPeer: NearbyPeer | undefined = existing
         ? {
@@ -1920,14 +2215,22 @@ export class NearbyTransportManager {
     };
 
     dc.onclose = () => {
+      // Ignore stale channel close events after a replacement session has been established.
+      if (this.webRtcSessions.get(session.peerId) !== session) return;
       const existing = this.peersMap.get(session.peerId);
-      if (existing && existing.state !== 'blocked') {
+      if (!existing || existing.state === 'blocked') return;
+
+      if (this.manualDisconnectPeers.has(session.peerId)) {
+        this.cancelAutoReconnect(session.peerId);
         this.upsertPeer({
           ...existing,
           state: 'disconnected',
           transportStatusLabel: 'Disconnected',
           lastSeenAt: Date.now(),
         });
+        this.stopHeartbeatMonitorIfIdle();
+      } else {
+        this.handleUnexpectedDrop(session.peerId, 'Local P2P data channel dropped');
       }
     };
 
@@ -1945,19 +2248,52 @@ export class NearbyTransportManager {
   private handleWebRtcStateChange(peerId: string, rtcState: RTCPeerConnectionState) {
     const existing = this.peersMap.get(peerId);
     if (!existing) return;
-    let nextState: NearbyConnectionState = existing.state;
-    if (rtcState === 'connected') nextState = 'connected';
-    else if (rtcState === 'connecting') nextState = 'connecting';
-    else if (rtcState === 'disconnected') nextState = 'reconnecting';
-    else if (rtcState === 'failed' || rtcState === 'closed') nextState = 'disconnected';
 
-    if (nextState !== existing.state) {
-      this.upsertPeer({
-        ...existing,
-        state: nextState,
-        transportStatusLabel: getTransportDisplayLabel(existing.transport, nextState),
-        lastSeenAt: Date.now(),
-      });
+    if (rtcState === 'connected') {
+      this.manualDisconnectPeers.delete(peerId);
+      this.cancelAutoReconnect(peerId);
+      this.markPeerAlive(peerId);
+      this.startHeartbeatMonitor();
+      if (existing.state !== 'connected') {
+        this.upsertPeer({
+          ...existing,
+          state: 'connected',
+          transportStatusLabel: getTransportDisplayLabel(existing.transport, 'connected'),
+          lastSeenAt: Date.now(),
+          lastConnectedAt: Date.now(),
+        });
+      }
+      return;
+    }
+
+    if (rtcState === 'connecting') {
+      if (existing.state !== 'connecting' && existing.state !== 'connected') {
+        this.upsertPeer({
+          ...existing,
+          state: 'connecting',
+          transportStatusLabel: getTransportDisplayLabel(existing.transport, 'connecting'),
+          lastSeenAt: Date.now(),
+        });
+      }
+      return;
+    }
+
+    if (this.manualDisconnectPeers.has(peerId)) {
+      this.cancelAutoReconnect(peerId);
+      if (existing.state !== 'disconnected') {
+        this.upsertPeer({
+          ...existing,
+          state: 'disconnected',
+          transportStatusLabel: 'Disconnected',
+          lastSeenAt: Date.now(),
+        });
+      }
+      this.stopHeartbeatMonitorIfIdle();
+      return;
+    }
+
+    if (rtcState === 'disconnected' || rtcState === 'failed' || rtcState === 'closed') {
+      this.handleUnexpectedDrop(peerId, `Local P2P state: ${rtcState}`);
     }
   }
 
@@ -1965,15 +2301,24 @@ export class NearbyTransportManager {
     if (!this.myIdentity) return;
     const peer = this.peersMap.get(peerId);
     if (!peer) return;
+    if (peer.state === 'connected' || this.inFlightConnectPeers.has(peerId)) return;
+
+    this.manualDisconnectPeers.delete(peerId);
+    this.cancelAutoReconnect(peerId);
 
     const bridge = getNativeBridge();
     if (bridge && peer.transport !== 'webrtc-local-p2p' && peer.transport !== 'web-bluetooth') {
+      this.inFlightConnectPeers.add(peerId);
       await this.upsertPeer({
         ...peer,
         state: 'request-sent',
         transportStatusLabel: 'Request Sent',
       });
-      await bridge.sendConnectionRequest({ peerId, identity: this.myIdentity });
+      try {
+        await bridge.sendConnectionRequest({ peerId, identity: this.myIdentity });
+      } finally {
+        this.inFlightConnectPeers.delete(peerId);
+      }
       await appendNearbyHistory({
         id: `hist_${Date.now()}_${peerId}`,
         peerId,
@@ -2054,6 +2399,13 @@ export class NearbyTransportManager {
     const peer = this.peersMap.get(peerId);
     if (!peer) return;
 
+    // Mark manual disconnect BEFORE closing sockets so onclose/state listeners do not auto-reconnect.
+    this.manualDisconnectPeers.add(peerId);
+    this.cancelAutoReconnect(peerId);
+    this.inFlightConnectPeers.delete(peerId);
+    this.lastPeerActivityAt.delete(peerId);
+    this.missedHeartbeats.delete(peerId);
+
     await this.sendRawPacket(peerId, {
       kind: 'disconnect-notice',
       peerId: this.myIdentity?.peerId || '',
@@ -2067,15 +2419,15 @@ export class NearbyTransportManager {
 
     const rtc = this.webRtcSessions.get(peerId);
     if (rtc) {
+      this.webRtcSessions.delete(peerId);
       rtc.dc?.close();
       rtc.pc.close();
-      this.webRtcSessions.delete(peerId);
     }
 
     const ble = this.bleSessions.get(peerId);
     if (ble) {
-      ble.device.gatt?.disconnect();
       this.bleSessions.delete(peerId);
+      ble.device.gatt?.disconnect();
     }
 
     await this.upsertPeer({
@@ -2084,6 +2436,7 @@ export class NearbyTransportManager {
       transportStatusLabel: 'Disconnected',
       lastSeenAt: Date.now(),
     });
+    this.stopHeartbeatMonitorIfIdle();
     await appendNearbyHistory({
       id: `hist_${Date.now()}_${peerId}`,
       peerId,
@@ -2093,13 +2446,16 @@ export class NearbyTransportManager {
       event: 'disconnected',
       note: 'Disconnected manually',
       timestamp: Date.now(),
-    });
+    }).catch(() => {});
   }
 
   async reconnectPeer(peerId: string): Promise<{ needsPairing: boolean }> {
     if (!this.myIdentity) return { needsPairing: true };
     const peer = this.peersMap.get(peerId);
     if (!peer) return { needsPairing: true };
+
+    this.manualDisconnectPeers.delete(peerId);
+    this.cancelAutoReconnect(peerId);
 
     await this.upsertPeer({
       ...peer,
@@ -2114,12 +2470,31 @@ export class NearbyTransportManager {
     }
 
     if (peer.transport === 'web-bluetooth') {
+      const ble = this.bleSessions.get(peerId);
+      if (ble?.device?.gatt) {
+        try {
+          await ble.device.gatt.connect();
+          this.markPeerAlive(peerId);
+          this.startHeartbeatMonitor();
+          await this.upsertPeer({
+            ...peer,
+            state: 'connected',
+            transportStatusLabel: getTransportDisplayLabel('web-bluetooth', 'connected'),
+            lastConnectedAt: Date.now(),
+          });
+          return { needsPairing: false };
+        } catch {
+          // Fall back to fresh BLE scan below
+        }
+      }
       await this.scanWebBluetoothDevice();
       return { needsPairing: false };
     }
 
     const existingSession = this.webRtcSessions.get(peerId);
     if (existingSession?.dc && existingSession.dc.readyState === 'open') {
+      this.markPeerAlive(peerId);
+      this.startHeartbeatMonitor();
       await this.upsertPeer({
         ...peer,
         state: 'connected',
@@ -2493,6 +2868,31 @@ export class NearbyTransportManager {
     if (this.settings?.blockedPeerIds.includes(fromPeerId)) return;
     if (!this.myIdentity) return;
 
+    // Any valid incoming packet proves the link is alive.
+    this.markPeerAlive(fromPeerId);
+
+    if (isHeartbeatPacket(packet)) {
+      if (packet.kind === 'heartbeat-ping') {
+        await this.sendRawPacket(fromPeerId, {
+          kind: 'heartbeat-pong',
+          seq: packet.seq,
+          sentAt: Date.now(),
+        }).catch(() => {});
+      }
+      const existing = this.peersMap.get(fromPeerId);
+      if (existing && existing.state === 'reconnecting' && !this.manualDisconnectPeers.has(fromPeerId)) {
+        this.cancelAutoReconnect(fromPeerId);
+        await this.upsertPeer({
+          ...existing,
+          state: 'connected',
+          transportStatusLabel: getTransportDisplayLabel(transport, 'connected'),
+          lastSeenAt: Date.now(),
+          lastConnectedAt: Date.now(),
+        });
+      }
+      return;
+    }
+
     if (packet.kind === 'identity') {
       const existing = this.peersMap.get(fromPeerId);
       await this.upsertPeer({
@@ -2724,14 +3124,27 @@ export class NearbyTransportManager {
     }
 
     if (packet.kind === 'disconnect-notice') {
+      // Remote peer explicitly pressed Disconnect — do NOT auto-reconnect.
+      this.manualDisconnectPeers.add(fromPeerId);
+      this.cancelAutoReconnect(fromPeerId);
+      this.lastPeerActivityAt.delete(fromPeerId);
+      this.missedHeartbeats.delete(fromPeerId);
+      const rtc = this.webRtcSessions.get(fromPeerId);
+      if (rtc) {
+        this.webRtcSessions.delete(fromPeerId);
+        rtc.dc?.close();
+        rtc.pc.close();
+      }
       const existing = this.peersMap.get(fromPeerId);
       if (existing) {
         await this.upsertPeer({
           ...existing,
           state: 'disconnected',
           transportStatusLabel: 'Disconnected',
+          lastSeenAt: Date.now(),
         });
       }
+      this.stopHeartbeatMonitorIfIdle();
       return;
     }
 
@@ -2778,6 +3191,17 @@ export class NearbyTransportManager {
   }
 
   dispose() {
+    if (this.heartbeatTimer !== null) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    this.reconnectTimers.forEach((timer) => clearTimeout(timer));
+    this.reconnectTimers.clear();
+    this.reconnectAttempts.clear();
+    this.inFlightConnectPeers.clear();
+    this.lastPeerActivityAt.clear();
+    this.missedHeartbeats.clear();
+
     if (this.activeInvite) {
       this.cleanupInviteTimers(this.activeInvite);
       this.activeInvite = null;
@@ -2802,4 +3226,17 @@ export class NearbyTransportManager {
     this.bleSessions.forEach((b) => b.device.gatt?.disconnect());
     this.bleSessions.clear();
   }
+}
+
+let sharedNearbyTransportManager: NearbyTransportManager | null = null;
+
+/**
+ * Returns a single shared transport manager so switching away from the Nearby Chat
+ * tab inside WAQAS CHAT does not close active offline connections.
+ */
+export function getSharedNearbyTransportManager(): NearbyTransportManager {
+  if (!sharedNearbyTransportManager) {
+    sharedNearbyTransportManager = new NearbyTransportManager();
+  }
+  return sharedNearbyTransportManager;
 }

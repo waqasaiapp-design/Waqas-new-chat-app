@@ -54,6 +54,7 @@ import {
 } from '../lib/nearbyStore';
 import {
   detectNearbyCapabilities,
+  getSharedNearbyTransportManager,
   NearbyTransportManager,
 } from '../lib/nearbyTransport';
 import { Language, UserProfile } from '../types/chat';
@@ -164,10 +165,10 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
     peersRef.current = peers;
   }, [peers]);
 
-  // Initialize local identity, IndexedDB data, capabilities, and P2P manager
+  // Initialize local identity, IndexedDB data, capabilities, and shared P2P manager
   useEffect(() => {
     let active = true;
-    const manager = new NearbyTransportManager();
+    const manager = getSharedNearbyTransportManager();
     transportRef.current = manager;
 
     const callEngine = new OfflineCallEngine({
@@ -325,7 +326,8 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
       }
       callEngine.dispose();
       callEngineRef.current = null;
-      manager.dispose();
+      // Keep active offline connections alive across tab switches until the user taps Disconnect.
+      manager.detachEvents();
     };
   }, [myProfile.uid]);
 
@@ -1192,8 +1194,23 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                             <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
                               @{peer.username} · {peer.deviceName}
                             </p>
-                            <p className="text-[11px] text-emerald-700 dark:text-emerald-400 truncate mt-0.5">
-                              {peer.transportStatusLabel} · {peer.approxRangeLabel}
+                            <p
+                              className={`text-[11px] truncate mt-0.5 ${
+                                peer.state === 'connected'
+                                  ? 'text-emerald-700 dark:text-emerald-400 font-semibold'
+                                  : peer.state === 'reconnecting'
+                                    ? 'text-amber-600 dark:text-amber-400 font-semibold'
+                                    : 'text-slate-500 dark:text-slate-400'
+                              }`}
+                            >
+                              {peer.state === 'connected'
+                                ? 'Connected'
+                                : peer.state === 'reconnecting'
+                                  ? 'Reconnecting...'
+                                  : peer.state === 'disconnected'
+                                    ? 'Disconnected'
+                                    : peer.transportStatusLabel}{' '}
+                              · {peer.approxRangeLabel}
                               {typeof peer.signalRssi === 'number' ? ` · ${peer.signalRssi} dBm` : ''}
                             </p>
                           </div>
@@ -1247,6 +1264,14 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                                 Open Chat
                               </button>
                             </>
+                          ) : peer.state === 'reconnecting' ? (
+                            <button
+                              type="button"
+                              onClick={() => transportRef.current?.disconnectPeer(peer.peerId)}
+                              className="min-h-[40px] px-4 py-2 rounded-xl border border-rose-200 dark:border-rose-900 text-rose-600 text-xs font-semibold"
+                            >
+                              {t(language, 'disconnect')}
+                            </button>
                           ) : (
                             <button
                               type="button"
@@ -1321,11 +1346,17 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                             peer.state === 'connected'
                               ? 'text-emerald-600 dark:text-emerald-400'
                               : peer.state === 'reconnecting'
-                                ? 'text-amber-600'
-                                : 'text-slate-500'
+                                ? 'text-amber-600 dark:text-amber-400'
+                                : 'text-slate-500 dark:text-slate-400'
                           }`}
                         >
-                          {peer.transportStatusLabel}
+                          {peer.state === 'connected'
+                            ? `Connected · ${peer.transportStatusLabel}`
+                            : peer.state === 'reconnecting'
+                              ? 'Reconnecting...'
+                              : peer.state === 'disconnected'
+                                ? 'Disconnected'
+                                : peer.transportStatusLabel}
                         </p>
                       </div>
 
@@ -1378,7 +1409,7 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                         >
                           Chat
                         </button>
-                        {peer.state === 'connected' ? (
+                        {peer.state === 'connected' || peer.state === 'reconnecting' ? (
                           <button
                             type="button"
                             onClick={() => transportRef.current?.disconnectPeer(peer.peerId)}
@@ -1492,8 +1523,26 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                     </button>
                     <div className="min-w-0">
                       <p className="text-sm font-bold truncate">{activeConversation.title}</p>
-                      <p className="text-[11px] text-emerald-700 dark:text-emerald-400 truncate">
-                        {activeConversation.subtitle}
+                      <p
+                        className={`text-[11px] truncate font-medium ${
+                          activeConversation.kind === 'dm' && activeConversation.peer.state === 'reconnecting'
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : activeConversation.kind === 'dm' && activeConversation.peer.state === 'disconnected'
+                              ? 'text-slate-500 dark:text-slate-400'
+                              : 'text-emerald-700 dark:text-emerald-400'
+                        }`}
+                      >
+                        {activeConversation.kind === 'dm'
+                          ? `${
+                              activeConversation.peer.state === 'connected'
+                                ? 'Connected'
+                                : activeConversation.peer.state === 'reconnecting'
+                                  ? 'Reconnecting...'
+                                  : activeConversation.peer.state === 'disconnected'
+                                    ? 'Disconnected'
+                                    : activeConversation.peer.transportStatusLabel
+                            } · ${activeConversation.peer.approxRangeLabel}`
+                          : activeConversation.subtitle}
                       </p>
                     </div>
                   </div>
@@ -1546,6 +1595,16 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                             {t(language, 'disconnect')}
                           </button>
                         </>
+                      ) : activeConversation.peer.state === 'reconnecting' ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            transportRef.current?.disconnectPeer(activeConversation.peer.peerId)
+                          }
+                          className="min-h-[36px] px-3 py-1.5 rounded-xl border border-rose-200 dark:border-rose-900 text-rose-600 text-xs font-semibold"
+                        >
+                          {t(language, 'disconnect')}
+                        </button>
                       ) : (
                         <button
                           type="button"

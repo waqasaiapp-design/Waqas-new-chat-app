@@ -127,6 +127,35 @@ function positiveEnvInt(name: string, fallback: number, max: number): number {
   return Math.min(Math.floor(raw), max);
 }
 
+export const DEFAULT_GEMINI_TEXT_MODEL = 'gemini-3.5-flash-lite';
+export const DEFAULT_GEMINI_IMAGE_MODEL = 'gemini-3.1-flash-lite-image';
+export const DEFAULT_GEMINI_VIDEO_MODEL = 'gemini-omni-1.2-flash';
+export const DEFAULT_GEMINI_TRANSCRIBE_MODEL = 'gemini-3.5-transcribe';
+export const DEFAULT_GEMINI_TTS_MODEL = 'gemini-3.8-flash-lite-tts';
+
+const DEPRECATED_GEMINI_TEXT_MODELS = new Set([
+  'gemini-pro',
+  'gemini-1.5-pro',
+  'gemini-1.5-flash',
+  'gemini-1.5-flash-8b',
+  'gemini-2.0-pro',
+  'gemini-2.0-flash',
+  'gemini-2.0-flash-lite',
+  'gemini-2.0-flash-thinking',
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+]);
+
+/** Strips optional `models/` prefix and upgrades retired text models to the verified live default. */
+export function resolveGeminiTextModel(rawModel?: string): string {
+  const cleaned = (rawModel || '').trim().replace(/^models\//i, '');
+  if (!cleaned) return DEFAULT_GEMINI_TEXT_MODEL;
+  if (DEPRECATED_GEMINI_TEXT_MODELS.has(cleaned.toLowerCase())) {
+    return DEFAULT_GEMINI_TEXT_MODEL;
+  }
+  return cleaned;
+}
+
 export function loadAiProviderConfig(): AiProviderConfig {
   const ownerEmails = (process.env.WAQAS_AI_OWNER_EMAILS || process.env.WHATSAPP_OWNER_EMAIL || '')
     .split(',')
@@ -146,6 +175,16 @@ export function loadAiProviderConfig(): AiProviderConfig {
     ['gemini', geminiConfigured],
   ];
 
+  const stripModelsPrefix = (v: string | undefined, fallback: string) => {
+    const cleaned = (v || '').trim().replace(/^models\//i, '');
+    return cleaned || fallback;
+  };
+  const rawImageModel = stripModelsPrefix(process.env.AI_IMAGE_MODEL, DEFAULT_GEMINI_IMAGE_MODEL);
+  const rawHqImageModel = stripModelsPrefix(process.env.AI_HQ_IMAGE_MODEL, DEFAULT_GEMINI_IMAGE_MODEL);
+  const rawVideoModel = stripModelsPrefix(process.env.AI_VIDEO_MODEL, DEFAULT_GEMINI_VIDEO_MODEL);
+  const rawTranscribeModel = stripModelsPrefix(process.env.AI_TRANSCRIBE_MODEL, DEFAULT_GEMINI_TRANSCRIBE_MODEL);
+  const rawTtsModel = stripModelsPrefix(process.env.AI_TTS_MODEL, DEFAULT_GEMINI_TTS_MODEL);
+
   return {
     groqConfigured,
     openRouterConfigured,
@@ -159,12 +198,17 @@ export function loadAiProviderConfig(): AiProviderConfig {
     activeVideoProvider: pickProvider(process.env.AI_MEDIA_PROVIDER, media),
     groqModel: (process.env.GROQ_TEXT_MODEL || 'openai/gpt-oss-120b').trim(),
     openRouterModel: (process.env.OPENROUTER_TEXT_MODEL || 'meta-llama/llama-3.3-70b-instruct:free').trim(),
-    textModel: (process.env.AI_TEXT_MODEL || 'gemini-2.5-flash').trim(),
-    imageModel: (process.env.AI_IMAGE_MODEL || 'gemini-2.5-flash-image').trim(),
-    highQualityImageModel: (process.env.AI_HQ_IMAGE_MODEL || 'gemini-2.5-flash-image').trim(),
-    videoModel: (process.env.AI_VIDEO_MODEL || 'veo-3.1-fast-generate-preview').trim(),
-    transcribeModel: (process.env.AI_TRANSCRIBE_MODEL || 'gemini-2.5-flash').trim(),
-    ttsModel: (process.env.AI_TTS_MODEL || 'gemini-2.5-flash-preview-tts').trim(),
+    textModel: resolveGeminiTextModel(process.env.AI_TEXT_MODEL),
+    imageModel: rawImageModel === 'gemini-2.5-flash-image' ? DEFAULT_GEMINI_IMAGE_MODEL : rawImageModel,
+    highQualityImageModel:
+      rawHqImageModel === 'gemini-2.5-flash-image' ? DEFAULT_GEMINI_IMAGE_MODEL : rawHqImageModel,
+    videoModel: rawVideoModel === 'veo-3.1-fast-generate-preview' ? DEFAULT_GEMINI_VIDEO_MODEL : rawVideoModel,
+    transcribeModel:
+      DEPRECATED_GEMINI_TEXT_MODELS.has(rawTranscribeModel.toLowerCase())
+        ? DEFAULT_GEMINI_TRANSCRIBE_MODEL
+        : rawTranscribeModel,
+    ttsModel:
+      rawTtsModel === 'gemini-2.5-flash-preview-tts' ? DEFAULT_GEMINI_TTS_MODEL : rawTtsModel,
     dailyTextLimit: positiveEnvInt('AI_DAILY_TEXT_LIMIT', 150, 5000),
     dailyImageLimit: positiveEnvInt('AI_DAILY_IMAGE_LIMIT', 25, 500),
     dailyVideoLimit: positiveEnvInt('AI_DAILY_VIDEO_LIMIT', 6, 100),
@@ -181,7 +225,12 @@ export interface FriendlyAiError {
 }
 
 export function mapUpstreamAiError(err: unknown, context: 'text' | 'image' | 'video' | 'audio'): FriendlyAiError {
-  const rawMsg = err instanceof Error ? err.message : String(err || 'Unknown AI provider error');
+  const rawMsg =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'object' && err !== null && 'message' in err && typeof (err as { message?: unknown }).message === 'string'
+        ? (err as { message: string }).message
+        : String(err || 'Unknown AI provider error');
   const lower = rawMsg.toLowerCase();
   const rawStatus = Number(
     (err as { status?: number; statusCode?: number })?.status ??
@@ -218,7 +267,7 @@ export function mapUpstreamAiError(err: unknown, context: 'text' | 'image' | 'vi
           : context === 'image'
             ? 'Image generation requires a billing-enabled Gemini API key with image model access. Check Settings > Secrets or your Google AI billing plan.'
             : billingRequired
-              ? 'Firebase sign-in succeeded, but the server Gemini API project does not have the free tier available. Enable billing at https://aistudio.google.com/billing (or update GEMINI_API_KEY in Secrets / Railway Variables).'
+              ? 'Firebase sign-in succeeded, but the server Gemini API project does not have the free tier available. Add GROQ_API_KEY in Settings > Secrets (or Railway Variables) for free text chat without paid Google billing.'
               : 'Access to the AI provider was denied. Please verify your server GEMINI_API_KEY permissions and billing status.',
     };
   }
@@ -673,11 +722,13 @@ export class WaqasAiService {
     const fast = heuristicIntentFallback(params);
     if (fast !== 'chat') return fast;
     if (clean.length < 18 && !params.hasUploadedImage && !params.hasPreviousImage) return 'chat';
-    if (!this.ai) return fast;
+    // Never call Gemini for intent routing when Groq/OpenRouter is the active text provider.
+    const cfg = this.getConfig();
+    if (!this.ai || cfg.activeTextProvider !== 'gemini') return fast;
 
     try {
       const interaction = await this.ai.interactions.create({
-        model: this.getConfig().textModel,
+        model: cfg.textModel,
         input: [
           `User message: ${JSON.stringify(clean)}`,
           `Has uploaded image attached right now: ${params.hasUploadedImage}`,
@@ -845,25 +896,43 @@ export class WaqasAiService {
       attachments: params.attachments,
     });
 
-    const stream = await this.ai!.interactions.create({
-      model,
-      input: input as never,
-      system_instruction: SYSTEM_INSTRUCTION,
-      stream: true,
-      store: false,
-    });
-
     let fullText = '';
-    for await (const event of stream) {
-      if (params.signal?.aborted) {
-        break;
+    try {
+      const stream = await this.ai!.interactions.create({
+        model,
+        input: input as never,
+        system_instruction: SYSTEM_INSTRUCTION,
+        stream: true,
+        store: false,
+      });
+
+      for await (const event of stream) {
+        if (params.signal?.aborted) {
+          break;
+        }
+        if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
+          fullText += event.delta.text;
+          params.onDelta(event.delta.text);
+        }
       }
-      if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
-        fullText += event.delta.text;
-        params.onDelta(event.delta.text);
+      return { fullText, model };
+    } catch (err) {
+      // If Gemini fails before emitting output on a text-only auto-routed turn, fall back to Groq when configured.
+      if (
+        !fullText &&
+        !params.signal?.aborted &&
+        !params.selectedProvider &&
+        !needsGemini &&
+        cfg.groqConfigured
+      ) {
+        console.warn(
+          '[WAQAS AI] Gemini text call failed; falling back to Groq:',
+          err instanceof Error ? err.message.slice(0, 160) : String(err)
+        );
+        return this.streamOpenAiCompatible('groq', params);
       }
+      throw err;
     }
-    return { fullText, model };
   }
 
   private async streamOpenAiCompatible(
@@ -913,13 +982,43 @@ export class WaqasAiService {
       }
     );
     if (!res.ok || !res.body) {
+      let detail = '';
+      try {
+        const errJson = (await res.json()) as { error?: { message?: string } | string; message?: string };
+        const raw =
+          typeof errJson?.error === 'string'
+            ? errJson.error
+            : errJson?.error?.message || errJson?.message || '';
+        detail = raw.trim().slice(0, 220);
+      } catch {
+        // ignore non-JSON body
+      }
       if (res.status === 401 || res.status === 403) {
-        throw new AiProviderError(503, 'api_key_invalid', `${label} rejected the server key. Check ${keyName}.`);
+        throw new AiProviderError(
+          503,
+          'api_key_invalid',
+          `${label} rejected the server key. Check ${keyName}.${detail ? ` (${detail})` : ''}`
+        );
+      }
+      if (res.status === 404) {
+        throw new AiProviderError(
+          404,
+          'model_unavailable',
+          `${label} model "${model}" is not available.${detail ? ` (${detail})` : ''}`
+        );
       }
       if (res.status === 429) {
-        throw new AiProviderError(429, 'quota_exceeded', `${label} free-tier rate limit reached. Please try again shortly.`);
+        throw new AiProviderError(
+          429,
+          'quota_exceeded',
+          `${label} free-tier rate limit reached. Please try again shortly.${detail ? ` (${detail})` : ''}`
+        );
       }
-      throw new AiProviderError(502, 'provider_error', `${label} request failed (HTTP ${res.status}).`);
+      throw new AiProviderError(
+        502,
+        'provider_error',
+        `${label} request failed (HTTP ${res.status}).${detail ? ` ${detail}` : ''}`
+      );
     }
 
     let fullText = '';

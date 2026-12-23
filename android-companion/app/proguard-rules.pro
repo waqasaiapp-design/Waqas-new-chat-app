@@ -5,3 +5,5 @@
 -keepattributes *Annotation*
 -keepattributes JavascriptInterface
 -keep class com.waqaspos.waqaschat.media.** { *; }
+-keep class androidx.media3.** { *; }
+

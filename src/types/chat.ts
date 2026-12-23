@@ -1,6 +1,6 @@
 export type Language = 'en' | 'ur';
 export type ThemeMode = 'light' | 'dark';
-export type MainTab = 'chats' | 'online' | 'nearby' | 'share' | 'updates' | 'channels' | 'calls' | 'contacts' | 'videos' | 'youtube' | 'downloader' | 'photos' | 'audio' | 'settings';
+export type MainTab = 'chats' | 'online' | 'nearby' | 'share' | 'updates' | 'channels' | 'calls' | 'contacts' | 'videos' | 'youtube' | 'downloader' | 'photos' | 'audio' | 'music' | 'settings';
 export type PrivacyScope = 'everyone' | 'contacts' | 'nobody';
 export type StatusPrivacyMode = 'contacts' | 'except' | 'only' | 'close_friends' | 'everyone';
 export type PresenceConnectionState =

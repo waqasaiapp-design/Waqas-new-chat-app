@@ -15,6 +15,7 @@ import {
   Megaphone,
   MessageCircle,
   MessageSquare,
+  Music,
   Phone,
   Pin,
   PlaySquare,
@@ -61,6 +62,8 @@ import { WhatsAppExternalThread } from './components/WhatsAppExternalThread';
 import { WaqasAiThread } from './components/WaqasAiThread';
 import { YouTubePlaybackProvider } from './components/YouTubePlaybackContext';
 import { YouTubePlaybackPage } from './components/YouTubePlaybackPage';
+import { MusicPlayerProvider } from './components/MusicPlayerContext';
+import { WaqasMusicPlayerPage } from './components/WaqasMusicPlayerPage';
 import { subscribeAiConversations } from './lib/waqasAiService';
 import {
   AiConversation,
@@ -834,6 +837,10 @@ export default function App() {
         );
         return;
       }
+      if (res.status === 'error') {
+        console.warn('[WAQAS DEVICES] Device registration deferred:', res.error);
+        return;
+      }
       wasRegisteredOnThisDevice = true;
     });
 
@@ -1514,6 +1521,7 @@ export default function App() {
     { id: 'downloader', label: t(language, 'videoDownloaderNav'), icon: <Download className="w-5 h-5" /> },
     { id: 'photos', label: t(language, 'photoGalleryNav'), icon: <ImageIcon className="w-5 h-5" /> },
     { id: 'audio', label: t(language, 'audioPlayerNav'), icon: <Headphones className="w-5 h-5" /> },
+    { id: 'music', label: t(language, 'musicPlayerNav'), icon: <Music className="w-5 h-5" /> },
     { id: 'settings', label: t(language, 'settings'), icon: <Settings className="w-5 h-5" /> },
   ];
 
@@ -1537,6 +1545,11 @@ export default function App() {
         language={language}
         activeTab={activeTab}
         onNavigateToYouTube={() => setActiveTab('youtube')}
+      >
+      <MusicPlayerProvider
+        language={language}
+        activeTab={activeTab}
+        onNavigateToMusic={() => setActiveTab('music')}
       >
       <div className="h-[100dvh] w-full overflow-hidden bg-white dark:bg-[#0B141A] text-slate-900 dark:text-slate-100 flex flex-col md:flex-row">
         {privateInfo?.pinHash && !pinUnlocked && (
@@ -2256,6 +2269,8 @@ export default function App() {
             />
           )}
 
+          {activeTab === 'music' && <WaqasMusicPlayerPage language={language} />}
+
           {activeTab === 'settings' && (
             <SettingsPanel
               myProfile={myProfile}
@@ -2526,6 +2541,7 @@ export default function App() {
           }}
         />
       </div>
+      </MusicPlayerProvider>
       </YouTubePlaybackProvider>
     </ErrorBoundary>
   );

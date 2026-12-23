@@ -1254,11 +1254,19 @@ export const AuthView: React.FC<AuthViewProps> = ({
           onApprovedReauthHint={(emailHint) => {
             setShowLinkModal(false);
             setTab('login');
-            if (!email && emailHint.includes('@')) {
+            const isMaskedHint = emailHint.includes('*');
+            if (!email && emailHint.includes('@') && !isMaskedHint) {
               setEmail(emailHint);
             }
+            const accountLabel = emailHint
+              ? emailHint
+              : language === 'ur'
+                ? 'اپنے اکاؤنٹ'
+                : 'your account';
             setInfoMsg(
-              `Main device approved linking! Sign in with ${emailHint} (or Google/Phone) to complete verified session activation on this device.`
+              language === 'ur'
+                ? `مرکزی فون سے منظوری مل گئی! اس ڈیوائس پر مکمل لاگ ان کے لیے ${accountLabel} کا مکمل ای میل/پاس ورڈ، Google یا Phone سائن ان استعمال کریں۔`
+                : `Main device approved linking! Enter the full email and password for ${accountLabel} (or sign in with Google/Phone) to complete verified session activation on this device.`
             );
           }}
         />

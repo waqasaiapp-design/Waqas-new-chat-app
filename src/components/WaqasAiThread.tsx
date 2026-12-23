@@ -1546,7 +1546,7 @@ export const WaqasAiThread: React.FC<WaqasAiThreadProps> = ({
                           <p className="text-[11px] text-slate-600 dark:text-slate-300 line-clamp-2">{msg.text}</p>
                           <div className="flex items-center justify-between text-[10px] text-slate-500">
                             <span>
-                              {msg.aspectRatio || '16:9'} · {msg.duration || '6s'} · {msg.resolution || '720p'} · {msg.model || 'veo-3.1-fast-generate-preview'}
+                              {msg.aspectRatio || '16:9'} · {msg.duration || '6s'} · {msg.resolution || '720p'} · {msg.model || 'gemini-omni-1.2-flash'}
                             </span>
                             <button
                               type="button"

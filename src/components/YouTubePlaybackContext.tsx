@@ -34,6 +34,7 @@ import {
   DocumentPipWindow,
   getNativeServiceState,
   isNativeBatteryOptimizationIgnored,
+  isNativeNotificationPermissionGranted,
   isPictureInPictureSupportedOnDevice,
   NativeServiceStateSnapshot,
   notifyNativeBackgroundStart,
@@ -167,6 +168,7 @@ export interface YouTubePlaybackContextValue {
   nativeServiceActive: boolean;
   nativeServiceState: NativeServiceStateSnapshot | null;
   batteryOptimizationIgnored: boolean | null;
+  notificationPermissionGranted: boolean | null;
   backgroundModeActive: boolean;
   backgroundPlaybackStatus: 'playing' | 'paused' | 'stopped';
   isPipSupported: boolean;
@@ -257,9 +259,15 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
   const [batteryOptimizationIgnored, setBatteryOptimizationIgnored] = useState<boolean | null>(() =>
     isNativeBatteryOptimizationIgnored()
   );
-  // Strict real state: backgroundModeActive is ONLY true when the real Android Foreground Service is active.
+  const [notificationPermissionGranted, setNotificationPermissionGranted] = useState<boolean | null>(() =>
+    isNativeNotificationPermissionGranted()
+  );
+  // Strict real state: backgroundModeActive is ONLY true when the real Android Foreground Service
+  // is running in YouTube companion mode (never falsely active for direct-audio ExoPlayer tracks).
   const backgroundModeActive =
-    backgroundRuntime === 'native-android' ? Boolean(nativeServiceState?.active) : false;
+    backgroundRuntime === 'native-android'
+      ? Boolean(nativeServiceState?.active && nativeServiceState?.mode !== 'direct-audio')
+      : false;
 
   const [isPipSupported] = useState<boolean>(() => isPictureInPictureSupportedOnDevice());
   const [isPipActive, setIsPipActive] = useState(false);
@@ -371,11 +379,13 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
         if (backgroundRuntime === 'native-android') {
           setNativeServiceState(getNativeServiceState());
           setBatteryOptimizationIgnored(isNativeBatteryOptimizationIgnored());
+          setNotificationPermissionGranted(isNativeNotificationPermissionGranted());
         }
       } else {
         if (backgroundRuntime === 'native-android') {
           setNativeServiceState(getNativeServiceState());
           setBatteryOptimizationIgnored(isNativeBatteryOptimizationIgnored());
+          setNotificationPermissionGranted(isNativeNotificationPermissionGranted());
         }
         if (wasPlayingBeforeHiddenRef.current && currentVideoRef.current) {
           window.setTimeout(() => {
@@ -858,36 +868,69 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
     if (backgroundRuntime !== 'native-android') {
       setBackgroundNoticeMessage(
         isUrRef.current
-          ? 'عام موبائل براؤزر اسکرین بند ہونے پر YouTube پلے بیک روک دیتا ہے۔ مکمل بیک گراؤنڈ پلے بیک کے لیے WAQAS CHAT Android APK انسٹال کریں۔'
-          : 'Standard mobile browsers pause YouTube playback when the screen locks or you leave the tab. Install the WAQAS CHAT Android APK for real foreground service background playback.'
+          ? 'عام موبائل براؤزر اور PWA اسکرین بند ہونے یا ایپ تبدیل کرنے پر YouTube پلے بیک روک دیتے ہیں۔ WAQAS CHAT Android APK میں قانونی طور پر مجاز آڈیو (جیسے مقامی Audio Player / voice notes) Media3 ExoPlayer سروس سے بیک گراؤنڈ میں چلتی ہے، جبکہ آفیشل YouTube IFrame پلے بیک اب بھی YouTube کے اپنے قواعد (مثلاً YouTube Premium) کے تابع رہتا ہے۔'
+          : 'Mobile browsers and PWAs pause YouTube when the screen locks or you switch apps. In the WAQAS CHAT Android APK, legally permitted direct audio uses the native Media3 ExoPlayer foreground service, while official YouTube IFrame playback remains subject to YouTube rules (such as YouTube Premium for guaranteed screen-off playback).'
       );
       return;
     }
 
     setBackgroundNoticeMessage(null);
-    try {
-      playerRef.current?.playVideo();
-    } catch {
-      // ignore
-    }
     const started = notifyNativeBackgroundStart({
       title: video.title,
       channel: video.channelTitle,
-      isPlaying: true,
+      isPlaying,
       positionSec: currentTimeSec,
       durationSec,
     });
-    const snap = getNativeServiceState();
-    setNativeServiceState(snap);
+    const immediateSnap = getNativeServiceState();
+    setNativeServiceState(immediateSnap);
     setBatteryOptimizationIgnored(isNativeBatteryOptimizationIgnored());
-    if (!started && !snap?.active) {
+    const notifGranted = isNativeNotificationPermissionGranted();
+    setNotificationPermissionGranted(notifGranted);
+
+    if (!started && !immediateSnap?.active) {
       setBackgroundNoticeMessage(
         isUrRef.current
           ? 'Android بیک گراؤنڈ سروس شروع نہیں ہو سکی۔ براہِ کرم نوٹیفکیشن اور بیٹری پرمیشن چیک کریں۔'
           : 'Could not start the Android background playback service. Please check notification and battery permissions.'
       );
+      return;
     }
-  }, [backgroundRuntime, currentTimeSec, durationSec]);
+
+    if (notifGranted === false) {
+      setBackgroundNoticeMessage(
+        isUrRef.current
+          ? 'Android نوٹیفکیشن کی اجازت بند ہے۔ لاک اسکرین پلے بیک کنٹرولز دکھانے کے لیے Settings > Apps > WAQAS CHAT > Notifications کو آن کریں۔'
+          : 'Android notification permission is denied. Enable notifications in Settings > Apps > WAQAS CHAT to see lock-screen playback controls.'
+      );
+    }
+
+    // ContextCompat.startForegroundService() is asynchronous on Android; re-check snapshot shortly after.
+    const syncLater = () => {
+      const nextSnap = getNativeServiceState();
+      if (nextSnap) setNativeServiceState(nextSnap);
+    };
+    window.setTimeout(syncLater, 350);
+    window.setTimeout(() => {
+      const finalSnap = getNativeServiceState();
+      if (finalSnap) setNativeServiceState(finalSnap);
+      if (!finalSnap?.active) {
+        setBackgroundNoticeMessage(
+          isUrRef.current
+            ? 'Android Foreground Service شروع ہونے کی تصدیق نہیں ہو سکی۔ براہِ کرم بیٹری restriction اور نوٹیفکیشن پرمیشن چیک کریں۔'
+            : 'Android Foreground Service did not report active yet. Please check battery restrictions and notification permissions.'
+        );
+      }
+    }, 1050);
+
+    if (!isPlaying) {
+      try {
+        playerRef.current?.playVideo();
+      } catch {
+        // ignore
+      }
+    }
+  }, [backgroundRuntime, currentTimeSec, durationSec, isPlaying]);
 
   // Turn Background Playback OFF without stopping the video (stops native service/notification only)
   const disableBackgroundMode = useCallback(() => {
@@ -1058,9 +1101,12 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
     });
   }, [backgroundModeActive, backgroundRuntime, currentVideo, currentTimeSec, durationSec, isPlaying]);
 
-  // Listen to real Android lock-screen / notification / service-state / PiP events dispatched from MainActivity.kt
+  // Listen to real Android lock-screen / notification / service-state / PiP / notif-permission events
   useEffect(() => {
     const onNativeControl = (ev: Event) => {
+      // Never let direct-audio ExoPlayer notification buttons hijack YouTube playback.
+      const currentMode = getNativeServiceState()?.mode;
+      if (currentMode === 'direct-audio') return;
       const detail = (ev as CustomEvent<{ action?: string; seekMs?: number }>).detail;
       if (!detail?.action) return;
       switch (detail.action) {
@@ -1089,9 +1135,15 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
     const onNativeServiceState = (ev: Event) => {
       const detail = (ev as CustomEvent<NativeServiceStateSnapshot>).detail;
       if (detail && typeof detail.active === 'boolean') {
+        const mode =
+          detail.mode === 'direct-audio' || detail.mode === 'youtube-iframe'
+            ? detail.mode
+            : undefined;
         setNativeServiceState({
           active: Boolean(detail.active),
           playing: Boolean(detail.playing),
+          mode,
+          exoPlayerActive: Boolean(detail.exoPlayerActive),
           title: typeof detail.title === 'string' ? detail.title : '',
           channel: typeof detail.channel === 'string' ? detail.channel : '',
           positionMs: Number(detail.positionMs || 0),
@@ -1105,13 +1157,19 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
       const active = Boolean((ev as CustomEvent<{ active?: boolean }>).detail?.active);
       setIsPipActive(active);
     };
+    const onNativeNotifPermission = (ev: Event) => {
+      const granted = Boolean((ev as CustomEvent<{ granted?: boolean }>).detail?.granted);
+      setNotificationPermissionGranted(granted);
+    };
     window.addEventListener('waqas:native-yt-control', onNativeControl);
     window.addEventListener('waqas:native-service-state', onNativeServiceState);
     window.addEventListener('waqas:native-pip-changed', onNativePipChanged);
+    window.addEventListener('waqas:native-notif-permission', onNativeNotifPermission);
     return () => {
       window.removeEventListener('waqas:native-yt-control', onNativeControl);
       window.removeEventListener('waqas:native-service-state', onNativeServiceState);
       window.removeEventListener('waqas:native-pip-changed', onNativePipChanged);
+      window.removeEventListener('waqas:native-notif-permission', onNativeNotifPermission);
     };
   }, [pausePlayback, playNext, playPrevious, resumePlayback, seekTo, stopPlayback]);
 
@@ -1254,6 +1312,7 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
       nativeServiceActive: backgroundModeActive,
       nativeServiceState,
       batteryOptimizationIgnored,
+      notificationPermissionGranted,
       backgroundModeActive,
       backgroundPlaybackStatus,
       isPipSupported,
@@ -1310,6 +1369,7 @@ export const YouTubePlaybackProvider: React.FC<ProviderProps> = ({
       backgroundRuntime,
       nativeServiceState,
       batteryOptimizationIgnored,
+      notificationPermissionGranted,
       backgroundModeActive,
       backgroundPlaybackStatus,
       isPipSupported,
