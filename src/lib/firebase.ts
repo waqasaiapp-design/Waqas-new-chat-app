@@ -216,15 +216,77 @@ export function isUserIdentityVerified(user: User | null): boolean {
 }
 
 /**
+ * Checks whether a Firebase Auth user + decoded ID token claims represent a verified identity:
+ * - Verified email (`emailVerified` or `claims.email_verified === true`)
+ * - Verified phone auth provider
+ * - Server-signed linked-device custom token (`sign_in_provider === 'custom'`,
+ *   `linkedDeviceVerified === true`, and non-empty `linkedDeviceId`)
+ */
+export function isVerifiedUserWithTokenClaims(
+  user: User | null,
+  claims?: Record<string, unknown> | null
+): boolean {
+  if (!user) return false;
+  if (isUserIdentityVerified(user)) return true;
+  if (!claims) return false;
+  if (claims.email_verified === true) return true;
+  const firebaseClaim = claims.firebase as { sign_in_provider?: unknown } | undefined;
+  const provider = firebaseClaim?.sign_in_provider;
+  if (provider === 'phone') return true;
+  if (
+    provider === 'custom' &&
+    claims.linkedDeviceVerified === true &&
+    typeof claims.linkedDeviceId === 'string' &&
+    claims.linkedDeviceId.trim().length >= 6
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Resolves full verified identity status asynchronously using Firebase ID token claims,
+ * preserving security while allowing server-signed linked-device custom tokens.
+ */
+export async function resolveVerifiedUserSession(
+  user: User | null,
+  timeoutMs = 4500
+): Promise<{ verified: boolean; claims: Record<string, unknown> | null; transientError: boolean }> {
+  if (!user) return { verified: false, claims: null, transientError: false };
+  if (isUserIdentityVerified(user)) {
+    return { verified: true, claims: null, transientError: false };
+  }
+  try {
+    const tokenResult = await withTimeout(
+      user.getIdTokenResult(),
+      timeoutMs,
+      'Token verification timed out.'
+    );
+    const claims = (tokenResult.claims || {}) as Record<string, unknown>;
+    return {
+      verified: isVerifiedUserWithTokenClaims(user, claims),
+      claims,
+      transientError: false,
+    };
+  } catch (err) {
+    return {
+      verified: false,
+      claims: null,
+      transientError: isConnectivityOrOfflineError(err),
+    };
+  }
+}
+
+/**
  * Ensures the Firebase ID token JWT claims reflect a newly verified email
  * without blocking startup when offline or on very slow connections.
  */
-export async function ensureFreshVerifiedToken(user: User, timeoutMs = 3500): Promise<void> {
-  if (!user.emailVerified) return;
+export async function ensureFreshVerifiedToken(user: User, timeoutMs = 4000): Promise<void> {
   if (typeof navigator !== 'undefined' && !navigator.onLine) return;
   try {
     const tokenResult = await withTimeout(user.getIdTokenResult(), timeoutMs, 'Token check timed out.');
-    if (tokenResult.claims.email_verified !== true) {
+    const claims = (tokenResult.claims || {}) as Record<string, unknown>;
+    if (user.emailVerified && claims.email_verified !== true) {
       await withTimeout(user.getIdToken(true), timeoutMs, 'Token refresh timed out.');
     }
   } catch {

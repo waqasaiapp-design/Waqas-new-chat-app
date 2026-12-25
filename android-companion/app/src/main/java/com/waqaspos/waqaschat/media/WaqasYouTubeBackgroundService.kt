@@ -396,7 +396,7 @@ class WaqasYouTubeBackgroundService : Service() {
             .setHandleAudioBecomingNoisy(true)
             .build()
             .apply {
-                setWakeMode(C.WAKE_MODE_LOCAL)
+                setWakeMode(C.WAKE_MODE_NETWORK)
                 addListener(object : Player.Listener {
                     override fun onIsPlayingChanged(isPlaying: Boolean) {
                         if (currentMode != MODE_DIRECT_AUDIO) return

@@ -438,9 +438,15 @@ async function requireFirebaseAuth(
   }
   try {
     const decoded = await adminAuth.verifyIdToken(token);
+    const isVerifiedLinkedCustomToken =
+      decoded.firebase?.sign_in_provider === 'custom' &&
+      decoded.linkedDeviceVerified === true &&
+      typeof decoded.linkedDeviceId === 'string' &&
+      decoded.linkedDeviceId.trim().length >= 6;
     const isVerified =
       decoded.email_verified === true ||
-      decoded.firebase?.sign_in_provider === 'phone';
+      decoded.firebase?.sign_in_provider === 'phone' ||
+      isVerifiedLinkedCustomToken;
     if (!isVerified) {
       res.status(403).json({
         code: 'email_unverified',
@@ -3203,6 +3209,60 @@ async function startServer(): Promise<void> {
     }
   );
 
+  app.get(
+    '/api/social-video/resolve',
+    requireFirebaseAuth,
+    musicApiLimiter,
+    async (req: AuthenticatedRequest, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+      if (!rawUrl || rawUrl.length > 500) {
+        res.status(400).json({
+          ok: false,
+          code: 'invalid_url',
+          message:
+            'Please paste a valid YouTube (Video/Shorts), Facebook (Video/Reel), or TikTok Video link.',
+        });
+        return;
+      }
+
+      try {
+        const result = await resolveUniversalMediaEmbed(rawUrl);
+        if (!result.ok) {
+          res.status(400).json({
+            ok: false,
+            code: result.code,
+            message: result.message,
+          });
+          return;
+        }
+        if (
+          result.platform !== 'youtube' &&
+          result.platform !== 'facebook' &&
+          result.platform !== 'tiktok'
+        ) {
+          res.status(400).json({
+            ok: false,
+            code: 'unsupported_platform',
+            message:
+              'Only YouTube (Video/Shorts), Facebook Videos/Reels, and TikTok Videos are supported in WAQAS Social Video Player.',
+          });
+          return;
+        }
+        res.status(200).json(result);
+      } catch (err: unknown) {
+        const message =
+          err instanceof Error ? err.message : 'Unable to verify this social video link right now.';
+        console.warn('[WAQAS SOCIAL VIDEO] Resolve error:', message);
+        res.status(502).json({
+          ok: false,
+          code: 'social_video_resolve_error',
+          message,
+        });
+      }
+    }
+  );
+
   // ---------------------------------------------------------------------------
   // ALL VIDEO DOWNLOADER (Separate Page — Zero Server / Firebase Storage)
   // Authenticated, rate-limited, SSRF-protected, magic-byte-verified streaming.
@@ -3920,6 +3980,7 @@ async function startServer(): Promise<void> {
         try {
           customToken = await adminAuth.createCustomToken(uid, {
             linkedDeviceId: cleanDeviceId,
+            linkedDeviceVerified: true,
           });
           customTokenMode = 'custom_token';
           customTokenUnavailableReason = undefined;
@@ -4962,9 +5023,15 @@ async function startServer(): Promise<void> {
       if (data.type === 'auth' && typeof data.token === 'string') {
         try {
           const decoded = await adminAuth.verifyIdToken(data.token);
+          const isVerifiedLinkedCustomToken =
+            decoded.firebase?.sign_in_provider === 'custom' &&
+            decoded.linkedDeviceVerified === true &&
+            typeof decoded.linkedDeviceId === 'string' &&
+            decoded.linkedDeviceId.trim().length >= 6;
           const isVerified =
             decoded.email_verified === true ||
-            decoded.firebase?.sign_in_provider === 'phone';
+            decoded.firebase?.sign_in_provider === 'phone' ||
+            isVerifiedLinkedCustomToken;
           if (!isVerified) {
             try {
               ws.send(

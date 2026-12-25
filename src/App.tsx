@@ -5,6 +5,7 @@ import {
   Archive,
   ArrowLeft,
   BadgeCheck,
+  Clapperboard,
   Download,
   Film,
   Headphones,
@@ -15,10 +16,8 @@ import {
   Megaphone,
   MessageCircle,
   MessageSquare,
-  Music,
   Phone,
   Pin,
-  PlaySquare,
   Plus,
   Radio,
   Search,
@@ -60,10 +59,8 @@ import { VideoPlayerPage } from './components/VideoPlayerPage';
 import { WaqasSharePanel } from './components/WaqasSharePanel';
 import { WhatsAppExternalThread } from './components/WhatsAppExternalThread';
 import { WaqasAiThread } from './components/WaqasAiThread';
-import { YouTubePlaybackProvider } from './components/YouTubePlaybackContext';
-import { YouTubePlaybackPage } from './components/YouTubePlaybackPage';
-import { MusicPlayerProvider } from './components/MusicPlayerContext';
-import { WaqasMusicPlayerPage } from './components/WaqasMusicPlayerPage';
+import { SocialVideoPlayerProvider } from './components/SocialVideoPlayerContext';
+import { SocialVideoPlayerPage } from './components/SocialVideoPlayerPage';
 import { subscribeAiConversations } from './lib/waqasAiService';
 import {
   AiConversation,
@@ -113,6 +110,7 @@ import {
   formatAppError,
   isConnectivityOrOfflineError,
   isUserIdentityVerified,
+  resolveVerifiedUserSession,
   withTimeout,
 } from './lib/firebase';
 import {
@@ -185,9 +183,12 @@ function formatInboxTime(ts: unknown): string {
 
 export default function App() {
   const [authReady, setAuthReady] = useState(false);
+  const [authVerified, setAuthVerified] = useState(false);
   const [localBootReady, setLocalBootReady] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [cachedVerifiedUid, setCachedVerifiedUid] = useState<string | null>(null);
+  const cachedVerifiedUidRef = useRef<string | null>(null);
+  cachedVerifiedUidRef.current = cachedVerifiedUid;
   const [myProfile, setMyProfile] = useState<UserProfile | null>(() => {
     const uid = getLastSignedInUidHint();
     if (!uid) return null;
@@ -427,14 +428,34 @@ export default function App() {
         return;
       }
 
-      setSyncStatusPatch({ mode: 'syncing', isOnline: true, lastError: '' });
+        setSyncStatusPatch({ mode: 'syncing', isOnline: true, lastError: '' });
       try {
-        await ensureFreshVerifiedToken(user, 3500);
-        const [prof, priv] = await withTimeout(
-          Promise.all([getMyProfile(user.uid), getMyPrivateInfo(user.uid)]),
-          6500,
-          'Cloud profile sync timed out.'
-        );
+        await ensureFreshVerifiedToken(user, 4000);
+        let prof: UserProfile | null = null;
+        let priv: UserPrivateInfo | null = null;
+        try {
+          [prof, priv] = await withTimeout(
+            Promise.all([getMyProfile(user.uid), getMyPrivateInfo(user.uid)]),
+            6500,
+            'Cloud profile sync timed out.'
+          );
+        } catch (firstErr) {
+          const code =
+            typeof firstErr === 'object' && firstErr !== null && 'code' in firstErr
+              ? String((firstErr as { code?: unknown }).code || '').toLowerCase()
+              : '';
+          const msg = (firstErr instanceof Error ? firstErr.message : String(firstErr)).toLowerCase();
+          const isPermDenied =
+            code === 'permission-denied' || msg.includes('missing or insufficient permissions');
+          if (!isPermDenied) throw firstErr;
+          // Token claims may lag briefly right after custom-token or email-verified sign-in; refresh once before failing
+          await withTimeout(user.getIdToken(true), 4500, 'Token refresh timed out.').catch(() => {});
+          [prof, priv] = await withTimeout(
+            Promise.all([getMyProfile(user.uid), getMyPrivateInfo(user.uid)]),
+            6500,
+            'Cloud profile sync timed out.'
+          );
+        }
         setMyProfile(prof);
         setPrivateInfo(priv);
         setLastSignedInUidHint(user.uid, true);
@@ -508,6 +529,7 @@ export default function App() {
     }
     await presenceService.stop(true).catch(() => {});
     clearCachedSessionOnSignOut(currentUid);
+    setAuthVerified(false);
     setCachedVerifiedUid(null);
     setMyProfile(null);
     setPrivateInfo(null);
@@ -555,35 +577,59 @@ export default function App() {
 
   // Phase 2: Firebase Auth + online sync listener (runs independently of local render)
   useEffect(() => {
+    let active = true;
+    // Give slower mobile WebViews/IndexedDB persistence enough time to restore Auth before showing Login
     const authFallbackTimer = window.setTimeout(() => {
-      setAuthReady(true);
-    }, 1200);
+      if (active) setAuthReady(true);
+    }, 4500);
 
     const unsub = onAuthStateChanged(auth, async (user) => {
       window.clearTimeout(authFallbackTimer);
+      if (!active) return;
       setFirebaseUser(user);
-      setAuthReady(true);
-      if (user && isUserIdentityVerified(user)) {
-        setLastSignedInUidHint(user.uid, true);
-        setCachedVerifiedUid(user.uid);
-        presenceService.start(user.uid);
-        presenceService.notifyAuthReady();
-        const localProf = await hydrateLocalAccount(user.uid);
-        await loadAccountDocs(user, { silent: Boolean(localProf) });
+
+      if (user) {
+        const verification = await resolveVerifiedUserSession(user, 4500);
+        if (!active) return;
+        const verified =
+          verification.verified ||
+          (verification.transientError && Boolean(cachedVerifiedUidRef.current === user.uid));
+        setAuthVerified(verified);
+        setAuthReady(true);
+
+        if (verified) {
+          setLastSignedInUidHint(user.uid, true);
+          setCachedVerifiedUid(user.uid);
+          presenceService.start(user.uid);
+          presenceService.notifyAuthReady();
+          const localProf = await hydrateLocalAccount(user.uid);
+          if (!active) return;
+          await loadAccountDocs(user, { silent: Boolean(localProf) });
+        } else if (!verification.transientError) {
+          // User is signed in with Firebase Auth but genuinely unverified (e.g. pending email link)
+          stopOfflineSyncEngine();
+          await presenceService.stop(false).catch(() => {});
+        }
       } else {
-        stopOfflineSyncEngine();
-        clearCachedSessionOnSignOut(getLastSignedInUidHint());
-        setCachedVerifiedUid(null);
-        setMyProfile(null);
-        setPrivateInfo(null);
-        setPinUnlocked(false);
-        setLockedDrawerUnlocked(false);
-        setViewingLockedDrawer(false);
-        setProfileLoadError('');
-        await presenceService.stop(false).catch(() => {});
+        setAuthVerified(false);
+        setAuthReady(true);
+        // Only clear cached session if Firebase Auth truly has no current user
+        if (!auth.currentUser) {
+          stopOfflineSyncEngine();
+          clearCachedSessionOnSignOut(getLastSignedInUidHint());
+          setCachedVerifiedUid(null);
+          setMyProfile(null);
+          setPrivateInfo(null);
+          setPinUnlocked(false);
+          setLockedDrawerUnlocked(false);
+          setViewingLockedDrawer(false);
+          setProfileLoadError('');
+          await presenceService.stop(false).catch(() => {});
+        }
       }
     });
     return () => {
+      active = false;
       window.clearTimeout(authFallbackTimer);
       unsub();
     };
@@ -844,7 +890,9 @@ export default function App() {
       wasRegisteredOnThisDevice = true;
     });
 
-    const unsubDevices = subscribeLinkedDevices(myProfile.uid, (devices) => {
+    const unsubDevices = subscribeLinkedDevices(myProfile.uid, (devices, meta) => {
+      // Never revoke/sign out based on a stale local IndexedDB cache snapshot
+      if (meta?.fromCache) return;
       const mine = devices.find((d) => d.deviceId === deviceMeta.deviceId);
       if (mine?.status === 'revoked' || (wasRegisteredOnThisDevice && !mine)) {
         handleSafeSignOutRef.current().catch(() => {});
@@ -1072,7 +1120,9 @@ export default function App() {
     if (!auth.currentUser) return;
     await auth.currentUser.reload();
     await ensureFreshVerifiedToken(auth.currentUser);
-    if (isUserIdentityVerified(auth.currentUser)) {
+    const verification = await resolveVerifiedUserSession(auth.currentUser);
+    if (verification.verified) {
+      setAuthVerified(true);
       await loadAccountDocs(auth.currentUser);
     } else {
       throw new Error('Your email is not verified yet. Please click the verification link in your email first.');
@@ -1419,7 +1469,10 @@ export default function App() {
     );
   }
 
-  const isVerified = isUserIdentityVerified(firebaseUser) || Boolean(cachedVerifiedUid && myProfile);
+  const isVerified =
+    authVerified ||
+    isUserIdentityVerified(firebaseUser) ||
+    Boolean(cachedVerifiedUid && myProfile);
 
   if ((!firebaseUser && !cachedVerifiedUid) || !isVerified) {
     return (
@@ -1517,11 +1570,10 @@ export default function App() {
     { id: 'calls', label: t(language, 'calls'), icon: <Phone className="w-5 h-5" /> },
     { id: 'contacts', label: t(language, 'contacts'), icon: <Users className="w-5 h-5" /> },
     { id: 'videos', label: t(language, 'videoPlayerNav'), icon: <Film className="w-5 h-5" /> },
-    { id: 'youtube', label: t(language, 'youtubePlaybackNav'), icon: <PlaySquare className="w-5 h-5" /> },
+    { id: 'socialVideo', label: t(language, 'socialVideoNav'), icon: <Clapperboard className="w-5 h-5" /> },
     { id: 'downloader', label: t(language, 'videoDownloaderNav'), icon: <Download className="w-5 h-5" /> },
     { id: 'photos', label: t(language, 'photoGalleryNav'), icon: <ImageIcon className="w-5 h-5" /> },
     { id: 'audio', label: t(language, 'audioPlayerNav'), icon: <Headphones className="w-5 h-5" /> },
-    { id: 'music', label: t(language, 'musicPlayerNav'), icon: <Music className="w-5 h-5" /> },
     { id: 'settings', label: t(language, 'settings'), icon: <Settings className="w-5 h-5" /> },
   ];
 
@@ -1540,16 +1592,11 @@ export default function App() {
 
   return (
     <ErrorBoundary>
-      <YouTubePlaybackProvider
+      <SocialVideoPlayerProvider
         uid={myProfile.uid}
         language={language}
         activeTab={activeTab}
-        onNavigateToYouTube={() => setActiveTab('youtube')}
-      >
-      <MusicPlayerProvider
-        language={language}
-        activeTab={activeTab}
-        onNavigateToMusic={() => setActiveTab('music')}
+        onNavigateToSocialVideo={() => setActiveTab('socialVideo')}
       >
       <div className="h-[100dvh] w-full overflow-hidden bg-white dark:bg-[#0B141A] text-slate-900 dark:text-slate-100 flex flex-col md:flex-row">
         {privateInfo?.pinHash && !pinUnlocked && (
@@ -2245,8 +2292,8 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'youtube' && (
-            <YouTubePlaybackPage language={language} />
+          {activeTab === 'socialVideo' && (
+            <SocialVideoPlayerPage language={language} />
           )}
 
           {activeTab === 'downloader' && (
@@ -2268,8 +2315,6 @@ export default function App() {
               onOpenNearbyShare={() => setActiveTab('nearby')}
             />
           )}
-
-          {activeTab === 'music' && <WaqasMusicPlayerPage language={language} />}
 
           {activeTab === 'settings' && (
             <SettingsPanel
@@ -2541,8 +2586,7 @@ export default function App() {
           }}
         />
       </div>
-      </MusicPlayerProvider>
-      </YouTubePlaybackProvider>
+      </SocialVideoPlayerProvider>
     </ErrorBoundary>
   );
 }

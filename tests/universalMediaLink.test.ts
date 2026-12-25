@@ -273,4 +273,44 @@ describe('universalEmbedService', () => {
       assert.ok(res.embedUrl?.includes(encodeURIComponent('https://www.facebook.com/share/v/1ShareLink/')));
     }
   });
+
+  it('detects Facebook copyright/ownership embed block with HTML-encoded apostrophe', async () => {
+    const mockCopyrightBlock: typeof fetch = async () =>
+      new Response(
+        '<div>Unavailable: This video can&#039;t be embedded because it may contain content owned by someone else.</div>',
+        { status: 200 }
+      );
+    const res = await resolveUniversalMediaEmbed(
+      'https://www.facebook.com/reel/123456789012345/',
+      mockCopyrightBlock
+    );
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.embedStatus, 'unavailable');
+      assert.ok(res.statusMessage?.toLowerCase().includes('owned by someone else'));
+    }
+  });
+
+  it('detects Facebook copyright/ownership block on unresolved /share/r/ link via plugins/video.php', async () => {
+    const mockShareBlock: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.includes('plugins/video.php')) {
+        return new Response(
+          "<div>This video can't be embedded because it may contain content owned by someone else.</div>",
+          { status: 200 }
+        );
+      }
+      return new Response('<html><body>no meta tags</body></html>', { status: 200 });
+    };
+    const res = await resolveUniversalMediaEmbed(
+      'https://www.facebook.com/share/r/1CopyrightReel/',
+      mockShareBlock
+    );
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.embedStatus, 'unavailable');
+      assert.equal(res.embedUrl, undefined);
+      assert.ok(res.statusMessage?.toLowerCase().includes('owned by someone else'));
+    }
+  });
 });

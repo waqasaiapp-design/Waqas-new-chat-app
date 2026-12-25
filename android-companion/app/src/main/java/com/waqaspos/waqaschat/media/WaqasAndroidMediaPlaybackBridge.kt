@@ -290,6 +290,9 @@ class WaqasAndroidMediaPlaybackBridge(
             com.waqaspos.waqaschat.MainActivity.embeddedVideoAspectW = aspectW
             com.waqaspos.waqaschat.MainActivity.embeddedVideoAspectH = aspectH
         }
+        activity.runOnUiThread {
+            (activity as? com.waqaspos.waqaschat.MainActivity)?.refreshPipParams()
+        }
         return true
     }
 

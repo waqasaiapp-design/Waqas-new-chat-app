@@ -40,7 +40,9 @@ import java.io.InputStream
 class BackgroundAwareWebView(context: Context) : WebView(context) {
     override fun onWindowVisibilityChanged(visibility: Int) {
         if (visibility != View.VISIBLE &&
-            (WaqasYouTubeBackgroundService.isBackgroundSessionActive || MainActivity.isCurrentlyInPip)
+            (WaqasYouTubeBackgroundService.isBackgroundSessionActive ||
+                MainActivity.isCurrentlyInPip ||
+                MainActivity.isEmbeddedVideoPipActive)
         ) {
             super.onWindowVisibilityChanged(View.VISIBLE)
         } else {
@@ -50,7 +52,9 @@ class BackgroundAwareWebView(context: Context) : WebView(context) {
 
     override fun onVisibilityChanged(changedView: View, visibility: Int) {
         if (visibility != View.VISIBLE &&
-            (WaqasYouTubeBackgroundService.isBackgroundSessionActive || MainActivity.isCurrentlyInPip)
+            (WaqasYouTubeBackgroundService.isBackgroundSessionActive ||
+                MainActivity.isCurrentlyInPip ||
+                MainActivity.isEmbeddedVideoPipActive)
         ) {
             super.onVisibilityChanged(changedView, View.VISIBLE)
         } else {
@@ -195,7 +199,7 @@ class MainActivity : AppCompatActivity() {
             override fun handleOnBackPressed() {
                 if (webView.canGoBack()) {
                     webView.goBack()
-                } else if (WaqasYouTubeBackgroundService.isBackgroundSessionActive) {
+                } else if (WaqasYouTubeBackgroundService.isBackgroundSessionActive || isEmbeddedVideoPipActive) {
                     // Move app to background instead of destroying the playing WebView
                     moveTaskToBack(true)
                 } else {
@@ -270,10 +274,36 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    fun refreshPipParams() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val isYouTubePlaying =
+            WaqasYouTubeBackgroundService.isBackgroundSessionActive &&
+                WaqasYouTubeBackgroundService.currentModeSnapshot == WaqasYouTubeBackgroundService.MODE_YOUTUBE_IFRAME &&
+                WaqasYouTubeBackgroundService.isPlaybackCurrentlyPlaying
+        val shouldAutoPip = isYouTubePlaying || isEmbeddedVideoPipActive
+        try {
+            val aspect = if (isEmbeddedVideoPipActive && !isYouTubePlaying) {
+                val w = embeddedVideoAspectW.coerceAtLeast(1)
+                val h = embeddedVideoAspectH.coerceAtLeast(1)
+                Rational(w, h)
+            } else {
+                Rational(16, 9)
+            }
+            val builder = PictureInPictureParams.Builder().setAspectRatio(aspect)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                builder.setAutoEnterEnabled(shouldAutoPip)
+            }
+            setPictureInPictureParams(builder.build())
+        } catch (_: Exception) {
+            // Keep running safely if device does not support PiP parameter updates
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         backgroundMediaBridge.attachListeners()
         keepWebViewAlive()
+        refreshPipParams()
         dispatchNativeServiceSnapshot()
     }
 
@@ -283,7 +313,7 @@ class MainActivity : AppCompatActivity() {
             WaqasYouTubeBackgroundService.isBackgroundSessionActive &&
                 WaqasYouTubeBackgroundService.currentModeSnapshot == WaqasYouTubeBackgroundService.MODE_YOUTUBE_IFRAME
         val inPip = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) isInPictureInPictureMode else false
-        if (isYouTubeCompanionActive || inPip || isCurrentlyInPip) {
+        if (isYouTubeCompanionActive || inPip || isCurrentlyInPip || isEmbeddedVideoPipActive) {
             // Keep WebView active during Android PiP or official companion session.
             keepWebViewAlive()
         } else {
@@ -297,7 +327,7 @@ class MainActivity : AppCompatActivity() {
             WaqasYouTubeBackgroundService.isBackgroundSessionActive &&
                 WaqasYouTubeBackgroundService.currentModeSnapshot == WaqasYouTubeBackgroundService.MODE_YOUTUBE_IFRAME
         val inPip = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) isInPictureInPictureMode else false
-        if (isYouTubeCompanionActive || inPip || isCurrentlyInPip) {
+        if (isYouTubeCompanionActive || inPip || isCurrentlyInPip || isEmbeddedVideoPipActive) {
             keepWebViewAlive()
         }
     }
@@ -317,10 +347,11 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     Rational(16, 9)
                 }
-                val params = PictureInPictureParams.Builder()
-                    .setAspectRatio(aspect)
-                    .build()
-                enterPictureInPictureMode(params)
+                val builder = PictureInPictureParams.Builder().setAspectRatio(aspect)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    builder.setAutoEnterEnabled(true)
+                }
+                enterPictureInPictureMode(builder.build())
             } catch (_: Exception) {
                 // Keep foreground media service active if PiP is unavailable
             }
@@ -333,7 +364,10 @@ class MainActivity : AppCompatActivity() {
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         isCurrentlyInPip = isInPictureInPictureMode
-        if (isInPictureInPictureMode || WaqasYouTubeBackgroundService.isBackgroundSessionActive) {
+        if (isInPictureInPictureMode ||
+            WaqasYouTubeBackgroundService.isBackgroundSessionActive ||
+            isEmbeddedVideoPipActive
+        ) {
             keepWebViewAlive()
         }
         webView.post {

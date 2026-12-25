@@ -24,6 +24,7 @@ import {
   setLocalDeviceId,
 } from '../lib/deviceService';
 import { auth } from '../lib/firebase';
+import { setLastSignedInUidHint } from '../lib/offlineStore';
 import { Language } from '../types/chat';
 import { QrMatrixSvg } from './QrMatrixSvg';
 
@@ -212,16 +213,24 @@ export const LinkExistingAccountModal: React.FC<LinkExistingAccountModalProps> =
           setApprovalInfo(res);
           if (res.customToken) {
             try {
-              await signInWithCustomToken(auth, res.customToken);
+              const cred = await signInWithCustomToken(auth, res.customToken);
+              await cred.user.getIdToken(true).catch(() => {});
+              setLastSignedInUidHint(cred.user.uid, true);
               onClose();
               return;
             } catch (err) {
               setCustomTokenSignInFailed(true);
+              const errCode =
+                typeof err === 'object' && err !== null && 'code' in err
+                  ? String((err as { code?: unknown }).code || '')
+                  : '';
+              const detail =
+                err instanceof Error ? `${err.message}${errCode ? ` [${errCode}]` : ''}` : errCode;
               setErrorMsg(
-                err instanceof Error
+                detail
                   ? isUr
-                    ? `خودکار سائن ان ناکام ہوا: ${err.message}`
-                    : `Automatic sign-in failed: ${err.message}`
+                    ? `خودکار سائن ان ناکام ہوا: ${detail}`
+                    : `Automatic sign-in failed: ${detail}`
                   : isUr
                     ? 'خودکار سائن ان ناکام ہوا۔'
                     : 'Automatic sign-in failed.'

@@ -2913,7 +2913,7 @@ export async function registerApprovedLinkedDevice(
 
 export function subscribeLinkedDevices(
   uid: string,
-  cb: (devices: LinkedDeviceRecord[]) => void
+  cb: (devices: LinkedDeviceRecord[], meta?: { fromCache: boolean }) => void
 ): () => void {
   const path = `users/${uid}/linkedDevices`;
   const q = query(collection(db, 'users', uid, 'linkedDevices'), limit(20));
@@ -2932,7 +2932,7 @@ export function subscribeLinkedDevices(
             : 0;
         return tb - ta;
       });
-      cb(list);
+      cb(list, { fromCache: snap.metadata.fromCache });
     },
     (err) => handleSnapshotError(err, OperationType.LIST, path)
   );

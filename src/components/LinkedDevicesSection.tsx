@@ -42,7 +42,7 @@ import {
   revokeOtherDevicesOnServer,
   verifyWithDeviceBiometrics,
 } from '../lib/deviceService';
-import { auth, formatAppError, isUserIdentityVerified } from '../lib/firebase';
+import { auth, formatAppError, resolveVerifiedUserSession } from '../lib/firebase';
 import { Language, LinkedDeviceRecord, UserPrivateInfo, UserProfile } from '../types/chat';
 
 interface LinkedDevicesSectionProps {
@@ -244,7 +244,8 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
         );
       }
       await user.getIdToken(true);
-      if (!isUserIdentityVerified(user)) {
+      const verification = await resolveVerifiedUserSession(user);
+      if (!verification.verified) {
         throw new Error(
           isUr
             ? 'اکاؤنٹ کی ای میل یا فون تصدیق ضروری ہے۔'

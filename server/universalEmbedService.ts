@@ -426,6 +426,151 @@ async function checkTikTokEmbed(
   };
 }
 
+async function inspectFacebookPluginAvailability(
+  active: ParsedUniversalMediaLink,
+  originalUrl: string,
+  embedUrl: string,
+  fetchImpl: typeof fetch,
+  isShareFallback: boolean
+): Promise<ResolvedUniversalEmbed> {
+  // Check official Facebook video plugin availability markers only (no stream extraction!).
+  try {
+    const res = await fetchWithTimeout(embedUrl, fetchImpl, DESKTOP_UA);
+    if (res.status === 404 || res.status === 403) {
+      return {
+        ok: true,
+        platform: 'facebook',
+        kind: active.kind,
+        aspectRatio: active.aspectRatio,
+        originalUrl,
+        canonicalUrl: active.canonicalUrl,
+        mediaId: active.mediaId,
+        embedStatus: 'unavailable',
+        statusMessage:
+          'This Facebook video or Reel is private, deleted, or requires permission to view.',
+      };
+    }
+
+    if (res.ok) {
+      const rawHtml = await res.text();
+      // Normalize HTML-encoded & curly apostrophes so messages like "can&#039;t be embedded" match reliably
+      const html = rawHtml
+        .replace(/&#0*39;|&#x0*27;|&apos;/gi, "'")
+        .replace(/\u2019|\u2018/g, "'")
+        .replace(/&quot;/gi, '"');
+
+      const hasPlayableManifest =
+        /dash_manifest|playable_url|browser_native_sd_url|browser_native_hd_url/i.test(html);
+      const hasOwnershipRestriction =
+        /contain(?:s)?\s+content\s+owned\s+by\s+someone\s+else|owned\s+by\s+someone\s+else/i.test(
+          html
+        );
+      const hasExplicitUnavailable =
+        /may no longer exist|do not have permission to view|permission to view this content/i.test(
+          html
+        );
+      const hasEmbedDisabled =
+        hasOwnershipRestriction ||
+        /embedding\s+(?:has been |is )?disabled|can(?:'t|not)\s+be\s+embedded|only\s+be\s+viewed\s+on\s+facebook/i.test(
+          html
+        );
+
+      if (hasOwnershipRestriction && !hasPlayableManifest) {
+        return {
+          ok: true,
+          platform: 'facebook',
+          kind: active.kind,
+          aspectRatio: active.aspectRatio,
+          originalUrl,
+          canonicalUrl: active.canonicalUrl,
+          mediaId: active.mediaId,
+          embedStatus: 'unavailable',
+          statusMessage:
+            "Facebook blocked embedding because this video/Reel may contain content owned by someone else (e.g. copyrighted music or media). Tap Open Original Video to watch it directly on Facebook.",
+        };
+      }
+
+      if (hasEmbedDisabled && !hasPlayableManifest) {
+        return {
+          ok: true,
+          platform: 'facebook',
+          kind: active.kind,
+          aspectRatio: active.aspectRatio,
+          originalUrl,
+          canonicalUrl: active.canonicalUrl,
+          mediaId: active.mediaId,
+          embedStatus: 'unavailable',
+          statusMessage:
+            'The creator or Facebook disabled embedding for this video/Reel. Tap Open Original Video to watch it on Facebook.',
+        };
+      }
+
+      if (hasExplicitUnavailable && !hasPlayableManifest) {
+        return {
+          ok: true,
+          platform: 'facebook',
+          kind: active.kind,
+          aspectRatio: active.aspectRatio,
+          originalUrl,
+          canonicalUrl: active.canonicalUrl,
+          mediaId: active.mediaId,
+          embedStatus: 'unavailable',
+          statusMessage:
+            'Facebook says this video or Reel is unavailable, private, deleted, or requires login permission. Tap Open Original Video to check on Facebook.',
+        };
+      }
+
+      if (isShareFallback) {
+        return {
+          ok: true,
+          platform: 'facebook',
+          kind: active.kind,
+          aspectRatio: active.aspectRatio,
+          originalUrl,
+          canonicalUrl: active.canonicalUrl,
+          embedUrl,
+          embedStatus: hasPlayableManifest ? 'ok' : 'unverified',
+          statusMessage: hasPlayableManifest
+            ? undefined
+            : 'Loaded official Facebook embed directly for this share link. If it stays blank or asks for login, paste the full video/Reel URL or tap Open Original Video.',
+        };
+      }
+
+      return {
+        ok: true,
+        platform: 'facebook',
+        kind: active.kind,
+        aspectRatio: active.aspectRatio,
+        originalUrl,
+        canonicalUrl: active.canonicalUrl,
+        mediaId: active.mediaId,
+        embedUrl,
+        embedStatus: hasPlayableManifest ? 'ok' : 'unverified',
+        statusMessage: hasPlayableManifest
+          ? undefined
+          : 'Loaded official Facebook player. If Facebook asks you to log in or restricts this Reel, tap Open Original Video.',
+      };
+    }
+  } catch {
+    // Fall back to unverified official plugin
+  }
+
+  return {
+    ok: true,
+    platform: 'facebook',
+    kind: active.kind,
+    aspectRatio: active.aspectRatio,
+    originalUrl,
+    canonicalUrl: active.canonicalUrl,
+    mediaId: active.mediaId,
+    embedUrl,
+    embedStatus: 'unverified',
+    statusMessage: isShareFallback
+      ? 'Loaded official Facebook embed directly for this share link. If it stays blank or asks for login, paste the full video/Reel URL or tap Open Original Video.'
+      : 'Loaded official Facebook player. If it fails to play, use Open Original Video below.',
+  };
+}
+
 async function checkFacebookEmbed(
   initialParsed: ParsedUniversalMediaLink,
   fetchImpl: typeof fetch
@@ -475,9 +620,8 @@ async function checkFacebookEmbed(
   }
 
   // If a shortened Facebook share link (/share/r/, /share/v/, fb.watch) still could not be
-  // resolved from the server datacenter IP, load Facebook's official plugins/video.php player
-  // directly in the user's browser so their own connection/session can play public videos.
-  // Only block the iframe if Facebook explicitly redirected to a login wall.
+  // resolved from the server datacenter IP, check Facebook's official plugins/video.php response
+  // before embedding so explicit copyright/privacy refusals show a clean Open Original card.
   if (active.needsRedirectResolution && !active.mediaId) {
     if (hitLoginWall) {
       return {
@@ -494,114 +638,23 @@ async function checkFacebookEmbed(
     }
 
     const fallbackEmbedUrl = buildFacebookEmbedUrl(active.canonicalUrl, active.kind);
-    return {
-      ok: true,
-      platform: 'facebook',
-      kind: active.kind,
-      aspectRatio: active.aspectRatio,
-      originalUrl: initialParsed.originalUrl,
-      canonicalUrl: active.canonicalUrl,
-      embedUrl: fallbackEmbedUrl,
-      embedStatus: 'unverified',
-      statusMessage:
-        'Loaded official Facebook embed directly for this share link. If it stays blank or asks for login, paste the full video/Reel URL or tap Open Original Video.',
-    };
+    return inspectFacebookPluginAvailability(
+      active,
+      initialParsed.originalUrl,
+      fallbackEmbedUrl,
+      fetchImpl,
+      true
+    );
   }
 
   const embedUrl = buildFacebookEmbedUrl(active.canonicalUrl, active.kind);
-
-  // Check official Facebook video plugin availability markers only (no stream extraction!).
-  try {
-    const res = await fetchWithTimeout(embedUrl, fetchImpl, DESKTOP_UA);
-    if (res.status === 404 || res.status === 403) {
-      return {
-        ok: true,
-        platform: 'facebook',
-        kind: active.kind,
-        aspectRatio: active.aspectRatio,
-        originalUrl: initialParsed.originalUrl,
-        canonicalUrl: active.canonicalUrl,
-        mediaId: active.mediaId,
-        embedStatus: 'unavailable',
-        statusMessage: 'This Facebook video or Reel is private, deleted, or requires permission to view.',
-      };
-    }
-
-    if (res.ok) {
-      const html = await res.text();
-      const hasPlayableManifest =
-        /dash_manifest|playable_url|browser_native_sd_url|browser_native_hd_url/i.test(html);
-      const hasExplicitUnavailable =
-        /may no longer exist|do not have permission to view|permission to view this content/i.test(
-          html
-        );
-      const hasEmbedDisabled =
-        /embedding (?:has been |is )?disabled|cannot be embedded|only be viewed on facebook/i.test(
-          html
-        );
-
-      if (hasEmbedDisabled && !hasPlayableManifest) {
-        return {
-          ok: true,
-          platform: 'facebook',
-          kind: active.kind,
-          aspectRatio: active.aspectRatio,
-          originalUrl: initialParsed.originalUrl,
-          canonicalUrl: active.canonicalUrl,
-          mediaId: active.mediaId,
-          embedStatus: 'unavailable',
-          statusMessage:
-            'The creator or Facebook disabled embedding for this video/Reel. Tap Open Original Video to watch it on Facebook.',
-        };
-      }
-
-      if (hasExplicitUnavailable && !hasPlayableManifest) {
-        return {
-          ok: true,
-          platform: 'facebook',
-          kind: active.kind,
-          aspectRatio: active.aspectRatio,
-          originalUrl: initialParsed.originalUrl,
-          canonicalUrl: active.canonicalUrl,
-          mediaId: active.mediaId,
-          embedStatus: 'unavailable',
-          statusMessage:
-            'Facebook says this video or Reel is unavailable, private, deleted, or requires login permission. Tap Open Original Video to check on Facebook.',
-        };
-      }
-
-      return {
-        ok: true,
-        platform: 'facebook',
-        kind: active.kind,
-        aspectRatio: active.aspectRatio,
-        originalUrl: initialParsed.originalUrl,
-        canonicalUrl: active.canonicalUrl,
-        mediaId: active.mediaId,
-        embedUrl,
-        embedStatus: hasPlayableManifest ? 'ok' : 'unverified',
-        statusMessage: hasPlayableManifest
-          ? undefined
-          : 'Loaded official Facebook player. If Facebook asks you to log in or restricts this Reel, tap Open Original Video.',
-      };
-    }
-  } catch {
-    // Fall back to unverified official plugin
-  }
-
-  return {
-    ok: true,
-    platform: 'facebook',
-    kind: active.kind,
-    aspectRatio: active.aspectRatio,
-    originalUrl: initialParsed.originalUrl,
-    canonicalUrl: active.canonicalUrl,
-    mediaId: active.mediaId,
+  return inspectFacebookPluginAvailability(
+    active,
+    initialParsed.originalUrl,
     embedUrl,
-    embedStatus: 'unverified',
-    statusMessage:
-      'Loaded official Facebook player. If it fails to play, use Open Original Video below.',
-  };
+    fetchImpl,
+    false
+  );
 }
 
 export async function resolveUniversalMediaEmbed(

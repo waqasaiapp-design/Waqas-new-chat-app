@@ -15,7 +15,13 @@ service cloud.firestore {
     function isVerifiedUser() {
       return isSignedIn() && (
         request.auth.token.email_verified == true ||
-        request.auth.token.firebase.sign_in_provider == 'phone'
+        request.auth.token.firebase.sign_in_provider == 'phone' ||
+        (
+          request.auth.token.firebase.sign_in_provider == 'custom' &&
+          request.auth.token.linkedDeviceVerified == true &&
+          request.auth.token.linkedDeviceId is string &&
+          request.auth.token.linkedDeviceId.size() >= 6
+        )
       );
     }
 
