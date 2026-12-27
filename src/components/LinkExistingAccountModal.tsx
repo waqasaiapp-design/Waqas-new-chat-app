@@ -24,7 +24,8 @@ import {
   QrPairingStatusResponse,
   setLocalDeviceId,
 } from '../lib/deviceService';
-import { auth, authPersistenceReady } from '../lib/firebase';
+import { formatAuthErrorMessage, getAuthErrorCode } from '../lib/authResilience';
+import { auth, runAuthOperation } from '../lib/firebase';
 import { setLastSignedInUidHint } from '../lib/offlineStore';
 import { Language } from '../types/chat';
 import { QrMatrixSvg } from './QrMatrixSvg';
@@ -218,20 +219,30 @@ export const LinkExistingAccountModal: React.FC<LinkExistingAccountModalProps> =
               if (exchanged.deviceId) {
                 setLocalDeviceId(exchanged.deviceId);
               }
-              await authPersistenceReady;
-              const cred = await signInWithCustomToken(auth, exchanged.customToken);
+              const cred = await runAuthOperation(
+                () => signInWithCustomToken(auth, exchanged.customToken),
+                {
+                  timeoutMs: 18_000,
+                  maxRetries: 2,
+                  retryOnNetworkFailure: true,
+                  timeoutMessage: isUr
+                    ? 'خودکار سائن ان میں وقت زیادہ لگ گیا۔ اپنا انٹرنیٹ چیک کریں اور دوبارہ کوشش کریں۔'
+                    : 'Automatic sign-in timed out. Check your connection and try again.',
+                }
+              );
               await cred.user.getIdToken(true).catch(() => {});
               setLastSignedInUidHint(cred.user.uid, true);
               onClose();
               return;
             } catch (err) {
               setCustomTokenSignInFailed(true);
-              const errCode =
-                typeof err === 'object' && err !== null && 'code' in err
-                  ? String((err as { code?: unknown }).code || '')
-                  : '';
-              const detail =
-                err instanceof Error ? `${err.message}${errCode ? ` [${errCode}]` : ''}` : errCode;
+              const errCode = getAuthErrorCode(err);
+              const friendly = formatAuthErrorMessage(err, {
+                language: isUr ? 'ur' : 'en',
+                host: typeof window !== 'undefined' ? window.location.hostname : 'this domain',
+                context: 'link',
+              });
+              const detail = errCode && !friendly.includes(errCode) ? `${friendly} [${errCode}]` : friendly;
               setErrorMsg(
                 detail
                   ? isUr

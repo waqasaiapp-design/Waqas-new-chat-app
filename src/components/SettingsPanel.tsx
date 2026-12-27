@@ -43,8 +43,9 @@ import {
   updatePrivatePreferences,
   updateUserProfile,
 } from '../lib/chatService';
+import { formatAuthErrorMessage } from '../lib/authResilience';
 import { hashAppPin } from '../lib/crypto';
-import { auth, formatAppError } from '../lib/firebase';
+import { activeFirebaseProjectId, auth, formatAppError, runAuthOperation } from '../lib/firebase';
 import { uploadProfilePhoto } from '../lib/mediaUpload';
 import {
   PushRegistrationStatus,
@@ -238,25 +239,60 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     }
     try {
       const cred = EmailAuthProvider.credential(user.email, currentPassword);
-      await reauthenticateWithCredential(user, cred);
-      await updatePassword(user, newPassword);
+      await runAuthOperation(
+        () => reauthenticateWithCredential(user, cred),
+        {
+          timeoutMs: 18_000,
+          maxRetries: 1,
+          retryOnNetworkFailure: true,
+        }
+      );
+      await runAuthOperation(
+        () => updatePassword(user, newPassword),
+        {
+          timeoutMs: 18_000,
+          maxRetries: 1,
+          retryOnNetworkFailure: false,
+        }
+      );
       setCurrentPassword('');
       setNewPassword('');
       setConfirmNewPassword('');
       notify('WAQAS CHAT password changed securely.');
     } catch (err) {
-      fail(err);
+      fail(
+        formatAuthErrorMessage(err, {
+          language: language === 'ur' ? 'ur' : 'en',
+          projectId: activeFirebaseProjectId,
+          host: typeof window !== 'undefined' ? window.location.hostname : 'this domain',
+          context: 'generic',
+        })
+      );
     }
   };
 
   const handleLinkGoogle = async () => {
-    if (!auth.currentUser) return;
+    const currentUser = auth.currentUser;
+    if (!currentUser) return;
     try {
       const provider = new GoogleAuthProvider();
-      await linkWithPopup(auth.currentUser, provider);
+      await runAuthOperation(
+        () => linkWithPopup(currentUser, provider),
+        {
+          timeoutMs: 45_000,
+          retryOnNetworkFailure: false,
+        }
+      );
       notify('Verified Google identity linked to this WAQAS CHAT account.');
     } catch (err) {
-      fail(err);
+      fail(
+        formatAuthErrorMessage(err, {
+          language: language === 'ur' ? 'ur' : 'en',
+          projectId: activeFirebaseProjectId,
+          host: typeof window !== 'undefined' ? window.location.hostname : 'this domain',
+          context: 'google',
+        })
+      );
     }
   };
 

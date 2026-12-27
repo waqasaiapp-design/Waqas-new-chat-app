@@ -4,7 +4,7 @@ import {
   UserPresenceSnapshot,
 } from '../types/chat';
 import { getOrCreateLocalDeviceId } from './deviceService';
-import { auth } from './firebase';
+import { auth, authPersistenceReady } from './firebase';
 
 export type WsEventHandler = (event: Record<string, unknown>) => void;
 export type PresenceListener = () => void;
@@ -133,27 +133,30 @@ class WaqasWsClient {
   private bindAuthWatcher(): void {
     if (this.authWatcherBound || typeof window === 'undefined') return;
     this.authWatcherBound = true;
-    onAuthStateChanged(auth, (user) => {
-      if (this.disposed || !this.activeUid) return;
-      if (user && user.uid === this.activeUid) {
-        this.authWaitAttempts = 0;
-        this.authFailureCount = 0;
-        this.lastServerAuthError = '';
-        if (this.authWaitTimer !== null) {
-          window.clearTimeout(this.authWaitTimer);
-          this.authWaitTimer = null;
-        }
-        if (
-          (!this.ws || this.ws.readyState >= WebSocket.CLOSING) &&
-          (typeof navigator === 'undefined' || navigator.onLine)
-        ) {
-          this.reconnectAttempts = 0;
-          if (this.connectionState !== 'connected') {
-            this.setConnectionState('connecting', '');
+    void authPersistenceReady.then(() => {
+      if (this.disposed) return;
+      onAuthStateChanged(auth, (user) => {
+        if (this.disposed || !this.activeUid) return;
+        if (user && user.uid === this.activeUid) {
+          this.authWaitAttempts = 0;
+          this.authFailureCount = 0;
+          this.lastServerAuthError = '';
+          if (this.authWaitTimer !== null) {
+            window.clearTimeout(this.authWaitTimer);
+            this.authWaitTimer = null;
           }
-          this.openSocket();
+          if (
+            (!this.ws || this.ws.readyState >= WebSocket.CLOSING) &&
+            (typeof navigator === 'undefined' || navigator.onLine)
+          ) {
+            this.reconnectAttempts = 0;
+            if (this.connectionState !== 'connected') {
+              this.setConnectionState('connecting', '');
+            }
+            this.openSocket();
+          }
         }
-      }
+      });
     });
   }
 

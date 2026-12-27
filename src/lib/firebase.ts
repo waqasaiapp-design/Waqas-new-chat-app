@@ -1,11 +1,21 @@
-import { initializeApp } from 'firebase/app';
+import { getApp, getApps, initializeApp } from 'firebase/app';
 import {
+  Auth,
   browserLocalPersistence,
+  browserPopupRedirectResolver,
+  browserSessionPersistence,
   getAuth,
-  indexedDBLocalPersistence,
+  initializeAuth,
+  inMemoryPersistence,
   setPersistence,
   User,
 } from 'firebase/auth';
+import {
+  AuthRetryOptions,
+  isAuthDbTimeoutError,
+  migrateLegacyIndexedDbAuthUserIfNeeded,
+  runAuthWithRetryAndRecovery,
+} from './authResilience';
 import { Database, getDatabase } from 'firebase/database';
 import {
   doc,
@@ -37,9 +47,159 @@ if (!hasValidFirebaseConfig && typeof console !== 'undefined') {
   console.error('Firebase client configuration in firebase-applet-config.json is incomplete.');
 }
 
-export const app = initializeApp(
-  resolvedDatabaseUrl ? { ...firebaseConfig, databaseURL: resolvedDatabaseUrl } : firebaseConfig
-);
+const resolvedFirebaseOptions = resolvedDatabaseUrl
+  ? { ...firebaseConfig, databaseURL: resolvedDatabaseUrl }
+  : firebaseConfig;
+
+export const app = getApps().length ? getApp() : initializeApp(resolvedFirebaseOptions);
+
+export const authDiagnostics: {
+  projectId: string;
+  authDomain: string;
+  storageEngine: 'localStorage' | 'sessionStorage' | 'memory' | 'default';
+  migratedFromIndexedDb: boolean;
+  lastRecoveryReason: string | null;
+} = {
+  projectId: firebaseConfig.projectId,
+  authDomain: firebaseConfig.authDomain,
+  storageEngine: 'default',
+  migratedFromIndexedDb: false,
+  lastRecoveryReason: null,
+};
+
+/**
+ * Initialize Auth BEFORE Firestore/Storage/RTDB so dependent SDKs never trigger
+ * `auth/dependent-sdk-initialized-before-auth`.
+ *
+ * Root-cause fix for Firebase JS SDK v13.5.0 `DB_TIMEOUT (auth/internal-error)`:
+ * Firebase v13 enforces a strict 2500ms non-retryable abort timer on `indexedDBLocalPersistence`.
+ * Under Android Chrome, installed PWA, multi-tab leases, and concurrent Firestore persistent cache
+ * I/O, `firebaseLocalStorageDb` transactions time out and throw `DB_TIMEOUT (auth/internal-error)`.
+ * Preferring `browserLocalPersistence` (synchronous localStorage, <1ms) eliminates DB_TIMEOUT
+ * permanently while keeping sessions persisted across refreshes, tabs, browser restarts, and PWAs.
+ */
+export const auth: Auth = (() => {
+  if (typeof window === 'undefined') {
+    return getAuth(app);
+  }
+  try {
+    const instance = initializeAuth(app, {
+      popupRedirectResolver: browserPopupRedirectResolver,
+      persistence: [
+        browserLocalPersistence,
+        browserSessionPersistence,
+        inMemoryPersistence,
+      ],
+    });
+    authDiagnostics.storageEngine = 'localStorage';
+    return instance;
+  } catch {
+    return getAuth(app);
+  }
+})();
+
+let persistenceFallbackPromise: Promise<void> | null = null;
+
+/**
+ * Idempotently switches Firebase Auth away from IndexedDB if any runtime path
+ * ever hits `DB_TIMEOUT` or `auth/internal-error` storage contention.
+ */
+export async function ensureBrowserLocalAuthPersistence(reason = 'manual'): Promise<void> {
+  if (typeof window === 'undefined') return;
+  if (persistenceFallbackPromise) return persistenceFallbackPromise;
+  persistenceFallbackPromise = (async () => {
+    authDiagnostics.lastRecoveryReason = reason;
+    try {
+      await setPersistence(auth, browserLocalPersistence);
+      authDiagnostics.storageEngine = 'localStorage';
+      return;
+    } catch {
+      // Fallback to sessionStorage if localStorage is blocked/full
+    }
+    try {
+      await setPersistence(auth, browserSessionPersistence);
+      authDiagnostics.storageEngine = 'sessionStorage';
+      return;
+    } catch {
+      // Final safe fallback so sign-in still succeeds in strict private browsers
+    }
+    try {
+      await setPersistence(auth, inMemoryPersistence);
+      authDiagnostics.storageEngine = 'memory';
+    } catch (err) {
+      console.warn('[WAQAS AUTH] All persistence modes failed; using SDK default:', err);
+    }
+  })().finally(() => {
+    persistenceFallbackPromise = null;
+  });
+  return persistenceFallbackPromise;
+}
+
+export const authPersistenceReady: Promise<void> = (async () => {
+  if (typeof window === 'undefined') return;
+  try {
+    // Preserve any existing signed-in session previously stored in legacy IndexedDB
+    // without deleting IndexedDB data and without blocking startup on hung IDB handles.
+    const migration = await migrateLegacyIndexedDbAuthUserIfNeeded({
+      apiKey: firebaseConfig.apiKey,
+      appName: app.name,
+      storage: (() => {
+        try {
+          return window.localStorage;
+        } catch {
+          return null;
+        }
+      })(),
+      indexedDBRef: typeof window.indexedDB !== 'undefined' ? window.indexedDB : null,
+      timeoutMs: 1500,
+    });
+    if (migration.migrated) {
+      authDiagnostics.migratedFromIndexedDb = true;
+      const internalAuth = auth as Auth & { _onStorageEvent?: () => Promise<void> };
+      if (typeof internalAuth._onStorageEvent === 'function') {
+        await internalAuth._onStorageEvent().catch(() => {});
+      }
+    }
+  } catch (err) {
+    console.warn('[WAQAS AUTH] Legacy IndexedDB migration check skipped:', err);
+  }
+  await ensureBrowserLocalAuthPersistence('startup').catch(() => {});
+  if (typeof (auth as Auth & { authStateReady?: () => Promise<void> }).authStateReady === 'function') {
+    await withTimeout(
+      auth.authStateReady(),
+      4000,
+      'Auth state restore timed out.'
+    ).catch(() => {});
+  }
+})();
+
+export async function runAuthOperation<T>(
+  operation: () => Promise<T>,
+  options: Omit<AuthRetryOptions, 'onDbTimeoutRecovery'> = {}
+): Promise<T> {
+  await authPersistenceReady;
+  return runAuthWithRetryAndRecovery(operation, {
+    ...options,
+    onDbTimeoutRecovery: async (err) => {
+      console.warn('[WAQAS AUTH] Recovering from DB_TIMEOUT via localStorage persistence:', {
+        projectId: firebaseConfig.projectId,
+        authDomain: firebaseConfig.authDomain,
+        isDbTimeout: isAuthDbTimeoutError(err),
+      });
+      await ensureBrowserLocalAuthPersistence('db_timeout_recovery');
+    },
+    onRetry: (info) => {
+      console.warn('[WAQAS AUTH] Retrying auth operation:', {
+        attempt: info.attempt,
+        delayMs: info.delayMs,
+        reason: info.reason,
+        projectId: firebaseConfig.projectId,
+      });
+      options.onRetry?.(info);
+    },
+  });
+}
+
 export const db = (() => {
   try {
     return initializeFirestore(
@@ -75,19 +235,6 @@ export const db = (() => {
       } catch {
         return getFirestore(app, firebaseConfig.firestoreDatabaseId);
       }
-    }
-  }
-})();
-export const auth = getAuth(app);
-export const authPersistenceReady: Promise<void> = (async () => {
-  if (typeof window === 'undefined') return;
-  try {
-    await setPersistence(auth, indexedDBLocalPersistence);
-  } catch {
-    try {
-      await setPersistence(auth, browserLocalPersistence);
-    } catch (err) {
-      console.warn('[WAQAS AUTH] Persistent auth storage unavailable; using default persistence:', err);
     }
   }
 })();
