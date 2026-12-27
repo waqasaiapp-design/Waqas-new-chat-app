@@ -11,7 +11,6 @@ import {
   signInWithEmailAndPassword,
   signInWithPhoneNumber,
   signInWithPopup,
-  signInWithRedirect,
   signOut,
 } from 'firebase/auth';
 import {
@@ -326,14 +325,6 @@ export const AuthView: React.FC<AuthViewProps> = ({
     return true;
   };
 
-  const isCrossOriginIframe = (): boolean => {
-    try {
-      return window.self !== window.top;
-    } catch {
-      return true;
-    }
-  };
-
   const handleGoogleSignIn = async () => {
     clearAlerts();
     if (!requireOnlineForAuth()) return;
@@ -355,21 +346,8 @@ export const AuthView: React.FC<AuthViewProps> = ({
       const code = (err as { code?: string })?.code || '';
       const host = window.location.hostname || 'this domain';
       if (code === 'auth/popup-blocked') {
-        if (!isCrossOriginIframe()) {
-          try {
-            const provider = new GoogleAuthProvider();
-            provider.setCustomParameters({ prompt: 'select_account' });
-            await signInWithRedirect(auth, provider);
-            return;
-          } catch (redirectErr) {
-            setErrorMsg(
-              redirectErr instanceof Error
-                ? redirectErr.message
-                : 'Popup was blocked and redirect sign-in could not start.'
-            );
-            return;
-          }
-        }
+        // No signInWithRedirect fallback: authDomain differs from the app's domain, so browsers that
+        // partition third-party storage lose the redirect result and land back on the login screen.
         setErrorMsg(
           language === 'ur'
             ? 'براؤزر نے Google پاپ اپ بلاک کر دیا۔ ایڈریس بار سے Pop-ups Allow کریں اور دوبارہ کوشش کریں۔'

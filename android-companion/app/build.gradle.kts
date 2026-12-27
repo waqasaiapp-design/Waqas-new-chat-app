@@ -17,7 +17,7 @@ android {
         buildConfigField(
             "String",
             "WAQAS_CHAT_PRODUCTION_URL",
-            "\"https://waqas-new-chat-app-production-ee394337.up.railway.app\""
+            "\"https://waqas-new-chat-app-production-5b6be238.up.railway.app\""
         )
     }
 
