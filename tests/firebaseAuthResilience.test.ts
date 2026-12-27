@@ -286,6 +286,23 @@ test('migrateLegacyIndexedDbAuthUserIfNeeded preserves existing localStorage and
   assert.equal(hungTarget.getItem(key), null);
 });
 
+test('legacy IndexedDB session is not restored again after sign-out', async () => {
+  const data = new Map<string, string>();
+  const storage = {
+    getItem: (k: string) => data.get(k) ?? null,
+    setItem: (k: string, v: string) => void data.set(k, v),
+  };
+  data.set('firebase:authUser:key:[DEFAULT]', '{"uid":"u1"}');
+  await migrateLegacyIndexedDbAuthUserIfNeeded({ apiKey: 'key', storage, indexedDBRef: {} as IDBFactory });
+
+  data.delete('firebase:authUser:key:[DEFAULT]'); // sign-out
+  let opened = false;
+  const indexedDBRef = { open: () => ((opened = true), {}) } as unknown as IDBFactory;
+  const again = await migrateLegacyIndexedDbAuthUserIfNeeded({ apiKey: 'key', storage, indexedDBRef });
+  assert.equal(again.migrated, false);
+  assert.equal(opened, false);
+});
+
 test('formatAuthErrorMessage returns clear localized messages for EN and UR', () => {
   const dbErr = makeAuthError(
     'auth/internal-error',

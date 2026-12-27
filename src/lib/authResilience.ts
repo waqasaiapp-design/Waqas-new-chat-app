@@ -327,7 +327,14 @@ export async function migrateLegacyIndexedDbAuthUserIfNeeded(params: {
     return { migrated: false, key: userKey };
   }
 
+  // One attempt per browser: the legacy record is never deleted, so copying it again after the
+  // user signs out would sign them back in.
+  const doneKey = `waqas:authIdbMigration:${apiKey}:${appName}`;
   try {
+    if (storage.getItem(doneKey)) {
+      return { migrated: false, key: userKey };
+    }
+    storage.setItem(doneKey, '1');
     if (storage.getItem(userKey)) {
       return { migrated: false, key: userKey };
     }
