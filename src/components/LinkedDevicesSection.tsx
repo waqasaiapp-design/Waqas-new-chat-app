@@ -26,6 +26,7 @@ import {
 } from '../lib/chatService';
 import { hashAppPin } from '../lib/crypto';
 import {
+  formatPairingApiError,
   formatPairingCodeDisplay,
   parseDevicePairingInput,
 } from '../lib/devicePairingUtils';
@@ -37,6 +38,7 @@ import {
   inspectScannedPairingQr,
   isPlatformBiometricAvailable,
   MAX_LINKED_DEVICES,
+  PairingRequestError,
   QrPairingInspectResponse,
   revokeDeviceSessionOnServer,
   revokeOtherDevicesOnServer,
@@ -108,7 +110,11 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const rafRef = useRef<number | null>(null);
-  const inspectQrRef = useRef<(raw: string) => Promise<void>>(async () => {});
+  const scanInFlightRef = useRef(false);
+  const lastScanAtRef = useRef(0);
+  const lastFailedRawRef = useRef('');
+  const lastFailedAtRef = useRef(0);
+  const inspectQrRef = useRef<(raw: string) => Promise<boolean>>(async () => false);
 
   const currentDeviceId = getOrCreateLocalDeviceId();
 
@@ -151,40 +157,137 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
     return () => stopCamera();
   }, []);
 
-  // Attach MediaStream & start jsQR scan loop AFTER React renders <video> and <canvas>
+  // Attach MediaStream & start throttled QR scan loop (BarcodeDetector fast path + jsQR fallback)
+  // Never permanently freezes on a failed scan — resumes automatically while deduping failed payloads.
   useEffect(() => {
     if (!scanningCamera || !streamRef.current) return;
     let cancelled = false;
     const stream = streamRef.current;
 
+    type BarcodeDetectorLike = {
+      detect: (source: ImageBitmapSource) => Promise<Array<{ rawValue?: string }>>;
+    };
+    const BarcodeDetectorCtor = (
+      window as unknown as {
+        BarcodeDetector?: new (opts?: { formats?: string[] }) => BarcodeDetectorLike;
+      }
+    ).BarcodeDetector;
+
+    let nativeDetector: BarcodeDetectorLike | null = null;
+    if (BarcodeDetectorCtor) {
+      try {
+        nativeDetector = new BarcodeDetectorCtor({ formats: ['qr_code'] });
+      } catch {
+        nativeDetector = null;
+      }
+    }
+
+    const scheduleNext = () => {
+      if (!cancelled && streamRef.current) {
+        rafRef.current = requestAnimationFrame(scanFrame);
+      }
+    };
+
+    const handleDetectedRaw = async (rawData: string) => {
+      const cleaned = rawData.trim();
+      if (!cleaned) {
+        scheduleNext();
+        return;
+      }
+      const now = Date.now();
+      if (cleaned === lastFailedRawRef.current && now - lastFailedAtRef.current < 4000) {
+        scheduleNext();
+        return;
+      }
+      scanInFlightRef.current = true;
+      try {
+        const ok = await inspectQrRef.current(cleaned);
+        if (ok) {
+          cancelled = true;
+          lastFailedRawRef.current = '';
+          return;
+        }
+        lastFailedRawRef.current = cleaned;
+        lastFailedAtRef.current = Date.now();
+      } finally {
+        scanInFlightRef.current = false;
+      }
+      scheduleNext();
+    };
+
     const scanFrame = () => {
       if (cancelled || !streamRef.current) return;
       const video = videoRef.current;
       const canvas = canvasRef.current;
-      if (video && canvas) {
-        if (video.srcObject !== stream) {
-          video.srcObject = stream;
-          video.play().catch(() => {});
-        }
-        if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
-          canvas.width = video.videoWidth;
-          canvas.height = video.videoHeight;
-          const ctx = canvas.getContext('2d');
-          if (ctx) {
-            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-            const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
-            const code = jsQR(img.data, img.width, img.height, {
-              inversionAttempts: 'attemptBoth',
-            });
-            if (code?.data) {
-              cancelled = true;
-              void inspectQrRef.current(code.data);
-              return;
-            }
+      const now = Date.now();
+
+      if (video && video.srcObject !== stream) {
+        video.srcObject = stream;
+        video.play().catch(() => {});
+      }
+
+      if (
+        video &&
+        canvas &&
+        !scanInFlightRef.current &&
+        now - lastScanAtRef.current >= 140 &&
+        video.readyState >= 2 &&
+        video.videoWidth > 0 &&
+        video.videoHeight > 0
+      ) {
+        lastScanAtRef.current = now;
+        const maxWidth = 720;
+        const scale = Math.min(1, maxWidth / video.videoWidth);
+        const targetW = Math.max(1, Math.round(video.videoWidth * scale));
+        const targetH = Math.max(1, Math.round(video.videoHeight * scale));
+        if (canvas.width !== targetW) canvas.width = targetW;
+        if (canvas.height !== targetH) canvas.height = targetH;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        if (ctx) {
+          ctx.drawImage(video, 0, 0, targetW, targetH);
+
+          if (nativeDetector) {
+            scanInFlightRef.current = true;
+            nativeDetector
+              .detect(canvas)
+              .then((results) => {
+                if (cancelled) return;
+                const hit = results.find((r) => typeof r.rawValue === 'string' && r.rawValue.trim());
+                if (hit?.rawValue) {
+                  void handleDetectedRaw(hit.rawValue);
+                  return;
+                }
+                const img = ctx.getImageData(0, 0, targetW, targetH);
+                const code = jsQR(img.data, img.width, img.height, {
+                  inversionAttempts: 'attemptBoth',
+                });
+                scanInFlightRef.current = false;
+                if (code?.data) {
+                  void handleDetectedRaw(code.data);
+                } else {
+                  scheduleNext();
+                }
+              })
+              .catch(() => {
+                nativeDetector = null;
+                scanInFlightRef.current = false;
+                scheduleNext();
+              });
+            return;
+          }
+
+          const img = ctx.getImageData(0, 0, targetW, targetH);
+          const code = jsQR(img.data, img.width, img.height, {
+            inversionAttempts: 'attemptBoth',
+          });
+          if (code?.data) {
+            void handleDetectedRaw(code.data);
+            return;
           }
         }
       }
-      rafRef.current = requestAnimationFrame(scanFrame);
+
+      scheduleNext();
     };
 
     rafRef.current = requestAnimationFrame(scanFrame);
@@ -287,7 +390,7 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
     }
   };
 
-  const parseAndInspectQrString = async (raw: string) => {
+  const parseAndInspectQrString = async (raw: string): Promise<boolean> => {
     setStepError('');
     setInspectingCode(true);
     try {
@@ -297,20 +400,32 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
         stopCamera();
         setInspectedTarget({ ...inspected, nonce: parsed.nonce });
         setLinkStep('confirm');
-      } else if (parsed.mode === 'code' && parsed.code) {
+        return true;
+      }
+      if (parsed.mode === 'code' && parsed.code) {
         const inspected = await inspectPairingCode(parsed.code);
         stopCamera();
         setInspectedTarget({ ...inspected, code: parsed.code });
         setLinkStep('confirm');
+        return true;
       }
+      return false;
     } catch (err) {
-      setStepError(
-        err instanceof Error
-          ? err.message
-          : isUr
-            ? 'غلط یا ایکسپائر شدہ QR / پیئرنگ کوڈ۔'
-            : 'Invalid or expired QR / pairing code.'
-      );
+      const host = typeof window !== 'undefined' ? window.location.hostname : undefined;
+      if (err instanceof PairingRequestError) {
+        setStepError(
+          formatPairingApiError(err.code, err.message, isUr ? 'ur' : 'en', host)
+        );
+      } else {
+        setStepError(
+          err instanceof Error && err.message
+            ? err.message
+            : isUr
+              ? 'غلط یا ایکسپائر شدہ QR / پیئرنگ کوڈ۔'
+              : 'Invalid or expired QR / pairing code.'
+        );
+      }
+      return false;
     } finally {
       setInspectingCode(false);
     }
@@ -320,6 +435,8 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
 
   const startQrCamera = async () => {
     setStepError('');
+    lastFailedRawRef.current = '';
+    lastFailedAtRef.current = 0;
     stopCamera();
     if (!window.isSecureContext) {
       setStepError(
@@ -344,12 +461,27 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
       });
       streamRef.current = stream;
       setScanningCamera(true);
-    } catch {
-      setStepError(
-        isUr
-          ? 'کیمرا اجازت مسترد ہے یا کیمرا دستیاب نہیں۔ براؤزر/فون سیٹنگز میں Camera Permission اجازت دیں، یا QR اسکرین شاٹ اپ لوڈ کریں، یا 8 ہندسوں کا عارضی کوڈ درج کریں۔'
-          : 'Camera permission was denied or unavailable. Enable Camera access in your browser/phone Settings (address bar lock icon → Camera → Allow), upload a QR screenshot, or enter the 8-character pairing code below.'
-      );
+    } catch (err) {
+      const errName = err instanceof Error ? err.name : '';
+      if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+        setStepError(
+          isUr
+            ? 'اس ڈیوائس پر کیمرا نہیں ملا۔ QR اسکرین شاٹ اپ لوڈ کریں یا نیچے 8 ہندسوں کا عارضی کوڈ درج کریں۔'
+            : 'No camera was detected on this device. Upload a QR screenshot or enter the 8-character pairing code below.'
+        );
+      } else if (errName === 'NotReadableError' || errName === 'TrackStartError') {
+        setStepError(
+          isUr
+            ? 'کیمرا کسی اور ایپ میں استعمال ہو رہا ہے۔ دوسری ایپس بند کر کے دوبارہ کوشش کریں یا 8 ہندسوں کا کوڈ درج کریں۔'
+            : 'Camera is currently in use by another app. Close other camera apps and retry, or enter the 8-character pairing code below.'
+        );
+      } else {
+        setStepError(
+          isUr
+            ? 'کیمرا اجازت مسترد ہے یا دستیاب نہیں۔ براؤزر/فون سیٹنگز میں Camera Permission دیں، QR اسکرین شاٹ اپ لوڈ کریں، یا 8 ہندسوں کا عارضی کوڈ درج کریں۔'
+            : 'Camera permission was denied or unavailable. Enable Camera access in your browser/phone Settings (address bar lock icon → Camera → Allow), upload a QR screenshot, or enter the 8-character pairing code below.'
+        );
+      }
       stopCamera();
     }
   };
@@ -449,7 +581,12 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
         action,
       });
     } catch (err) {
-      setStepError(err instanceof Error ? err.message : 'Could not process pairing approval.');
+      const host = typeof window !== 'undefined' ? window.location.hostname : undefined;
+      if (err instanceof PairingRequestError) {
+        setStepError(formatPairingApiError(err.code, err.message, isUr ? 'ur' : 'en', host));
+      } else {
+        setStepError(err instanceof Error ? err.message : 'Could not process pairing approval.');
+      }
       setApproving(false);
       return;
     }
@@ -796,7 +933,15 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
             </div>
           )}
 
-          <div className="space-y-1.5">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!inspectingCode && scannedRawCode.trim()) {
+                void parseAndInspectQrString(scannedRawCode);
+              }
+            }}
+            className="space-y-1.5"
+          >
             <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
               {isUr
                 ? 'یا نئی ڈیوائس کا 8 ہندسوں کا عارضی کوڈ (جیسے K7M9-P2QX) درج کریں:'
@@ -805,10 +950,19 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
             <div className="flex gap-2">
               <input
                 type="text"
+                autoCapitalize="characters"
+                autoCorrect="off"
+                spellCheck={false}
                 value={scannedRawCode}
                 onChange={(e) => {
                   const val = e.target.value;
-                  if (val.trim().startsWith('{')) {
+                  const trimmed = val.trim();
+                  if (
+                    trimmed.startsWith('{') ||
+                    trimmed.startsWith('http://') ||
+                    trimmed.startsWith('https://') ||
+                    trimmed.includes('pairId=')
+                  ) {
                     setScannedRawCode(val);
                   } else {
                     setScannedRawCode(formatPairingCodeDisplay(val));
@@ -818,15 +972,14 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
                 className="flex-1 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111B21] text-xs font-mono tracking-wider"
               />
               <button
-                type="button"
-                onClick={() => void parseAndInspectQrString(scannedRawCode)}
+                type="submit"
                 disabled={inspectingCode || !scannedRawCode.trim()}
                 className="px-3.5 py-2 rounded-xl bg-emerald-600 text-white text-xs font-semibold disabled:opacity-50"
               >
                 {inspectingCode ? '...' : isUr ? 'جانچیں' : 'Verify'}
               </button>
             </div>
-          </div>
+          </form>
         </div>
       )}
 

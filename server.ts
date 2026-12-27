@@ -713,9 +713,58 @@ function getHashedResetKey(ip: string, email: string): { key: string; hashPrefix
   return { key: `${ip}:${hash}`, hashPrefix: hash.slice(0, 12) };
 }
 
-const devicePairingService = new DevicePairingService();
+const PAIRING_PERSIST_PATH = path.resolve(UPLOADS_DIR, '.device-pairing-sessions.json');
+const REVOKED_DEVICES_PERSIST_PATH = path.resolve(UPLOADS_DIR, '.revoked-devices.json');
+
+const devicePairingService = new DevicePairingService({ persistPath: PAIRING_PERSIST_PATH });
 // uid -> Map<deviceId, revokedAtMs>
 const revokedDevicesByUid = new Map<string, Map<string, number>>();
+
+function loadRevokedDevicesFromDisk(): void {
+  try {
+    if (!fs.existsSync(REVOKED_DEVICES_PERSIST_PATH)) return;
+    const raw = JSON.parse(fs.readFileSync(REVOKED_DEVICES_PERSIST_PATH, 'utf8')) as Record<
+      string,
+      Record<string, number>
+    >;
+    if (!raw || typeof raw !== 'object') return;
+    for (const [uid, entries] of Object.entries(raw)) {
+      if (!entries || typeof entries !== 'object') continue;
+      const inner = new Map<string, number>();
+      for (const [devId, ts] of Object.entries(entries)) {
+        if (/^[a-zA-Z0-9_-]{6,64}$/.test(devId) && typeof ts === 'number') {
+          inner.set(devId, ts);
+        }
+      }
+      if (inner.size > 0) revokedDevicesByUid.set(uid, inner);
+    }
+  } catch (err) {
+    console.warn(
+      '[WAQAS DEVICES] Could not load persisted revoked devices:',
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+}
+
+function saveRevokedDevicesToDisk(): void {
+  try {
+    const out: Record<string, Record<string, number>> = {};
+    for (const [uid, inner] of revokedDevicesByUid.entries()) {
+      if (inner.size === 0) continue;
+      out[uid] = Object.fromEntries(inner.entries());
+    }
+    const tmp = `${REVOKED_DEVICES_PERSIST_PATH}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(out), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, REVOKED_DEVICES_PERSIST_PATH);
+  } catch (err) {
+    console.warn(
+      '[WAQAS DEVICES] Could not persist revoked devices:',
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+}
+
+loadRevokedDevicesFromDisk();
 // uid -> Set<fcmToken>
 const fcmTokensByUid = new Map<string, Set<string>>();
 // uid -> push notification privacy preferences
@@ -3879,7 +3928,7 @@ async function startServer(): Promise<void> {
 
   const pairingCreateLimiter = rateLimit({
     windowMs: 5 * 60 * 1000,
-    max: 40,
+    max: 60,
     standardHeaders: true,
     legacyHeaders: false,
     message: { error: 'Too many device pairing QR requests. Please wait a few minutes.' },
@@ -3887,7 +3936,7 @@ async function startServer(): Promise<void> {
 
   const pairingVerifyLimiter = rateLimit({
     windowMs: 5 * 60 * 1000,
-    max: 60,
+    max: 90,
     standardHeaders: true,
     legacyHeaders: false,
     message: { error: 'Too many pairing verification attempts. Please wait a few minutes.' },
@@ -3895,7 +3944,7 @@ async function startServer(): Promise<void> {
 
   const pairingStatusLimiter = rateLimit({
     windowMs: 60 * 1000,
-    max: 90,
+    max: 180,
     standardHeaders: true,
     legacyHeaders: false,
     message: { error: 'Too many pairing status checks. Please slow down.' },
@@ -3965,6 +4014,11 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      if (action !== 'approve' && action !== 'reject') {
+        res.status(400).json({ error: 'Invalid pairing decision action.', code: 'INVALID_INPUT' });
+        return;
+      }
+
       // Synchronous atomic lock prevents duplicate scan / expiry race across await
       const lockResult = devicePairingService.beginDecision(
         useCode
@@ -3983,82 +4037,95 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      const uid = req.authUid!;
-      const ownerDeviceId =
-        typeof req.body?.ownerDeviceId === 'string' && /^[a-zA-Z0-9_-]{6,64}$/.test(req.body.ownerDeviceId)
-          ? req.body.ownerDeviceId
-          : '';
-      const candidateDeviceId =
-        typeof deviceId === 'string' && /^[a-zA-Z0-9_-]{6,64}$/.test(deviceId)
-          ? deviceId
-          : session.requestedDeviceId || '';
-      const cleanDeviceId =
-        candidateDeviceId && candidateDeviceId !== ownerDeviceId
-          ? candidateDeviceId
-          : `dev_${crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`;
+      let finalizedOk = false;
+      try {
+        const uid = req.authUid!;
+        const ownerDeviceId =
+          typeof req.body?.ownerDeviceId === 'string' && /^[a-zA-Z0-9_-]{6,64}$/.test(req.body.ownerDeviceId)
+            ? req.body.ownerDeviceId
+            : '';
+        const candidateDeviceId =
+          typeof deviceId === 'string' && /^[a-zA-Z0-9_-]{6,64}$/.test(deviceId)
+            ? deviceId
+            : session.requestedDeviceId || '';
+        const cleanDeviceId =
+          candidateDeviceId && candidateDeviceId !== ownerDeviceId
+            ? candidateDeviceId
+            : `dev_${crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`;
 
-      // Owner explicitly approved this deviceId again — allow it to reconnect over WebSocket
-      const revokedMap = revokedDevicesByUid.get(uid);
-      if (revokedMap?.has(cleanDeviceId)) {
-        revokedMap.delete(cleanDeviceId);
-      }
+        // Owner explicitly approved this deviceId again — allow it to reconnect over WebSocket
+        const revokedMap = revokedDevicesByUid.get(uid);
+        if (revokedMap?.has(cleanDeviceId)) {
+          revokedMap.delete(cleanDeviceId);
+          saveRevokedDevicesToDisk();
+        }
 
-      let customToken: string | null = null;
-      let customTokenMode: 'custom_token' | 'owner_reauth_required' = 'owner_reauth_required';
-      let customTokenUnavailableReason: 'disabled_by_env' | 'iam_sign_blob_error' | undefined =
-        'disabled_by_env';
+        let customToken: string | null = null;
+        let customTokenMode: 'custom_token' | 'owner_reauth_required' = 'owner_reauth_required';
+        let customTokenUnavailableReason: 'disabled_by_env' | 'iam_sign_blob_error' | undefined =
+          'disabled_by_env';
 
-      if (runtimeEnv.customTokenLinkingEnabled) {
-        try {
-          customToken = await adminAuth.createCustomToken(uid, {
-            linkedDeviceId: cleanDeviceId,
-            linkedDeviceVerified: true,
-          });
-          customTokenMode = 'custom_token';
-          customTokenUnavailableReason = undefined;
-        } catch (err) {
-          customTokenUnavailableReason = 'iam_sign_blob_error';
-          console.warn(
-            '[WAQAS LINKED DEVICES] Custom token creation unavailable (IAM SignBlob not configured):',
-            err instanceof Error ? err.message : String(err)
-          );
+        if (runtimeEnv.customTokenLinkingEnabled) {
+          try {
+            customToken = await adminAuth.createCustomToken(uid, {
+              linkedDeviceId: cleanDeviceId,
+              linkedDeviceVerified: true,
+            });
+            customTokenMode = 'custom_token';
+            customTokenUnavailableReason = undefined;
+          } catch (err) {
+            customTokenUnavailableReason = 'iam_sign_blob_error';
+            console.warn(
+              '[WAQAS LINKED DEVICES] Custom token creation unavailable (IAM SignBlob not configured):',
+              err instanceof Error ? err.message : String(err)
+            );
+          }
+        }
+
+        const emailHint = req.authEmail ? req.authEmail.replace(/(^.).*(@.*$)/, '$1***$2') : '';
+        const finalized = devicePairingService.finalizeApproval(session, {
+          uid,
+          deviceId: cleanDeviceId,
+          emailHint,
+          customToken,
+          customTokenMode,
+          customTokenUnavailableReason,
+        });
+
+        if (!finalized.ok) {
+          res.status(finalized.httpStatus).json({ error: finalized.error, code: finalized.code });
+          return;
+        }
+        finalizedOk = true;
+
+        // Broadcast real-time security notification to owner's active sessions
+        sendToUid(uid, {
+          type: 'notify:event',
+          kind: 'device_linked',
+          title: 'Security Alert: New Device Linked',
+          body: `${session.deviceName} (${session.browserName}) was linked to your WAQAS CHAT account.`,
+        });
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          ok: true,
+          status: 'approved',
+          deviceId: cleanDeviceId,
+          deviceName: session.deviceName,
+          osType: session.osType,
+          browserName: session.browserName,
+          customTokenMode,
+          customTokenUnavailableReason,
+        });
+      } catch (err) {
+        if (!finalizedOk) {
+          devicePairingService.releaseLockedSession(session);
+        }
+        console.error('[WAQAS LINKED DEVICES] Unexpected error approving device pairing:', err);
+        if (!res.headersSent) {
+          res.status(500).json({ error: 'Could not complete pairing approval. Please retry.' });
         }
       }
-
-      const emailHint = req.authEmail ? req.authEmail.replace(/(^.).*(@.*$)/, '$1***$2') : '';
-      const finalized = devicePairingService.finalizeApproval(session, {
-        uid,
-        deviceId: cleanDeviceId,
-        emailHint,
-        customToken,
-        customTokenMode,
-        customTokenUnavailableReason,
-      });
-
-      if (!finalized.ok) {
-        res.status(finalized.httpStatus).json({ error: finalized.error, code: finalized.code });
-        return;
-      }
-
-      // Broadcast real-time security notification to owner's active sessions
-      sendToUid(uid, {
-        type: 'notify:event',
-        kind: 'device_linked',
-        title: 'Security Alert: New Device Linked',
-        body: `${session.deviceName} (${session.browserName}) was linked to your WAQAS CHAT account.`,
-      });
-
-      res.setHeader('Cache-Control', 'no-store');
-      res.json({
-        ok: true,
-        status: 'approved',
-        deviceId: cleanDeviceId,
-        deviceName: session.deviceName,
-        osType: session.osType,
-        browserName: session.browserName,
-        customTokenMode,
-        customTokenUnavailableReason,
-      });
     }
   );
 
@@ -4129,6 +4196,7 @@ async function startServer(): Promise<void> {
       revokedDevicesByUid.set(uid, map);
     }
     map.set(deviceId, Date.now());
+    saveRevokedDevicesToDisk();
 
     const sessions = userSessions.get(uid);
     let closedCount = 0;
@@ -4181,6 +4249,7 @@ async function startServer(): Promise<void> {
         }
       }
     }
+    saveRevokedDevicesToDisk();
 
     const sessions = userSessions.get(uid);
     let closedCount = 0;
@@ -4998,14 +5067,16 @@ async function startServer(): Promise<void> {
     broadcastPresence(uid);
   }
 
+  const WS_IDLE_GRACE_MS = 65_000;
   const heartbeatInterval = setInterval(() => {
+    const now = Date.now();
     for (const sessions of userSessions.values()) {
       for (const session of sessions.values()) {
         if (session.ws.readyState !== WebSocket.OPEN) {
           detachSession(session.uid, session.sessionId, session.ws);
           continue;
         }
-        if (!session.isAlive) {
+        if (!session.isAlive && now - session.lastAliveAtMs > WS_IDLE_GRACE_MS) {
           session.ws.terminate();
           detachSession(session.uid, session.sessionId, session.ws);
           continue;
@@ -5019,7 +5090,7 @@ async function startServer(): Promise<void> {
         }
       }
     }
-  }, 15000);
+  }, 20_000);
   heartbeatInterval.unref?.();
 
   wss.on('close', () => {

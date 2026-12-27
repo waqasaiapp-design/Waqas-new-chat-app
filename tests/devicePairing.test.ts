@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, it } from 'node:test';
 import QRCode from 'qrcode';
 import { DevicePairingService } from '../server/devicePairingService';
@@ -7,6 +10,7 @@ import {
   detectFriendlyDeviceMeta,
   DEVICE_PAIRING_TTL_MS,
   DEVICE_PAIRING_TTL_SECONDS,
+  formatPairingApiError,
   formatPairingCodeDisplay,
   formatPairingCountdown,
   normalizePairingCode,
@@ -433,5 +437,133 @@ describe('DevicePairingService atomic 120s security & multi-device flows', () =>
     assert.equal(svc.inspect({ code: deviceBSession.pairingCode }).ok, false);
     assert.equal(svc.inspect({ pairId: parsedQr.pairId, nonce: parsedQr.nonce }).ok, false);
     assert.equal(svc.pollStatus(deviceBSession.pairId, deviceBSession.nonce).httpStatus, 410);
+  });
+
+  it('persists active pairing sessions across restarts without writing raw custom tokens to disk', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'waqas-pairing-test-'));
+    const persistPath = path.join(tmpDir, 'sessions.json');
+    let clock = 1_700_000_000_000;
+    try {
+      const svc1 = new DevicePairingService({ ttlMs: 120_000, nowFn: () => clock, persistPath });
+      const active = svc1.createSession({
+        userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) Chrome/126.0 Mobile',
+        requestedDeviceId: 'dev_survives_restart',
+      });
+      const sensitive = svc1.createSession({
+        userAgent: 'Mozilla/5.0 (Windows NT 10.0) Chrome/126.0',
+      });
+      const lock = svc1.beginDecision({ pairId: sensitive.pairId, nonce: sensitive.nonce });
+      assert.equal(lock.ok, true);
+      if (lock.ok) {
+        svc1.finalizeApproval(lock.session, {
+          uid: 'owner_uid',
+          deviceId: 'dev_secret_test',
+          emailHint: 'w***@gmail.com',
+          customToken: 'SUPER_SECRET_RAW_CUSTOM_TOKEN_123',
+          customTokenMode: 'custom_token',
+        });
+      }
+
+      // Verify raw secrets are NEVER persisted to disk
+      const rawDisk = fs.readFileSync(persistPath, 'utf8');
+      assert.equal(rawDisk.includes('SUPER_SECRET_RAW_CUSTOM_TOKEN_123'), false);
+
+      // Restart service from persisted file
+      clock += 10_000;
+      const svc2 = new DevicePairingService({ ttlMs: 120_000, nowFn: () => clock, persistPath });
+      const restoredQr = svc2.inspect({ pairId: active.pairId, nonce: active.nonce });
+      assert.equal(restoredQr.ok, true);
+      const restoredCode = svc2.inspect({ code: active.pairingCode });
+      assert.equal(restoredCode.ok, true);
+      if (restoredCode.ok) {
+        assert.equal(restoredCode.pairId, active.pairId);
+        assert.equal(restoredCode.requestedDeviceId, 'dev_survives_restart');
+      }
+      const restoredPoll = svc2.pollStatus(active.pairId, active.nonce);
+      assert.equal(restoredPoll.httpStatus, 200);
+      assert.equal(restoredPoll.body.status, 'pending');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('retains terminal states beyond 60s so expired/used/cancelled codes return exact error codes', () => {
+    let clock = 1_700_000_000_000;
+    const svc = new DevicePairingService({ ttlMs: 120_000, nowFn: () => clock });
+    const expiredSess = svc.createSession({ userAgent: 'Chrome Android' });
+    const cancelledSess = svc.createSession({ userAgent: 'Chrome Android' });
+    svc.cancelSession(cancelledSess.pairId, cancelledSess.nonce);
+
+    // Advance past 120s TTL + 5 minutes (> old 60s retention)
+    clock += 120_000 + 5 * 60_000;
+
+    const expInspect = svc.inspect({ code: expiredSess.pairingCode });
+    assert.equal(expInspect.ok, false);
+    if (!expInspect.ok) assert.equal(expInspect.code, 'EXPIRED');
+
+    const expPoll = svc.pollStatus(expiredSess.pairId, expiredSess.nonce);
+    assert.equal(expPoll.body.status, 'expired');
+    assert.equal(expPoll.body.code, 'EXPIRED');
+
+    const canInspect = svc.inspect({ code: cancelledSess.pairingCode });
+    assert.equal(canInspect.ok, false);
+    if (!canInspect.ok) assert.equal(canInspect.code, 'CANCELLED');
+  });
+
+  it('rolls back processing lock on error and refuses to cancel already-approved sessions', () => {
+    let clock = 1_700_000_000_000;
+    const svc = new DevicePairingService({ ttlMs: 120_000, nowFn: () => clock });
+
+    const s = svc.createSession({ userAgent: 'Chrome Android' });
+    const lock1 = svc.beginDecision({ pairId: s.pairId, nonce: s.nonce });
+    assert.equal(lock1.ok, true);
+    if (lock1.ok) {
+      svc.releaseLockedSession(lock1.session);
+    }
+    // After rollback, session is cleanly pending again and can be approved
+    const lock2 = svc.beginDecision({ pairId: s.pairId, nonce: s.nonce });
+    assert.equal(lock2.ok, true);
+    if (lock2.ok) {
+      const fin = svc.finalizeApproval(lock2.session, {
+        uid: 'owner_1',
+        deviceId: 'dev_locked_ok',
+        emailHint: 'w***@gmail.com',
+        customToken: null,
+        customTokenMode: 'owner_reauth_required',
+        customTokenUnavailableReason: 'disabled_by_env',
+      });
+      assert.equal(fin.ok, true);
+    }
+    // Attempting to cancel an approved session must be ignored
+    const cancelApproved = svc.cancelSession(s.pairId, s.nonce);
+    assert.equal(cancelApproved.cancelled, false);
+    const claimed = svc.pollStatus(s.pairId, s.nonce);
+    assert.equal(claimed.body.status, 'approved');
+
+    // Rollback after expiry marks session expired
+    const s2 = svc.createSession({ userAgent: 'Chrome Android' });
+    const lock3 = svc.beginDecision({ pairId: s2.pairId, nonce: s2.nonce });
+    assert.equal(lock3.ok, true);
+    clock += 125_000;
+    if (lock3.ok) svc.releaseLockedSession(lock3.session);
+    assert.equal(svc.pollStatus(s2.pairId, s2.nonce).body.status, 'expired');
+  });
+
+  it('normalizes spaces, smart dashes, zero-width chars, URL payloads, and localized error messages', () => {
+    assert.equal(normalizePairingCode('\u200B k7m9\u2013p2qx \uFEFF'), 'K7M9P2QX');
+    const urlParsed = parseDevicePairingInput(
+      'https://app.example.com/link?pairId=pair_abc12345&nonce=nonce_xyz98765'
+    );
+    assert.equal(urlParsed.mode, 'qr');
+    assert.equal(urlParsed.pairId, 'pair_abc12345');
+    assert.equal(urlParsed.nonce, 'nonce_xyz98765');
+
+    assert.throws(() => parseDevicePairingInput('0O1I-ABCD'), /0, O, 1, or I/);
+
+    const errCodes = ['EXPIRED', 'CANCELLED', 'ALREADY_USED', 'PROCESSING', 'NOT_FOUND', 'NETWORK'];
+    for (const code of errCodes) {
+      assert.ok(formatPairingApiError(code, 'fallback', 'en', 'waqas.example').length > 10);
+      assert.ok(formatPairingApiError(code, 'fallback', 'ur', 'waqas.example').length > 10);
+    }
   });
 });

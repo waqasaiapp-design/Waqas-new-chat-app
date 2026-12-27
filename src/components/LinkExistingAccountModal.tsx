@@ -38,6 +38,61 @@ interface LinkExistingAccountModalProps {
 
 type ModalStatus = 'loading' | 'pending' | 'approved' | 'rejected' | 'expired' | 'error';
 
+const ACTIVE_PAIRING_STORAGE_KEY = 'waqas_active_pairing_session_v2';
+
+interface SavedPairingSession {
+  pairId: string;
+  nonce: string;
+  pairingCode: string;
+  expiresAtMs: number;
+  serverClockOffsetMs: number;
+}
+
+function loadSavedPairingSession(): SavedPairingSession | null {
+  try {
+    const raw = window.localStorage.getItem(ACTIVE_PAIRING_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<SavedPairingSession>;
+    if (
+      typeof parsed?.pairId !== 'string' ||
+      typeof parsed?.nonce !== 'string' ||
+      typeof parsed?.expiresAtMs !== 'number' ||
+      !parsed.pairId ||
+      !parsed.nonce
+    ) {
+      return null;
+    }
+    return {
+      pairId: parsed.pairId,
+      nonce: parsed.nonce,
+      pairingCode: typeof parsed.pairingCode === 'string' ? parsed.pairingCode : '',
+      expiresAtMs: parsed.expiresAtMs,
+      serverClockOffsetMs:
+        typeof parsed.serverClockOffsetMs === 'number' && Number.isFinite(parsed.serverClockOffsetMs)
+          ? parsed.serverClockOffsetMs
+          : 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function savePairingSession(session: SavedPairingSession): void {
+  try {
+    window.localStorage.setItem(ACTIVE_PAIRING_STORAGE_KEY, JSON.stringify(session));
+  } catch {
+    // ignore storage restriction
+  }
+}
+
+function clearSavedPairingSession(): void {
+  try {
+    window.localStorage.removeItem(ACTIVE_PAIRING_STORAGE_KEY);
+  } catch {
+    // ignore storage restriction
+  }
+}
+
 export const LinkExistingAccountModal: React.FC<LinkExistingAccountModalProps> = ({
   onClose,
   onApprovedReauthHint,
@@ -65,6 +120,11 @@ export const LinkExistingAccountModal: React.FC<LinkExistingAccountModalProps> =
   const regenTimerRef = useRef<number | null>(null);
   const generationCounterRef = useRef(0);
   const pollFailuresRef = useRef(0);
+  const pollInFlightRef = useRef(false);
+  const expiryCheckInFlightRef = useRef(false);
+  const handleApprovedRef = useRef<
+    (pId: string, n: string, res: QrPairingStatusResponse) => Promise<void>
+  >(async () => {});
 
   const clearRegenTimer = () => {
     if (regenTimerRef.current !== null) {
@@ -73,125 +133,296 @@ export const LinkExistingAccountModal: React.FC<LinkExistingAccountModalProps> =
     }
   };
 
-  const generateNewQr = useCallback(async (isAutoRegen = false) => {
-    clearRegenTimer();
-    const myGen = ++generationCounterRef.current;
-    const prev = activeSessionRef.current;
+  const applyPendingSession = useCallback((sess: SavedPairingSession) => {
+    const payload = buildDevicePairingQrPayload(sess.pairId, sess.nonce);
+    serverClockOffsetRef.current = sess.serverClockOffsetMs;
+    const serverNow = Date.now() + sess.serverClockOffsetMs;
+    const remaining = Math.max(
+      0,
+      Math.min(DEVICE_PAIRING_TTL_SECONDS, Math.ceil((sess.expiresAtMs - serverNow) / 1000))
+    );
+    activeSessionRef.current = { pairId: sess.pairId, nonce: sess.nonce };
+    setPairId(sess.pairId);
+    setNonce(sess.nonce);
+    setPairingCode(sess.pairingCode);
+    setQrPayloadText(payload);
+    setExpiresAtMs(sess.expiresAtMs);
+    setSecondsLeft(remaining);
+    setStatus(remaining > 0 ? 'pending' : 'expired');
+  }, []);
 
-    if (!isAutoRegen) {
-      setErrorMsg('');
-    }
-    setRefreshing(true);
-    setStatus('loading');
-    setApprovalInfo(null);
-    setQrPayloadText('');
-    setPairingCode('');
-    setCustomTokenSignInFailed(false);
-    pollFailuresRef.current = 0;
-
-    try {
-      const req = await createDevicePairingRequest(
-        prev ? { pairId: prev.pairId, nonce: prev.nonce } : undefined
-      );
-      if (!mountedRef.current || myGen !== generationCounterRef.current) {
-        // Modal closed or superseded by a newer refresh — cancel this session immediately
-        void cancelDevicePairingRequest(req.pairId, req.nonce);
-        return;
-      }
-
-      const payload = buildDevicePairingQrPayload(req.pairId, req.nonce);
-      const offset = typeof req.serverNowMs === 'number' ? req.serverNowMs - Date.now() : 0;
-      serverClockOffsetRef.current = offset;
-
-      const serverNow = Date.now() + offset;
-      const initialSeconds = Math.max(
-        0,
-        Math.min(DEVICE_PAIRING_TTL_SECONDS, Math.ceil((req.expiresAtMs - serverNow) / 1000))
-      );
-
-      activeSessionRef.current = { pairId: req.pairId, nonce: req.nonce };
-      setPairId(req.pairId);
-      setNonce(req.nonce);
-      setPairingCode(req.pairingCode || '');
-      setQrPayloadText(payload);
-      setExpiresAtMs(req.expiresAtMs);
-      setSecondsLeft(initialSeconds);
-      setErrorMsg('');
-      setStatus(initialSeconds > 0 ? 'pending' : 'expired');
-    } catch (err) {
-      if (!mountedRef.current || myGen !== generationCounterRef.current) return;
+  const handleApprovedResponse = useCallback(
+    async (approvedPairId: string, approvedNonce: string, res: QrPairingStatusResponse) => {
       activeSessionRef.current = null;
-      setPairId('');
-      setNonce('');
-      setExpiresAtMs(0);
-      setSecondsLeft(0);
-      setStatus('error');
-      setErrorMsg(
-        err instanceof Error && err.message
-          ? err.message
-          : isUr
-            ? 'نیا QR کوڈ نہیں بن سکا۔ انٹرنیٹ چیک کریں اور دوبارہ کوشش کریں۔'
-            : 'Could not generate a new linking QR code. Check your connection and retry.'
-      );
-    } finally {
-      if (mountedRef.current && myGen === generationCounterRef.current) {
-        setRefreshing(false);
+      clearSavedPairingSession();
+      clearRegenTimer();
+      // CRITICAL: Adopt the exact approved deviceId so no duplicate device record is created
+      if (res.deviceId) {
+        setLocalDeviceId(res.deviceId);
       }
-    }
-  }, [isUr]);
+      setApprovalInfo(res);
+      if (res.exchangeCode && res.customTokenMode === 'custom_token') {
+        try {
+          const exchanged = await exchangePairingToken(
+            approvedPairId,
+            approvedNonce,
+            res.exchangeCode
+          );
+          if (exchanged.deviceId) {
+            setLocalDeviceId(exchanged.deviceId);
+          }
+          const cred = await runAuthOperation(
+            () => signInWithCustomToken(auth, exchanged.customToken),
+            {
+              timeoutMs: 18_000,
+              maxRetries: 2,
+              retryOnNetworkFailure: true,
+              timeoutMessage: isUr
+                ? 'خودکار سائن ان میں وقت زیادہ لگ گیا۔ اپنا انٹرنیٹ چیک کریں اور دوبارہ کوشش کریں۔'
+                : 'Automatic sign-in timed out. Check your connection and try again.',
+            }
+          );
+          await cred.user.getIdToken(true).catch(() => {});
+          setLastSignedInUidHint(cred.user.uid, true);
+          if (mountedRef.current) onClose();
+          return;
+        } catch (err) {
+          if (!mountedRef.current) return;
+          setCustomTokenSignInFailed(true);
+          const errCode = getAuthErrorCode(err);
+          const friendly = formatAuthErrorMessage(err, {
+            language: isUr ? 'ur' : 'en',
+            host: typeof window !== 'undefined' ? window.location.hostname : 'this domain',
+            context: 'link',
+          });
+          const detail =
+            errCode && !friendly.includes(errCode) ? `${friendly} [${errCode}]` : friendly;
+          setErrorMsg(
+            detail
+              ? isUr
+                ? `خودکار سائن ان ناکام ہوا: ${detail}`
+                : `Automatic sign-in failed: ${detail}`
+              : isUr
+                ? 'خودکار سائن ان ناکام ہوا۔'
+                : 'Automatic sign-in failed.'
+          );
+        }
+      } else {
+        setCustomTokenSignInFailed(false);
+      }
+      if (mountedRef.current) {
+        setStatus('approved');
+      }
+    },
+    [isUr, onClose]
+  );
 
-  // Initial session on mount & clean cancel on unmount
+  handleApprovedRef.current = handleApprovedResponse;
+
+  const generateNewQr = useCallback(
+    async (isAutoRegen = false, cancelPrev = true) => {
+      clearRegenTimer();
+      const myGen = ++generationCounterRef.current;
+      const prev = cancelPrev ? activeSessionRef.current : null;
+
+      if (!isAutoRegen) {
+        setErrorMsg('');
+      }
+      setRefreshing(true);
+      setStatus('loading');
+      setApprovalInfo(null);
+      setQrPayloadText('');
+      setPairingCode('');
+      setCustomTokenSignInFailed(false);
+      pollFailuresRef.current = 0;
+      expiryCheckInFlightRef.current = false;
+
+      try {
+        const req = await createDevicePairingRequest(
+          prev ? { pairId: prev.pairId, nonce: prev.nonce } : undefined
+        );
+        if (!mountedRef.current || myGen !== generationCounterRef.current) {
+          // Superseded by a newer refresh — do not leave stale orphaned session
+          if (myGen !== generationCounterRef.current) {
+            void cancelDevicePairingRequest(req.pairId, req.nonce);
+          }
+          return;
+        }
+
+        const offset = typeof req.serverNowMs === 'number' ? req.serverNowMs - Date.now() : 0;
+        const saved: SavedPairingSession = {
+          pairId: req.pairId,
+          nonce: req.nonce,
+          pairingCode: req.pairingCode || '',
+          expiresAtMs: req.expiresAtMs,
+          serverClockOffsetMs: offset,
+        };
+        savePairingSession(saved);
+        setErrorMsg('');
+        applyPendingSession(saved);
+      } catch (err) {
+        if (!mountedRef.current || myGen !== generationCounterRef.current) return;
+        activeSessionRef.current = null;
+        clearSavedPairingSession();
+        setPairId('');
+        setNonce('');
+        setExpiresAtMs(0);
+        setSecondsLeft(0);
+        setStatus('error');
+        setErrorMsg(
+          err instanceof Error && err.message
+            ? err.message
+            : isUr
+              ? 'نیا QR کوڈ نہیں بن سکا۔ انٹرنیٹ چیک کریں اور دوبارہ کوشش کریں۔'
+              : 'Could not generate a new linking QR code. Check your connection and retry.'
+        );
+      } finally {
+        if (mountedRef.current && myGen === generationCounterRef.current) {
+          setRefreshing(false);
+        }
+      }
+    },
+    [applyPendingSession, isUr]
+  );
+
+  const handleExplicitClose = useCallback(() => {
+    clearRegenTimer();
+    const prev = activeSessionRef.current;
+    activeSessionRef.current = null;
+    clearSavedPairingSession();
+    if (prev) {
+      void cancelDevicePairingRequest(prev.pairId, prev.nonce);
+    }
+    onClose();
+  }, [onClose]);
+
+  // On mount: restore unexpired saved pairing session across refreshes/backgrounding instead of invalidating it.
+  // On unmount: DO NOT cancel active server session so temporary page reloads or app switches keep the code valid.
   useEffect(() => {
     mountedRef.current = true;
-    void generateNewQr(false);
+    const saved = loadSavedPairingSession();
+    if (saved) {
+      const approxServerNow = Date.now() + saved.serverClockOffsetMs;
+      if (saved.expiresAtMs - approxServerNow > 5000) {
+        applyPendingSession(saved);
+        void (async () => {
+          pollInFlightRef.current = true;
+          try {
+            const res = await pollPairingStatus(saved.pairId, saved.nonce);
+            if (!mountedRef.current) return;
+            if (typeof res.serverNowMs === 'number') {
+              const nextOffset = res.serverNowMs - Date.now();
+              serverClockOffsetRef.current = nextOffset;
+              savePairingSession({ ...saved, serverClockOffsetMs: nextOffset });
+            }
+            if (res.status === 'approved') {
+              await handleApprovedRef.current(saved.pairId, saved.nonce, res);
+            } else if (res.status === 'rejected') {
+              activeSessionRef.current = null;
+              clearSavedPairingSession();
+              setQrPayloadText('');
+              setStatus('rejected');
+            } else if (
+              res.status === 'expired' ||
+              res.status === 'cancelled' ||
+              res.code === 'NOT_FOUND'
+            ) {
+              activeSessionRef.current = null;
+              clearSavedPairingSession();
+              void generateNewQr(true, false);
+            }
+          } catch {
+            // Keep the saved QR code displayed; the active poller will retry cleanly when network returns.
+          } finally {
+            pollInFlightRef.current = false;
+          }
+        })();
+      } else {
+        clearSavedPairingSession();
+        void generateNewQr(false, false);
+      }
+    } else {
+      void generateNewQr(false, false);
+    }
 
     return () => {
       mountedRef.current = false;
       clearRegenTimer();
       generationCounterRef.current += 1;
-      const prev = activeSessionRef.current;
-      activeSessionRef.current = null;
-      if (prev) {
-        void cancelDevicePairingRequest(prev.pairId, prev.nonce);
-      }
     };
-  }, [generateNewQr]);
+  }, [applyPendingSession, generateNewQr]);
 
-  // Exact server-synced countdown timer: 02:00 -> 01:59 -> ... -> 00:00, then auto-regenerate
+  // Server-synced countdown timer: confirms expiry with server before rotating (handles minor clock skew)
   useEffect(() => {
-    if (status !== 'pending' || !expiresAtMs) return;
+    if (status !== 'pending' || !expiresAtMs || !pairId || !nonce) return;
+
+    const triggerConfirmedExpiry = async () => {
+      if (expiryCheckInFlightRef.current) return;
+      expiryCheckInFlightRef.current = true;
+      try {
+        const res = await pollPairingStatus(pairId, nonce);
+        if (!mountedRef.current) return;
+        if (res.status === 'approved') {
+          await handleApprovedRef.current(pairId, nonce, res);
+          return;
+        }
+        if (res.status === 'pending' && typeof res.serverNowMs === 'number') {
+          const offset = res.serverNowMs - Date.now();
+          serverClockOffsetRef.current = offset;
+          if (res.expiresAtMs && res.expiresAtMs - res.serverNowMs > 1000) {
+            setExpiresAtMs(res.expiresAtMs);
+            savePairingSession({
+              pairId,
+              nonce,
+              pairingCode,
+              expiresAtMs: res.expiresAtMs,
+              serverClockOffsetMs: offset,
+            });
+            expiryCheckInFlightRef.current = false;
+            return;
+          }
+        }
+      } catch {
+        // Network interrupted right at 00:00 — wait briefly before falling back to auto-regenerate
+        expiryCheckInFlightRef.current = false;
+        return;
+      }
+
+      if (!mountedRef.current) return;
+      activeSessionRef.current = null;
+      clearSavedPairingSession();
+      setQrPayloadText('');
+      setStatus('expired');
+      clearRegenTimer();
+      regenTimerRef.current = window.setTimeout(() => {
+        if (mountedRef.current) {
+          void generateNewQr(true, false);
+        }
+      }, 900);
+    };
 
     const tick = () => {
       const serverNow = Date.now() + serverClockOffsetRef.current;
       const rem = Math.max(0, Math.ceil((expiresAtMs - serverNow) / 1000));
       setSecondsLeft(rem);
       if (rem <= 0) {
-        setStatus('expired');
-        setQrPayloadText('');
-        const expiredSess = activeSessionRef.current;
-        if (expiredSess) {
-          void cancelDevicePairingRequest(expiredSess.pairId, expiredSess.nonce);
-          activeSessionRef.current = null;
-        }
-        clearRegenTimer();
-        regenTimerRef.current = window.setTimeout(() => {
-          if (mountedRef.current) {
-            void generateNewQr(true);
-          }
-        }, 900);
+        void triggerConfirmedExpiry();
       }
     };
 
     tick();
     const interval = window.setInterval(tick, 250);
     return () => window.clearInterval(interval);
-  }, [status, expiresAtMs, generateNewQr]);
+  }, [status, expiresAtMs, pairId, nonce, pairingCode, generateNewQr]);
 
-  // Poll server for single-use approval
+  // Poll server for single-use approval + immediate checks on online/focus/visibility resume
   useEffect(() => {
     if (status !== 'pending' || !pairId || !nonce) return;
     let active = true;
-    const poller = window.setInterval(async () => {
+
+    const runPoll = async () => {
+      if (!active || !mountedRef.current || pollInFlightRef.current) return;
+      pollInFlightRef.current = true;
       try {
         const res = await pollPairingStatus(pairId, nonce);
         if (!active || !mountedRef.current) return;
@@ -202,75 +433,38 @@ export const LinkExistingAccountModal: React.FC<LinkExistingAccountModalProps> =
         }
 
         if (typeof res.serverNowMs === 'number') {
-          serverClockOffsetRef.current = res.serverNowMs - Date.now();
+          const offset = res.serverNowMs - Date.now();
+          serverClockOffsetRef.current = offset;
+          if (expiresAtMs) {
+            savePairingSession({
+              pairId,
+              nonce,
+              pairingCode,
+              expiresAtMs,
+              serverClockOffsetMs: offset,
+            });
+          }
         }
 
         if (res.status === 'approved') {
-          window.clearInterval(poller);
-          activeSessionRef.current = null;
-          // CRITICAL: Adopt the exact approved deviceId so no duplicate device record is created
-          if (res.deviceId) {
-            setLocalDeviceId(res.deviceId);
-          }
-          setApprovalInfo(res);
-          if (res.exchangeCode && res.customTokenMode === 'custom_token') {
-            try {
-              const exchanged = await exchangePairingToken(pairId, nonce, res.exchangeCode);
-              if (exchanged.deviceId) {
-                setLocalDeviceId(exchanged.deviceId);
-              }
-              const cred = await runAuthOperation(
-                () => signInWithCustomToken(auth, exchanged.customToken),
-                {
-                  timeoutMs: 18_000,
-                  maxRetries: 2,
-                  retryOnNetworkFailure: true,
-                  timeoutMessage: isUr
-                    ? 'خودکار سائن ان میں وقت زیادہ لگ گیا۔ اپنا انٹرنیٹ چیک کریں اور دوبارہ کوشش کریں۔'
-                    : 'Automatic sign-in timed out. Check your connection and try again.',
-                }
-              );
-              await cred.user.getIdToken(true).catch(() => {});
-              setLastSignedInUidHint(cred.user.uid, true);
-              onClose();
-              return;
-            } catch (err) {
-              setCustomTokenSignInFailed(true);
-              const errCode = getAuthErrorCode(err);
-              const friendly = formatAuthErrorMessage(err, {
-                language: isUr ? 'ur' : 'en',
-                host: typeof window !== 'undefined' ? window.location.hostname : 'this domain',
-                context: 'link',
-              });
-              const detail = errCode && !friendly.includes(errCode) ? `${friendly} [${errCode}]` : friendly;
-              setErrorMsg(
-                detail
-                  ? isUr
-                    ? `خودکار سائن ان ناکام ہوا: ${detail}`
-                    : `Automatic sign-in failed: ${detail}`
-                  : isUr
-                    ? 'خودکار سائن ان ناکام ہوا۔'
-                    : 'Automatic sign-in failed.'
-              );
-            }
-          } else {
-            setCustomTokenSignInFailed(false);
-          }
-          setStatus('approved');
+          active = false;
+          await handleApprovedRef.current(pairId, nonce, res);
         } else if (res.status === 'rejected') {
-          window.clearInterval(poller);
+          active = false;
           activeSessionRef.current = null;
+          clearSavedPairingSession();
           setQrPayloadText('');
           setStatus('rejected');
         } else if (res.status === 'cancelled' || res.status === 'expired') {
-          window.clearInterval(poller);
+          active = false;
           if (activeSessionRef.current?.pairId === pairId) {
             activeSessionRef.current = null;
+            clearSavedPairingSession();
             setQrPayloadText('');
             setStatus('expired');
             clearRegenTimer();
             regenTimerRef.current = window.setTimeout(() => {
-              if (mountedRef.current) void generateNewQr(true);
+              if (mountedRef.current) void generateNewQr(true, false);
             }, 900);
           }
         }
@@ -280,17 +474,34 @@ export const LinkExistingAccountModal: React.FC<LinkExistingAccountModalProps> =
           const detail = err instanceof Error ? err.message : '';
           setErrorMsg(
             isUr
-              ? `سرور سے رابطہ منقطع ہے؛ دوبارہ کوشش جاری ہے... ${detail ? `(${detail})` : ''}`
-              : `Connection interrupted while checking approval; retrying... ${detail ? `(${detail})` : ''}`
+              ? `سرور سے رابطہ منقطع ہے؛ QR کوڈ محفوظ رکھا گیا ہے اور دوبارہ کوشش جاری ہے... ${detail ? `(${detail})` : ''}`
+              : `Connection interrupted while checking approval; keeping this QR active and retrying... ${detail ? `(${detail})` : ''}`
           );
         }
+      } finally {
+        pollInFlightRef.current = false;
       }
-    }, 2000);
+    };
+
+    const handleResume = () => {
+      if (document.visibilityState === 'visible') {
+        void runPoll();
+      }
+    };
+
+    const poller = window.setInterval(() => void runPoll(), 1500);
+    window.addEventListener('online', handleResume);
+    window.addEventListener('focus', handleResume);
+    document.addEventListener('visibilitychange', handleResume);
+
     return () => {
       active = false;
       window.clearInterval(poller);
+      window.removeEventListener('online', handleResume);
+      window.removeEventListener('focus', handleResume);
+      document.removeEventListener('visibilitychange', handleResume);
     };
-  }, [status, pairId, nonce, onClose, generateNewQr, isUr]);
+  }, [status, pairId, nonce, expiresAtMs, pairingCode, generateNewQr, isUr]);
 
   const handleCopyPairingCode = async () => {
     if (!pairingCode) return;
@@ -332,7 +543,7 @@ export const LinkExistingAccountModal: React.FC<LinkExistingAccountModalProps> =
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleExplicitClose}
             aria-label="Close linking dialog"
             className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
           >

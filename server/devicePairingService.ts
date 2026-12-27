@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   DEVICE_PAIRING_TTL_MS,
   DEVICE_PAIRING_TTL_SECONDS,
@@ -97,18 +99,128 @@ function generateSecurePairingCode(): string {
   return out;
 }
 
+const TERMINAL_RETENTION_MS = 15 * 60 * 1000;
+
 export class DevicePairingService {
   private sessions = new Map<string, PairingSessionInternal>();
   private codeHashIndex = new Map<string, string>(); // codeHash -> pairId
   private readonly ttlMs: number;
   private readonly nowFn: () => number;
+  private readonly persistPath?: string;
 
-  constructor(options?: { ttlMs?: number; nowFn?: () => number }) {
+  constructor(options?: { ttlMs?: number; nowFn?: () => number; persistPath?: string }) {
     this.ttlMs = options?.ttlMs ?? DEVICE_PAIRING_TTL_MS;
     this.nowFn = options?.nowFn ?? (() => Date.now());
+    this.persistPath = options?.persistPath;
+    if (this.persistPath) {
+      this.loadFromDisk();
+    }
   }
 
-  private removeSession(pairId: string): void {
+  private loadFromDisk(): void {
+    if (!this.persistPath) return;
+    try {
+      if (!fs.existsSync(this.persistPath)) return;
+      const raw = fs.readFileSync(this.persistPath, 'utf8');
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) return;
+      const now = this.nowFn();
+      for (const item of parsed) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as Partial<PairingSessionInternal>;
+        if (
+          typeof rec.pairId !== 'string' ||
+          typeof rec.nonceHash !== 'string' ||
+          typeof rec.codeHash !== 'string' ||
+          typeof rec.expiresAtMs !== 'number' ||
+          typeof rec.status !== 'string'
+        ) {
+          continue;
+        }
+        const safeStatus: PairingSessionState =
+          rec.status === 'processing'
+            ? now < rec.expiresAtMs
+              ? 'pending'
+              : 'expired'
+            : rec.status === 'awaiting_exchange'
+              ? 'expired'
+              : (rec.status as PairingSessionState);
+        const restored: PairingSessionInternal = {
+          pairId: rec.pairId,
+          nonceHash: rec.nonceHash,
+          codeHash: rec.codeHash,
+          requestedDeviceId: rec.requestedDeviceId,
+          deviceName: typeof rec.deviceName === 'string' ? rec.deviceName : 'Linked Device',
+          osType:
+            rec.osType === 'Android' || rec.osType === 'iPhone' || rec.osType === 'Web'
+              ? rec.osType
+              : 'Web',
+          browserName: typeof rec.browserName === 'string' ? rec.browserName : 'Browser',
+          status: safeStatus,
+          createdAtMs: typeof rec.createdAtMs === 'number' ? rec.createdAtMs : now,
+          expiresAtMs: rec.expiresAtMs,
+          approvedUid: rec.approvedUid,
+          approvedDeviceId: rec.approvedDeviceId,
+          approvedEmailHint: rec.approvedEmailHint,
+          customTokenMode: rec.customTokenMode,
+          customTokenUnavailableReason: rec.customTokenUnavailableReason,
+          // Never persist raw customToken or exchangeCodePending to disk
+          customToken: null,
+          exchangeCodePending: null,
+          exchangeCodeHash: undefined,
+          exchangeExpiresAtMs: rec.exchangeExpiresAtMs,
+        };
+        this.sessions.set(restored.pairId, restored);
+        if (restored.status === 'pending' && now < restored.expiresAtMs) {
+          this.codeHashIndex.set(restored.codeHash, restored.pairId);
+        }
+      }
+      this.prune();
+    } catch (err) {
+      console.warn(
+        '[WAQAS PAIRING] Could not load persisted pairing sessions:',
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+  }
+
+  private saveToDisk(): void {
+    if (!this.persistPath) return;
+    try {
+      const dir = path.dirname(this.persistPath);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      const serializable = Array.from(this.sessions.values()).map((sess) => ({
+        pairId: sess.pairId,
+        nonceHash: sess.nonceHash,
+        codeHash: sess.codeHash,
+        requestedDeviceId: sess.requestedDeviceId,
+        deviceName: sess.deviceName,
+        osType: sess.osType,
+        browserName: sess.browserName,
+        status: sess.status,
+        createdAtMs: sess.createdAtMs,
+        expiresAtMs: sess.expiresAtMs,
+        approvedUid: sess.approvedUid,
+        approvedDeviceId: sess.approvedDeviceId,
+        approvedEmailHint: sess.approvedEmailHint,
+        customTokenMode: sess.customTokenMode,
+        customTokenUnavailableReason: sess.customTokenUnavailableReason,
+        exchangeExpiresAtMs: sess.exchangeExpiresAtMs,
+      }));
+      const tmpPath = `${this.persistPath}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(serializable), { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(tmpPath, this.persistPath);
+    } catch (err) {
+      console.warn(
+        '[WAQAS PAIRING] Could not persist pairing sessions:',
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+  }
+
+  private removeSession(pairId: string): boolean {
     const existing = this.sessions.get(pairId);
     if (existing) {
       if (this.codeHashIndex.get(existing.codeHash) === pairId) {
@@ -118,17 +230,21 @@ export class DevicePairingService {
       existing.exchangeCodePending = null;
       existing.exchangeCodeHash = undefined;
       this.sessions.delete(pairId);
+      return true;
     }
+    return false;
   }
 
   prune(): void {
     const now = this.nowFn();
+    let changed = false;
     for (const [id, sess] of this.sessions.entries()) {
       if (sess.status === 'pending' && now >= sess.expiresAtMs) {
         sess.status = 'expired';
         if (this.codeHashIndex.get(sess.codeHash) === id) {
           this.codeHashIndex.delete(sess.codeHash);
         }
+        changed = true;
       }
       if (
         sess.status === 'awaiting_exchange' &&
@@ -139,12 +255,19 @@ export class DevicePairingService {
         sess.customToken = null;
         sess.exchangeCodePending = null;
         sess.exchangeCodeHash = undefined;
+        changed = true;
       }
-      // Keep terminal states briefly for clear duplicate/expired error messages, then drop from RAM
-      const terminalCutoff = Math.max(sess.expiresAtMs, sess.exchangeExpiresAtMs || 0) + 60 * 1000;
+      // Keep terminal states for 15 minutes so re-scans return clear EXPIRED/ALREADY_USED/CANCELLED errors
+      const terminalCutoff =
+        Math.max(sess.expiresAtMs, sess.exchangeExpiresAtMs || 0) + TERMINAL_RETENTION_MS;
       if (now >= terminalCutoff) {
-        this.removeSession(id);
+        if (this.removeSession(id)) {
+          changed = true;
+        }
       }
+    }
+    if (changed) {
+      this.saveToDisk();
     }
   }
 
@@ -219,6 +342,7 @@ export class DevicePairingService {
 
     this.sessions.set(pairId, record);
     this.codeHashIndex.set(codeHash, pairId);
+    this.saveToDisk();
 
     return {
       pairId,
@@ -239,7 +363,8 @@ export class DevicePairingService {
     if (!sess || !timingSafeHexMatch(sess.nonceHash, sha256Hex(String(nonce || '').trim()))) {
       return { ok: true, cancelled: false };
     }
-    if (sess.status === 'pending' || sess.status === 'processing' || sess.status === 'awaiting_exchange') {
+    // Never cancel a session that has already been approved or consumed
+    if (sess.status === 'pending' || sess.status === 'processing') {
       sess.status = 'cancelled';
       sess.customToken = null;
       sess.exchangeCodePending = null;
@@ -247,6 +372,7 @@ export class DevicePairingService {
       if (this.codeHashIndex.get(sess.codeHash) === sess.pairId) {
         this.codeHashIndex.delete(sess.codeHash);
       }
+      this.saveToDisk();
       return { ok: true, cancelled: true };
     }
     return { ok: true, cancelled: false };
@@ -270,11 +396,19 @@ export class DevicePairingService {
     if (cleanCode.length === 8) {
       const targetCodeHash = sha256Hex(cleanCode);
       const pairId = this.codeHashIndex.get(targetCodeHash);
-      if (!pairId) return null;
-      const sess = this.sessions.get(pairId);
-      if (!sess) return null;
-      if (!timingSafeHexMatch(sess.codeHash, targetCodeHash)) return null;
-      return sess;
+      if (pairId) {
+        const sess = this.sessions.get(pairId);
+        if (sess && timingSafeHexMatch(sess.codeHash, targetCodeHash)) {
+          return sess;
+        }
+      }
+      // Also check retained terminal sessions so expired/used/cancelled codes return clear reasons
+      for (const sess of this.sessions.values()) {
+        if (timingSafeHexMatch(sess.codeHash, targetCodeHash)) {
+          return sess;
+        }
+      }
+      return null;
     }
 
     return null;
@@ -374,6 +508,27 @@ export class DevicePairingService {
   rejectLockedSession(session: PairingSessionInternal): void {
     session.status = 'rejected';
     session.customToken = null;
+    this.saveToDisk();
+  }
+
+  /**
+   * Releases a synchronously locked session back to 'pending' if an unexpected server error
+   * occurred before approval finalized, preventing codes from getting stuck in 'processing'.
+   */
+  releaseLockedSession(session: PairingSessionInternal): void {
+    if (session.status !== 'processing') return;
+    const now = this.nowFn();
+    if (now >= session.expiresAtMs) {
+      session.status = 'expired';
+      if (this.codeHashIndex.get(session.codeHash) === session.pairId) {
+        this.codeHashIndex.delete(session.codeHash);
+      }
+    } else {
+      session.status = 'pending';
+      this.codeHashIndex.set(session.codeHash, session.pairId);
+    }
+    session.customToken = null;
+    this.saveToDisk();
   }
 
   finalizeApproval(
@@ -435,6 +590,7 @@ export class DevicePairingService {
       session.exchangeCodePending = null;
       session.exchangeExpiresAtMs = undefined;
     }
+    this.saveToDisk();
     return { ok: true };
   }
 
@@ -442,6 +598,7 @@ export class DevicePairingService {
     httpStatus: number;
     body: {
       status: 'pending' | 'approved' | 'rejected' | 'expired' | 'cancelled';
+      code?: 'NOT_FOUND' | 'EXPIRED' | 'CANCELLED' | 'ALREADY_USED';
       serverNowMs: number;
       expiresAtMs?: number;
       deviceId?: string;
@@ -463,22 +620,30 @@ export class DevicePairingService {
     if (!sess || !timingSafeHexMatch(sess.nonceHash, sha256Hex(String(nonce || '').trim()))) {
       return {
         httpStatus: 404,
-        body: { status: 'expired', serverNowMs, error: 'Pairing session not found.' },
+        body: {
+          status: 'expired',
+          code: 'NOT_FOUND',
+          serverNowMs,
+          error: 'Pairing session not found.',
+        },
       };
     }
 
     if (sess.status === 'cancelled') {
       return {
         httpStatus: 200,
-        body: { status: 'cancelled', serverNowMs },
+        body: { status: 'cancelled', code: 'CANCELLED', serverNowMs },
       };
     }
 
     if (sess.status === 'expired' || (sess.status === 'pending' && serverNowMs >= sess.expiresAtMs)) {
-      sess.status = 'expired';
+      if (sess.status !== 'expired') {
+        sess.status = 'expired';
+        this.saveToDisk();
+      }
       return {
         httpStatus: 200,
-        body: { status: 'expired', serverNowMs },
+        body: { status: 'expired', code: 'EXPIRED', serverNowMs },
       };
     }
 
@@ -534,6 +699,7 @@ export class DevicePairingService {
         sess.customToken = null;
         sess.exchangeCodeHash = undefined;
       }
+      this.saveToDisk();
       return {
         httpStatus: 200,
         body: payload,
@@ -542,7 +708,12 @@ export class DevicePairingService {
 
     return {
       httpStatus: 410,
-      body: { status: 'expired', serverNowMs, error: 'Pairing token already consumed.' },
+      body: {
+        status: 'expired',
+        code: 'ALREADY_USED',
+        serverNowMs,
+        error: 'Pairing token already consumed.',
+      },
     };
   }
 
@@ -647,6 +818,7 @@ export class DevicePairingService {
     sess.customToken = null;
     sess.exchangeCodePending = null;
     sess.exchangeCodeHash = undefined;
+    this.saveToDisk();
     return result;
   }
 }
