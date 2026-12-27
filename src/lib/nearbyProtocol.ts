@@ -19,16 +19,20 @@ export const WAQAS_NEARBY_BLE_TX_CHAR = '77617161-7363-6861-742d-6e6561720003';
 export const WAQAS_NEARBY_BLE_RX_CHAR = '77617161-7363-6861-742d-6e6561720004';
 export const WAQAS_MULTIPEER_SERVICE_TYPE = 'waqas-nearby';
 
-export const WEBRTC_CHUNK_SIZE = 12 * 1024;
+export const WEBRTC_CHUNK_SIZE = 16 * 1024; // 16 KB SCTP-safe frame size for WebRTC DataChannel
+export const OFFLINE_STREAM_CHUNK_SIZE = 256 * 1024; // 256 KB logical streaming chunk (RAM-safe for 1 GB)
+export const INLINE_DATAURL_THRESHOLD_BYTES = 4 * 1024 * 1024; // Only <= 4 MB use legacy inline DataURL; > 4 MB always stream in 256 KB chunks
 export const BLE_CHUNK_SIZE = 160;
-export const MAX_NEARBY_FILE_BYTES = 25 * 1024 * 1024; // 25MB safety cap for local P2P memory
+export const MAX_NEARBY_FILE_BYTES = 1024 * 1024 * 1024; // 1 GB true streaming offline limit
 export const OFFLINE_INVITE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 export const MAX_COMPACT_QR_BYTES = 240; // Strictly keeps QR Version <= 7 (far below 2,953 byte QR limit)
 
 // Heartbeat tuning: generous timeout tolerates screen-lock/background throttling without dropping healthy links.
 export const HEARTBEAT_INTERVAL_MS = 15_000;
 export const HEARTBEAT_MISS_LIMIT = 4;
-export const MAX_RECONNECT_ATTEMPTS = 8;
+// After fast initial retries, transition display to "Waiting for Device" and KEEP retrying indefinitely at MAX_RECONNECT_DELAY_MS.
+export const FAST_RECONNECT_ATTEMPTS = 6;
+export const MAX_RECONNECT_ATTEMPTS = 8; // Retained for backward compatibility; auto-reconnect never permanently gives up.
 export const INITIAL_RECONNECT_DELAY_MS = 1_500;
 export const MAX_RECONNECT_DELAY_MS = 30_000;
 
@@ -99,6 +103,64 @@ export type NearbyWirePacket =
   | {
       kind: 'media-complete';
       transferId: string;
+    }
+  | {
+      kind: 'stream-start';
+      transferId: string;
+      messageId: string;
+      conversationId: string;
+      groupName?: string;
+      groupMemberIds?: string[];
+      senderId: string;
+      senderName: string;
+      msgType: Exclude<NearbyMessageType, 'text'>;
+      mediaName: string;
+      mediaMime: string;
+      mediaSize: number;
+      chunkSize: number;
+      totalChunks: number;
+      isEncrypted: boolean;
+      senderPublicKeyJwk?: string;
+      timestamp: number;
+    }
+  | {
+      kind: 'stream-chunk-frame';
+      transferId: string;
+      chunkIndex: number;
+      chunkByteLength: number;
+      frameIndex: number;
+      totalFrames: number;
+      /** IV (base64) sent on frameIndex 0 when isEncrypted=true */
+      iv?: string;
+      /** base64 slice of encrypted or raw 256 KB chunk */
+      data: string;
+    }
+  | {
+      kind: 'stream-ack';
+      transferId: string;
+      chunkIndex: number;
+      bytesWritten: number;
+    }
+  | {
+      kind: 'stream-control';
+      transferId: string;
+      action: 'pause' | 'resume' | 'cancel' | 'retry';
+      resumeFromChunk?: number;
+    }
+  | {
+      kind: 'stream-complete';
+      transferId: string;
+      sha256: string;
+      totalBytes: number;
+    }
+  | {
+      kind: 'stream-verified';
+      transferId: string;
+      messageId: string;
+      conversationId: string;
+      ok: boolean;
+      savedPath?: string;
+      error?: string;
     }
   | {
       kind: 'delivery-ack';
@@ -343,11 +405,51 @@ export function decodeOfflinePairingInput(rawInput: string): DecodedPairingInput
   throw new Error('Enter a valid 6 to 8 digit pairing code or scan a WAQAS pairing QR code.');
 }
 
+export function getConnectionStateLabel(state: string): string {
+  switch (state) {
+    case 'connected':
+      return 'Connected';
+    case 'reconnecting':
+      return 'Reconnecting';
+    case 'temporarily-disconnected':
+      return 'Temporarily Disconnected';
+    case 'waiting-for-device':
+      return 'Waiting for Device';
+    case 'manually-disconnected':
+      return 'Manually Disconnected';
+    case 'connecting':
+      return 'Connecting';
+    case 'request-sent':
+      return 'Request Sent';
+    case 'request-received':
+      return 'Approval Required';
+    case 'rejected':
+      return 'Rejected';
+    case 'blocked':
+      return 'Blocked';
+    case 'discovered':
+      return 'Ready';
+    default:
+      return 'Temporarily Disconnected';
+  }
+}
+
+export function isRecoveringPeerState(state?: string): boolean {
+  return (
+    state === 'reconnecting' ||
+    state === 'temporarily-disconnected' ||
+    state === 'waiting-for-device'
+  );
+}
+
 export function getTransportDisplayLabel(
   transport: NearbyTransportMethod,
   state: string
 ): string {
   if (state === 'reconnecting') return 'Reconnecting';
+  if (state === 'temporarily-disconnected') return 'Temporarily Disconnected';
+  if (state === 'waiting-for-device') return 'Waiting for Device';
+  if (state === 'manually-disconnected') return 'Manually Disconnected';
   if (state === 'disconnected') return 'Disconnected';
   if (state === 'rejected') return 'Rejected';
   if (state === 'blocked') return 'Blocked';
@@ -481,6 +583,9 @@ export function shouldPreservePeerStateOnDiscovery(state?: string): boolean {
     state === 'connected' ||
     state === 'connecting' ||
     state === 'reconnecting' ||
+    state === 'temporarily-disconnected' ||
+    state === 'waiting-for-device' ||
+    state === 'manually-disconnected' ||
     state === 'request-sent' ||
     state === 'request-received'
   );

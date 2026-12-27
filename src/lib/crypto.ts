@@ -117,6 +117,22 @@ async function deriveSharedAesKey(
   );
 }
 
+/**
+ * Reuses the user's existing ECDH P-256 identity key stored locally in IndexedDB
+ * to derive an AES-GCM-256 key for streaming large offline file chunks.
+ */
+export async function deriveSharedAesKeyForPeer(
+  myUid: string,
+  peerPublicKeyJwk: string
+): Promise<CryptoKey | null> {
+  try {
+    if (!myUid || !peerPublicKeyJwk) return null;
+    return await deriveSharedAesKey(myUid, peerPublicKeyJwk);
+  } catch {
+    return null;
+  }
+}
+
 export async function encryptDirectMessage(
   myUid: string,
   peerPublicKeyJwk: string,

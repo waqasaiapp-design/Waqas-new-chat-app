@@ -12,15 +12,19 @@ export type PairingSessionState =
   | 'pending'
   | 'processing'
   | 'approved'
+  | 'awaiting_exchange'
   | 'rejected'
   | 'cancelled'
   | 'expired'
   | 'consumed';
 
+export const PAIRING_EXCHANGE_TTL_MS = 60 * 1000;
+
 export interface PairingSessionInternal {
   pairId: string;
   nonceHash: string;
   codeHash: string;
+  requestedDeviceId?: string;
   deviceName: string;
   osType: 'Android' | 'iPhone' | 'Web';
   browserName: string;
@@ -30,6 +34,9 @@ export interface PairingSessionInternal {
   approvedUid?: string;
   approvedDeviceId?: string;
   approvedEmailHint?: string;
+  exchangeCodeHash?: string;
+  exchangeCodePending?: string | null;
+  exchangeExpiresAtMs?: number;
   customToken?: string | null;
   customTokenMode?: 'custom_token' | 'owner_reauth_required';
   customTokenUnavailableReason?: 'disabled_by_env' | 'iam_sign_blob_error';
@@ -50,6 +57,7 @@ export interface CreatePairingResult {
 export interface InspectPairingResult {
   ok: true;
   pairId: string;
+  requestedDeviceId?: string;
   deviceName: string;
   osType: 'Android' | 'iPhone' | 'Web';
   browserName: string;
@@ -107,6 +115,8 @@ export class DevicePairingService {
         this.codeHashIndex.delete(existing.codeHash);
       }
       existing.customToken = null;
+      existing.exchangeCodePending = null;
+      existing.exchangeCodeHash = undefined;
       this.sessions.delete(pairId);
     }
   }
@@ -120,8 +130,19 @@ export class DevicePairingService {
           this.codeHashIndex.delete(sess.codeHash);
         }
       }
+      if (
+        sess.status === 'awaiting_exchange' &&
+        typeof sess.exchangeExpiresAtMs === 'number' &&
+        now >= sess.exchangeExpiresAtMs
+      ) {
+        sess.status = 'expired';
+        sess.customToken = null;
+        sess.exchangeCodePending = null;
+        sess.exchangeCodeHash = undefined;
+      }
       // Keep terminal states briefly for clear duplicate/expired error messages, then drop from RAM
-      if (now >= sess.expiresAtMs + 60 * 1000) {
+      const terminalCutoff = Math.max(sess.expiresAtMs, sess.exchangeExpiresAtMs || 0) + 60 * 1000;
+      if (now >= terminalCutoff) {
         this.removeSession(id);
       }
     }
@@ -142,6 +163,7 @@ export class DevicePairingService {
     userAgent: string;
     requestedOs?: unknown;
     requestedName?: unknown;
+    requestedDeviceId?: unknown;
     previousPairId?: unknown;
     previousNonce?: unknown;
   }): CreatePairingResult {
@@ -162,6 +184,11 @@ export class DevicePairingService {
       params.requestedOs,
       params.requestedName
     );
+    const cleanRequestedDeviceId =
+      typeof params.requestedDeviceId === 'string' &&
+      /^[a-zA-Z0-9_-]{6,64}$/.test(params.requestedDeviceId.trim())
+        ? params.requestedDeviceId.trim()
+        : undefined;
 
     const pairId = crypto.randomBytes(16).toString('base64url');
     const nonce = crypto.randomBytes(24).toString('base64url');
@@ -181,6 +208,7 @@ export class DevicePairingService {
       pairId,
       nonceHash,
       codeHash,
+      requestedDeviceId: cleanRequestedDeviceId,
       deviceName,
       osType,
       browserName,
@@ -211,9 +239,11 @@ export class DevicePairingService {
     if (!sess || !timingSafeHexMatch(sess.nonceHash, sha256Hex(String(nonce || '').trim()))) {
       return { ok: true, cancelled: false };
     }
-    if (sess.status === 'pending' || sess.status === 'processing') {
+    if (sess.status === 'pending' || sess.status === 'processing' || sess.status === 'awaiting_exchange') {
       sess.status = 'cancelled';
       sess.customToken = null;
+      sess.exchangeCodePending = null;
+      sess.exchangeCodeHash = undefined;
       if (this.codeHashIndex.get(sess.codeHash) === sess.pairId) {
         this.codeHashIndex.delete(sess.codeHash);
       }
@@ -309,6 +339,7 @@ export class DevicePairingService {
     return {
       ok: true,
       pairId: sess!.pairId,
+      requestedDeviceId: sess!.requestedDeviceId,
       deviceName: sess!.deviceName,
       osType: sess!.osType,
       browserName: sess!.browserName,
@@ -394,6 +425,16 @@ export class DevicePairingService {
     session.customToken = data.customToken;
     session.customTokenMode = data.customTokenMode;
     session.customTokenUnavailableReason = data.customTokenUnavailableReason;
+    if (data.customToken && data.customTokenMode === 'custom_token') {
+      const exchangeCode = crypto.randomBytes(32).toString('base64url');
+      session.exchangeCodeHash = sha256Hex(exchangeCode);
+      session.exchangeCodePending = exchangeCode;
+      session.exchangeExpiresAtMs = now + PAIRING_EXCHANGE_TTL_MS;
+    } else {
+      session.exchangeCodeHash = undefined;
+      session.exchangeCodePending = null;
+      session.exchangeExpiresAtMs = undefined;
+    }
     return { ok: true };
   }
 
@@ -409,7 +450,8 @@ export class DevicePairingService {
       browserName?: string;
       approvedUid?: string;
       approvedEmailHint?: string;
-      customToken?: string | null;
+      exchangeCode?: string | null;
+      exchangeExpiresAtMs?: number;
       customTokenMode?: 'custom_token' | 'owner_reauth_required';
       customTokenUnavailableReason?: 'disabled_by_env' | 'iam_sign_blob_error';
       error?: string;
@@ -460,6 +502,12 @@ export class DevicePairingService {
     }
 
     if (sess.status === 'approved') {
+      const hasExchange = Boolean(
+        sess.customToken &&
+          sess.customTokenMode === 'custom_token' &&
+          sess.exchangeCodePending &&
+          sess.exchangeCodeHash
+      );
       const payload = {
         status: 'approved' as const,
         serverNowMs,
@@ -469,15 +517,22 @@ export class DevicePairingService {
         browserName: sess.browserName,
         approvedUid: sess.approvedUid,
         approvedEmailHint: sess.approvedEmailHint || '',
-        customToken: sess.customToken || null,
+        exchangeCode: hasExchange ? sess.exchangeCodePending! : null,
+        exchangeExpiresAtMs: hasExchange ? sess.exchangeExpiresAtMs : undefined,
         customTokenMode: sess.customTokenMode || 'owner_reauth_required',
         customTokenUnavailableReason: sess.customTokenUnavailableReason,
       };
-      // Single-use guarantee: consume & burn immediately upon retrieval
-      sess.status = 'consumed';
-      sess.customToken = null;
+      // Single-use guarantee: never emit raw customToken on GET, and burn exchangeCodePending immediately
+      sess.exchangeCodePending = null;
       if (this.codeHashIndex.get(sess.codeHash) === sess.pairId) {
         this.codeHashIndex.delete(sess.codeHash);
+      }
+      if (hasExchange) {
+        sess.status = 'awaiting_exchange';
+      } else {
+        sess.status = 'consumed';
+        sess.customToken = null;
+        sess.exchangeCodeHash = undefined;
       }
       return {
         httpStatus: 200,
@@ -489,5 +544,109 @@ export class DevicePairingService {
       httpStatus: 410,
       body: { status: 'expired', serverNowMs, error: 'Pairing token already consumed.' },
     };
+  }
+
+  /**
+   * Exchanges a single-use short-lived exchangeCode (delivered once on approval poll)
+   * over POST for the server-minted Firebase custom token, burning the session atomically.
+   */
+  exchangeToken(
+    pairId: string,
+    nonce: string,
+    exchangeCode: string
+  ):
+    | {
+        ok: true;
+        httpStatus: 200;
+        customToken: string;
+        deviceId: string;
+        deviceName: string;
+        osType: 'Android' | 'iPhone' | 'Web';
+        browserName: string;
+        approvedUid: string;
+        approvedEmailHint: string;
+      }
+    | PairingErrorResult {
+    this.prune();
+    const cleanPairId = String(pairId || '').trim();
+    const cleanNonce = String(nonce || '').trim();
+    const cleanExchange = String(exchangeCode || '').trim();
+    if (!cleanPairId || !cleanNonce || !cleanExchange) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_INPUT',
+        error: 'Missing pairing exchange credentials.',
+      };
+    }
+
+    const sess = this.sessions.get(cleanPairId);
+    if (!sess || !timingSafeHexMatch(sess.nonceHash, sha256Hex(cleanNonce))) {
+      return {
+        ok: false,
+        httpStatus: 404,
+        code: 'NOT_FOUND',
+        error: 'Pairing exchange session not found.',
+      };
+    }
+    if (sess.status === 'cancelled') {
+      return {
+        ok: false,
+        httpStatus: 410,
+        code: 'CANCELLED',
+        error: 'Pairing session was cancelled.',
+      };
+    }
+    const now = this.nowFn();
+    if (
+      sess.status === 'expired' ||
+      (typeof sess.exchangeExpiresAtMs === 'number' && now >= sess.exchangeExpiresAtMs)
+    ) {
+      sess.status = 'expired';
+      sess.customToken = null;
+      sess.exchangeCodeHash = undefined;
+      return {
+        ok: false,
+        httpStatus: 410,
+        code: 'EXPIRED',
+        error: 'Pairing exchange token expired. Generate a fresh QR code and retry.',
+      };
+    }
+    if (sess.status !== 'awaiting_exchange' || !sess.exchangeCodeHash || !sess.customToken) {
+      return {
+        ok: false,
+        httpStatus: 410,
+        code: 'ALREADY_USED',
+        error: 'Pairing exchange token has already been used.',
+      };
+    }
+    if (!timingSafeHexMatch(sess.exchangeCodeHash, sha256Hex(cleanExchange))) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'INVALID_INPUT',
+        error: 'Invalid pairing exchange code.',
+      };
+    }
+
+    const customToken = sess.customToken;
+    const result = {
+      ok: true as const,
+      httpStatus: 200 as const,
+      customToken,
+      deviceId: sess.approvedDeviceId || '',
+      deviceName: sess.deviceName,
+      osType: sess.osType,
+      browserName: sess.browserName,
+      approvedUid: sess.approvedUid || '',
+      approvedEmailHint: sess.approvedEmailHint || '',
+    };
+
+    // Burn permanently — zero replay possible
+    sess.status = 'consumed';
+    sess.customToken = null;
+    sess.exchangeCodePending = null;
+    sess.exchangeCodeHash = undefined;
+    return result;
   }
 }

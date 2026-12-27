@@ -20,6 +20,7 @@ import {
   decodeOfflinePairingToken,
   encodeCompactInviteToken,
   encodeOfflinePairingToken,
+  FAST_RECONNECT_ATTEMPTS,
   generatePairingCode,
   getApproxRangeForTransport,
   getReconnectBackoffMs,
@@ -27,8 +28,8 @@ import {
   HEARTBEAT_INTERVAL_MS,
   HEARTBEAT_MISS_LIMIT,
   isHeartbeatPacket,
+  isRecoveringPeerState,
   isValidCallSignalPacket,
-  MAX_RECONNECT_ATTEMPTS,
   NearbyWirePacket,
   normalizePairingCode,
   OFFLINE_INVITE_TTL_MS,
@@ -49,6 +50,22 @@ import {
   saveNearbyPeer,
   updateNearbyMessageStatus,
 } from './nearbyStore';
+import { deriveSharedAesKeyForPeer } from './crypto';
+import {
+  base64ToBytesChunk,
+  bytesToBase64Chunk,
+  calculateChunkCount,
+  computeTransferRateAndEta,
+  decryptStreamChunk,
+  encryptStreamChunk,
+  MAX_STREAM_FILE_BYTES,
+  OfflineStreamFileWriter,
+  sanitizeOfflineFilename,
+  STREAM_CHUNK_BYTES,
+  STREAM_FRAME_BYTES,
+  StreamingSha256,
+  triggerLocalBlobDownload,
+} from './nearbyLargeTransfer';
 
 export interface WaqasNearbyNativeBridge {
   getPlatformInfo(): Promise<{
@@ -120,6 +137,14 @@ export interface WaqasNearbyNativeBridge {
   }): Promise<{ ok: boolean }>;
   setAudioRoute?(options: { speaker: boolean }): Promise<{ ok: boolean; speaker: boolean }>;
   resetAudioRoute?(): Promise<void>;
+  /** Native Android Wi-Fi Direct 256 KB streaming transfer helpers (no internet/cloud) */
+  pickAndSendLargeFile?(transferId: string): boolean;
+  connectWifiDirectPeer?(deviceAddress: string): boolean;
+  pauseTransfer?(transferId: string): boolean;
+  resumeTransfer?(transferId: string): boolean;
+  cancelTransfer?(transferId: string): boolean;
+  retryTransfer?(transferId: string): boolean;
+  getTransferStatusJson?(): string;
   addListener?(
     eventName: string,
     listener: (data: Record<string, unknown>) => void
@@ -159,6 +184,52 @@ interface IncomingTransferBuffer {
   chunks: string[];
   receivedCount: number;
   lastProgressEmitAt: number;
+}
+
+interface OutgoingStreamState {
+  transferId: string;
+  messageId: string;
+  targetPeerId: string;
+  conversationId: string;
+  groupName?: string;
+  groupMemberIds?: string[];
+  msgType: Exclude<NearbyMessageType, 'text'>;
+  file: File;
+  mediaName: string;
+  mediaMime: string;
+  mediaSize: number;
+  chunkSize: number;
+  totalChunks: number;
+  nextChunkIndex: number;
+  bytesTransferred: number;
+  activeElapsedMs: number;
+  segmentStartMs: number;
+  isEncrypted: boolean;
+  aesKey: CryptoKey | null;
+  hasher: StreamingSha256;
+  paused: boolean;
+  cancelled: boolean;
+  running: boolean;
+  timestamp: number;
+}
+
+interface IncomingStreamState {
+  header: Extract<NearbyWirePacket, { kind: 'stream-start' }>;
+  writer: OfflineStreamFileWriter;
+  hasher: StreamingSha256;
+  aesKey: CryptoKey | null;
+  expectedChunkIndex: number;
+  currentChunkFrames: string[];
+  currentChunkReceived: number;
+  currentChunkIv?: string;
+  currentChunkByteLength: number;
+  bytesReceived: number;
+  activeElapsedMs: number;
+  segmentStartMs: number;
+  lastProgressEmitAt: number;
+  paused: boolean;
+  cancelled: boolean;
+  initPromise: Promise<void>;
 }
 
 interface ActiveInviteController {
@@ -428,6 +499,8 @@ export class NearbyTransportManager {
   private pendingOfferSessions = new Map<string, WebRtcPeerSession>();
   private bleSessions = new Map<string, BleGattSession>();
   private transferBuffers = new Map<string, IncomingTransferBuffer>();
+  private outgoingStreams = new Map<string, OutgoingStreamState>();
+  private incomingStreams = new Map<string, IncomingStreamState>();
   private bleTextBuffers = new Map<string, string>();
   private seenMessageIds = new Set<string>();
   private seenTransferIds = new Set<string>();
@@ -437,6 +510,7 @@ export class NearbyTransportManager {
 
   // Persistent connection lifecycle state
   private manualDisconnectPeers = new Set<string>();
+  private manualDisconnectLoaded = false;
   private inFlightConnectPeers = new Set<string>();
   private reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private reconnectAttempts = new Map<string, number>();
@@ -444,6 +518,10 @@ export class NearbyTransportManager {
   private missedHeartbeats = new Map<string, number>();
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private heartbeatSeq = 0;
+  private lifecycleListenersAttached = false;
+  private lifecycleRemovers: Array<() => void> = [];
+  private nativeWifiStatusListenerAttached = false;
+  private nativeWifiStatusRemover: (() => void) | null = null;
 
   private events: NearbyTransportEvents = {};
   private myIdentity: NearbyPublicIdentity | null = null;
@@ -452,15 +530,85 @@ export class NearbyTransportManager {
   private activeInvite: ActiveInviteController | null = null;
   private broadcastChannel: BroadcastChannel | null = null;
 
+  private static readonly MANUAL_DISCONNECT_STORAGE_KEY = 'waqas_nearby_manual_disconnect_v1';
+
+  private loadManualDisconnectPeers() {
+    if (this.manualDisconnectLoaded) return;
+    this.manualDisconnectLoaded = true;
+    try {
+      if (typeof localStorage === 'undefined') return;
+      const raw = localStorage.getItem(NearbyTransportManager.MANUAL_DISCONNECT_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        parsed.forEach((id) => {
+          if (typeof id === 'string' && id) this.manualDisconnectPeers.add(id);
+        });
+      }
+    } catch {
+      // Ignore storage access restrictions
+    }
+  }
+
+  private persistManualDisconnectPeers() {
+    try {
+      if (typeof localStorage === 'undefined') return;
+      localStorage.setItem(
+        NearbyTransportManager.MANUAL_DISCONNECT_STORAGE_KEY,
+        JSON.stringify(Array.from(this.manualDisconnectPeers))
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
+  private setManualDisconnect(peerId: string, manual: boolean) {
+    this.loadManualDisconnectPeers();
+    if (manual) {
+      this.manualDisconnectPeers.add(peerId);
+    } else {
+      this.manualDisconnectPeers.delete(peerId);
+    }
+    this.persistManualDisconnectPeers();
+  }
+
+  private getAndroidWifiDirectBridge(): {
+    startPersistentKeepAlive?: () => boolean;
+    reconnectSavedPeer?: (deviceAddress: string) => boolean;
+    disconnectPeer?: () => boolean;
+    forgetPairedPeer?: (deviceAddress: string) => boolean;
+    isIgnoringBatteryOptimizations?: () => boolean;
+    requestIgnoreBatteryOptimizations?: () => boolean;
+  } | null {
+    if (typeof window === 'undefined') return null;
+    return (
+      (
+        window as unknown as {
+          WaqasWifiDirectBridge?: {
+            startPersistentKeepAlive?: () => boolean;
+            reconnectSavedPeer?: (deviceAddress: string) => boolean;
+            disconnectPeer?: () => boolean;
+            forgetPairedPeer?: (deviceAddress: string) => boolean;
+            isIgnoringBatteryOptimizations?: () => boolean;
+            requestIgnoreBatteryOptimizations?: () => boolean;
+          };
+        }
+      ).WaqasWifiDirectBridge || null
+    );
+  }
+
   configure(params: {
     identity: NearbyPublicIdentity;
     settings: NearbySettings;
     events: NearbyTransportEvents;
   }) {
+    this.loadManualDisconnectPeers();
     this.myIdentity = params.identity;
     this.settings = params.settings;
     this.events = params.events;
     this.initBroadcastChannel();
+    this.attachLifecycleListeners();
+    this.attachAndroidWifiDirectStatusListener();
     void this.attachNativeListeners();
     this.emitPeers();
 
@@ -479,6 +627,149 @@ export class NearbyTransportManager {
     this.events = {};
   }
 
+  private attachLifecycleListeners() {
+    if (this.lifecycleListenersAttached || typeof window === 'undefined') return;
+    this.lifecycleListenersAttached = true;
+
+    const handleWakeOrOnline = () => {
+      // Never disconnect on background/screen lock. On wake/return/Wi-Fi recovery,
+      // grant heartbeat grace and immediately probe/reconnect paired peers.
+      this.peersMap.forEach((peer) => {
+        if (this.manualDisconnectPeers.has(peer.peerId) || peer.blocked) return;
+        if (peer.state === 'connected') {
+          this.missedHeartbeats.set(peer.peerId, 0);
+          void this.sendRawPacket(peer.peerId, {
+            kind: 'heartbeat-ping',
+            seq: ++this.heartbeatSeq,
+            sentAt: Date.now(),
+          }).catch(() => {});
+        } else if (isRecoveringPeerState(peer.state)) {
+          this.cancelAutoReconnect(peer.peerId);
+          void this.attemptAutoReconnect(peer.peerId);
+        }
+      });
+      this.startHeartbeatMonitor();
+    };
+
+    const onVisibility = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        handleWakeOrOnline();
+      }
+    };
+
+    window.addEventListener('online', handleWakeOrOnline);
+    window.addEventListener('focus', handleWakeOrOnline);
+    window.addEventListener('pageshow', handleWakeOrOnline);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibility);
+    }
+
+    this.lifecycleRemovers.push(() => {
+      window.removeEventListener('online', handleWakeOrOnline);
+      window.removeEventListener('focus', handleWakeOrOnline);
+      window.removeEventListener('pageshow', handleWakeOrOnline);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibility);
+      }
+    });
+  }
+
+  private attachAndroidWifiDirectStatusListener() {
+    if (this.nativeWifiStatusListenerAttached || typeof window === 'undefined') return;
+    this.nativeWifiStatusListenerAttached = true;
+
+    const onNativeStatus = (ev: Event) => {
+      const detail = (ev as CustomEvent<Record<string, unknown>>).detail || {};
+      const nativeState = String(detail.state || '');
+      const deviceAddress =
+        typeof detail.deviceAddress === 'string' && detail.deviceAddress
+          ? detail.deviceAddress
+          : undefined;
+      const peerIdFromDetail =
+        typeof detail.peerId === 'string' && detail.peerId ? detail.peerId : undefined;
+
+      const targetPeers = Array.from(this.peersMap.values()).filter((p) => {
+        if (peerIdFromDetail && p.peerId === peerIdFromDetail) return true;
+        if (deviceAddress && p.nativeDeviceAddress === deviceAddress) return true;
+        return p.transport === 'wifi-direct';
+      });
+      if (targetPeers.length === 0) return;
+
+      const now = Date.now();
+      targetPeers.forEach((peer) => {
+        if (peer.blocked) return;
+        if (nativeState === 'connected') {
+          this.setManualDisconnect(peer.peerId, false);
+          this.cancelAutoReconnect(peer.peerId);
+          this.markPeerAlive(peer.peerId);
+          this.startHeartbeatMonitor();
+          void this.upsertPeer({
+            ...peer,
+            nativeDeviceAddress: deviceAddress || peer.nativeDeviceAddress,
+            manuallyDisconnected: false,
+            state: 'connected',
+            transportStatusLabel: getTransportDisplayLabel('wifi-direct', 'connected'),
+            pairedAt: peer.pairedAt || now,
+            lastSeenAt: now,
+            lastConnectedAt: now,
+          });
+        } else if (nativeState === 'manually_disconnected') {
+          this.setManualDisconnect(peer.peerId, true);
+          this.cancelAutoReconnect(peer.peerId);
+          void this.upsertPeer({
+            ...peer,
+            nativeDeviceAddress: deviceAddress || peer.nativeDeviceAddress,
+            manuallyDisconnected: true,
+            state: 'manually-disconnected',
+            transportStatusLabel: 'Manually Disconnected',
+            lastSeenAt: now,
+          });
+          this.stopHeartbeatMonitorIfIdle();
+        } else if (nativeState === 'reconnecting' || nativeState === 'connecting') {
+          if (this.manualDisconnectPeers.has(peer.peerId)) return;
+          void this.upsertPeer({
+            ...peer,
+            nativeDeviceAddress: deviceAddress || peer.nativeDeviceAddress,
+            manuallyDisconnected: false,
+            state: 'reconnecting',
+            transportStatusLabel: 'Reconnecting',
+            lastSeenAt: now,
+          });
+        } else if (nativeState === 'waiting_for_device') {
+          if (this.manualDisconnectPeers.has(peer.peerId)) return;
+          void this.upsertPeer({
+            ...peer,
+            nativeDeviceAddress: deviceAddress || peer.nativeDeviceAddress,
+            manuallyDisconnected: false,
+            state: 'waiting-for-device',
+            transportStatusLabel: 'Waiting for Device',
+            lastSeenAt: now,
+          });
+        } else if (
+          nativeState === 'temporarily_disconnected' ||
+          nativeState === 'disconnected' ||
+          nativeState === 'connect_failed'
+        ) {
+          if (this.manualDisconnectPeers.has(peer.peerId)) return;
+          void this.upsertPeer({
+            ...peer,
+            nativeDeviceAddress: deviceAddress || peer.nativeDeviceAddress,
+            manuallyDisconnected: false,
+            state: 'temporarily-disconnected',
+            transportStatusLabel: 'Temporarily Disconnected',
+            lastSeenAt: now,
+          });
+          this.scheduleAutoReconnect(peer.peerId, 'Temporary Wi-Fi Direct interruption');
+        }
+      });
+    };
+
+    window.addEventListener('waqas:nearby-native-status', onNativeStatus);
+    this.nativeWifiStatusRemover = () => {
+      window.removeEventListener('waqas:nearby-native-status', onNativeStatus);
+    };
+  }
+
   private markPeerAlive(peerId: string) {
     this.lastPeerActivityAt.set(peerId, Date.now());
     this.missedHeartbeats.set(peerId, 0);
@@ -495,7 +786,11 @@ export class NearbyTransportManager {
   private stopHeartbeatMonitorIfIdle() {
     let hasActive = false;
     this.peersMap.forEach((peer) => {
-      if (peer.state === 'connected' || peer.state === 'reconnecting') {
+      if (
+        peer.state === 'connected' ||
+        peer.state === 'reconnecting' ||
+        peer.state === 'temporarily-disconnected'
+      ) {
         hasActive = true;
       }
     });
@@ -570,36 +865,40 @@ export class NearbyTransportManager {
     if (this.reconnectTimers.has(peerId)) return;
 
     const nextAttempt = (this.reconnectAttempts.get(peerId) ?? 0) + 1;
-    if (nextAttempt > MAX_RECONNECT_ATTEMPTS) {
-      this.cancelAutoReconnect(peerId);
-      void this.upsertPeer({
-        ...existing,
-        state: 'disconnected',
-        transportStatusLabel: 'Disconnected',
-        lastSeenAt: Date.now(),
-      });
-      void appendNearbyHistory({
-        id: `hist_${Date.now()}_${peerId}`,
-        peerId,
-        deviceName: existing.deviceName,
-        username: existing.username,
-        transport: existing.transport,
-        event: 'disconnected',
-        note: reason || 'Could not restore connection after retries',
-        timestamp: Date.now(),
-      });
-      this.stopHeartbeatMonitorIfIdle();
-      return;
-    }
-
     this.reconnectAttempts.set(peerId, nextAttempt);
-    if (existing.state !== 'reconnecting') {
+
+    // Never permanently give up or forget a paired peer!
+    // During fast retries show "Reconnecting"; afterwards keep polling every MAX_RECONNECT_DELAY_MS
+    // and show "Waiting for Device" honestly until either reconnected or manually disconnected.
+    const nextState: NearbyConnectionState =
+      nextAttempt <= FAST_RECONNECT_ATTEMPTS ? 'reconnecting' : 'waiting-for-device';
+    const nextLabel =
+      nextState === 'reconnecting' ? 'Reconnecting' : 'Waiting for Device';
+
+    if (existing.state !== nextState) {
       void this.upsertPeer({
         ...existing,
-        state: 'reconnecting',
-        transportStatusLabel: 'Reconnecting',
+        manuallyDisconnected: false,
+        state: nextState,
+        transportStatusLabel: nextLabel,
         lastSeenAt: Date.now(),
       });
+      if (nextAttempt === 1 || nextAttempt === FAST_RECONNECT_ATTEMPTS + 1) {
+        void appendNearbyHistory({
+          id: `hist_${Date.now()}_${peerId}`,
+          peerId,
+          deviceName: existing.deviceName,
+          username: existing.username,
+          transport: existing.transport,
+          event: nextState,
+          note:
+            reason ||
+            (nextState === 'waiting-for-device'
+              ? 'Waiting for paired device to return in range'
+              : 'Temporary connection drop; reconnecting automatically'),
+          timestamp: Date.now(),
+        }).catch(() => {});
+      }
     }
 
     const delayMs = getReconnectBackoffMs(nextAttempt);
@@ -619,16 +918,33 @@ export class NearbyTransportManager {
       return;
     }
 
+    // 1. Native Android Wi-Fi Direct saved-peer reconnection (works across screen-off / range return)
+    const androidWd = this.getAndroidWifiDirectBridge();
+    if (peer.transport === 'wifi-direct' && androidWd?.reconnectSavedPeer && peer.nativeDeviceAddress) {
+      try {
+        androidWd.reconnectSavedPeer(peer.nativeDeviceAddress);
+      } catch {
+        // Keep retrying below
+      }
+      this.scheduleAutoReconnect(peerId, 'Waiting for Wi-Fi Direct peer to return in range');
+      return;
+    }
+
+    // 2. Capacitor native Nearby / Multipeer bridge reconnection
     const bridge = getNativeBridge();
     if (bridge && peer.transport !== 'webrtc-local-p2p' && peer.transport !== 'web-bluetooth' && this.myIdentity) {
       try {
         await bridge.reconnectPeer({ peerId, identity: this.myIdentity });
       } catch {
         this.scheduleAutoReconnect(peerId, 'Temporary wireless drop');
+        return;
       }
+      // Keep monitoring in case native connect does not immediately emit connected
+      this.scheduleAutoReconnect(peerId, 'Waiting for paired device response');
       return;
     }
 
+    // 3. Web Bluetooth GATT automatic reconnect
     if (peer.transport === 'web-bluetooth') {
       const ble = this.bleSessions.get(peerId);
       if (ble?.device?.gatt) {
@@ -641,6 +957,7 @@ export class NearbyTransportManager {
             this.markPeerAlive(peerId);
             await this.upsertPeer({
               ...peer,
+              manuallyDisconnected: false,
               state: 'connected',
               transportStatusLabel: getTransportDisplayLabel('web-bluetooth', 'connected'),
               lastSeenAt: Date.now(),
@@ -650,13 +967,14 @@ export class NearbyTransportManager {
             return;
           }
         } catch {
-          // Retry with backoff
+          // Retry with capped backoff
         }
         this.scheduleAutoReconnect(peerId, 'Bluetooth temporarily out of reach');
         return;
       }
     }
 
+    // 4. WebRTC Local P2P ICE restart / recovery
     if (peer.transport === 'webrtc-local-p2p') {
       const rtc = this.webRtcSessions.get(peerId);
       if (rtc?.dc && rtc.dc.readyState === 'open') {
@@ -664,6 +982,7 @@ export class NearbyTransportManager {
         this.markPeerAlive(peerId);
         await this.upsertPeer({
           ...peer,
+          manuallyDisconnected: false,
           state: 'connected',
           transportStatusLabel: getTransportDisplayLabel('webrtc-local-p2p', 'connected'),
           lastSeenAt: Date.now(),
@@ -683,15 +1002,19 @@ export class NearbyTransportManager {
       }
     }
 
-    // No live socket/device handle left to recover — stop retrying cleanly.
-    this.cancelAutoReconnect(peerId);
-    await this.upsertPeer({
-      ...peer,
-      state: 'disconnected',
-      transportStatusLabel: 'Disconnected',
-      lastSeenAt: Date.now(),
-    });
-    this.stopHeartbeatMonitorIfIdle();
+    // No live socket handle yet — keep the paired device remembered in "Waiting for Device"
+    // and continue periodic checks (never forget the peer or stop retrying until manual Disconnect).
+    const currentAttempts = this.reconnectAttempts.get(peerId) ?? 0;
+    if (currentAttempts >= FAST_RECONNECT_ATTEMPTS && peer.state !== 'waiting-for-device') {
+      await this.upsertPeer({
+        ...peer,
+        manuallyDisconnected: false,
+        state: 'waiting-for-device',
+        transportStatusLabel: 'Waiting for Device',
+        lastSeenAt: Date.now(),
+      });
+    }
+    this.scheduleAutoReconnect(peerId, 'Waiting for paired device to come back online/in range');
   }
 
   private async waitUntilReady(timeoutMs = 7000): Promise<NearbyPublicIdentity> {
@@ -838,30 +1161,60 @@ export class NearbyTransportManager {
   }
 
   seedStoredPeers(stored: NearbyPeer[]) {
+    this.loadManualDisconnectPeers();
     stored.forEach((p) => {
-      // Never overwrite an active live in-memory session when returning to the Nearby tab.
+      // Never overwrite an active or recovering live in-memory session when returning to the Nearby tab.
       const existing = this.peersMap.get(p.peerId);
       if (
         existing &&
         (existing.state === 'connected' ||
           existing.state === 'connecting' ||
-          existing.state === 'reconnecting')
+          isRecoveringPeerState(existing.state))
       ) {
         return;
       }
+
+      const isManual =
+        Boolean(p.manuallyDisconnected) ||
+        p.state === 'manually-disconnected' ||
+        this.manualDisconnectPeers.has(p.peerId);
+
+      if (isManual && !this.manualDisconnectPeers.has(p.peerId)) {
+        this.manualDisconnectPeers.add(p.peerId);
+      }
+
+      const wasPaired = Boolean(p.pairedAt || p.lastConnectedAt);
+      let nextState: NearbyConnectionState;
+      if (p.blocked) {
+        nextState = 'blocked';
+      } else if (isManual) {
+        nextState = 'manually-disconnected';
+      } else if (
+        wasPaired &&
+        (p.state === 'connected' ||
+          p.state === 'connecting' ||
+          isRecoveringPeerState(p.state) ||
+          p.state === 'disconnected')
+      ) {
+        nextState = 'waiting-for-device';
+      } else {
+        nextState = p.state;
+      }
+
       const normalized: NearbyPeer = {
         ...p,
-        state:
-          p.blocked
-            ? 'blocked'
-            : p.state === 'connected' || p.state === 'connecting' || p.state === 'reconnecting'
-              ? 'disconnected'
-              : p.state,
+        manuallyDisconnected: isManual,
+        state: nextState,
         transportStatusLabel: p.blocked
           ? 'Blocked'
-          : getTransportDisplayLabel(p.transport, 'disconnected'),
+          : getTransportDisplayLabel(p.transport, nextState),
       };
       this.peersMap.set(p.peerId, normalized);
+
+      // Automatically attempt to restore remembered paired devices that were NOT manually disconnected.
+      if (nextState === 'waiting-for-device' && !isManual && !p.blocked) {
+        this.scheduleAutoReconnect(p.peerId, 'Restoring previous paired connection');
+      }
     });
     this.emitPeers();
   }
@@ -1011,14 +1364,22 @@ export class NearbyTransportManager {
 
       this.inFlightConnectPeers.delete(peerId);
       if (state === 'connected') {
-        this.manualDisconnectPeers.delete(peerId);
+        this.setManualDisconnect(peerId, false);
         this.cancelAutoReconnect(peerId);
         this.markPeerAlive(peerId);
         this.startHeartbeatMonitor();
-      } else if (state === 'disconnected') {
+      } else if (state === 'manually-disconnected') {
+        this.setManualDisconnect(peerId, true);
         this.cancelAutoReconnect(peerId);
         this.stopHeartbeatMonitorIfIdle();
-      } else if (state === 'reconnecting') {
+      } else if (state === 'disconnected' || state === 'temporarily-disconnected') {
+        if (!this.manualDisconnectPeers.has(peerId)) {
+          this.handleUnexpectedDrop(peerId, 'Temporary wireless interruption');
+          return;
+        }
+        this.cancelAutoReconnect(peerId);
+        this.stopHeartbeatMonitorIfIdle();
+      } else if (isRecoveringPeerState(state)) {
         this.startHeartbeatMonitor();
       }
 
@@ -1030,6 +1391,8 @@ export class NearbyTransportManager {
         ...existing,
         transport,
         state,
+        manuallyDisconnected: state === 'manually-disconnected' ? true : existing.manuallyDisconnected,
+        pairedAt: state === 'connected' ? existing.pairedAt || Date.now() : existing.pairedAt,
         transportStatusLabel: getTransportDisplayLabel(transport, state),
         lastSeenAt: Date.now(),
         lastConnectedAt: state === 'connected' ? Date.now() : existing.lastConnectedAt,
@@ -1046,9 +1409,15 @@ export class NearbyTransportManager {
             ? 'connected'
             : state === 'reconnecting'
               ? 'reconnecting'
-              : state === 'rejected'
-                ? 'request-rejected'
-                : 'disconnected',
+              : state === 'temporarily-disconnected'
+                ? 'temporarily-disconnected'
+                : state === 'waiting-for-device'
+                  ? 'waiting-for-device'
+                  : state === 'manually-disconnected'
+                    ? 'manually-disconnected'
+                    : state === 'rejected'
+                      ? 'request-rejected'
+                      : 'disconnected',
         note: updated.transportStatusLabel,
         timestamp: Date.now(),
       }).catch(() => {});
@@ -1220,14 +1589,14 @@ export class NearbyTransportManager {
       device.addEventListener('gattserverdisconnected', () => {
         const existing = this.peersMap.get(peerId);
         if (this.manualDisconnectPeers.has(peerId)) {
-          this.manualDisconnectPeers.delete(peerId);
           this.bleSessions.delete(peerId);
           this.cancelAutoReconnect(peerId);
           if (existing) {
             this.upsertPeer({
               ...existing,
-              state: 'disconnected',
-              transportStatusLabel: 'Disconnected',
+              manuallyDisconnected: true,
+              state: 'manually-disconnected',
+              transportStatusLabel: 'Manually Disconnected',
               lastSeenAt: Date.now(),
             });
           }
@@ -1238,7 +1607,7 @@ export class NearbyTransportManager {
         this.handleUnexpectedDrop(peerId, 'Bluetooth link temporarily dropped');
       });
 
-      this.manualDisconnectPeers.delete(peerId);
+      this.setManualDisconnect(peerId, false);
       this.cancelAutoReconnect(peerId);
       this.markPeerAlive(peerId);
       this.startHeartbeatMonitor();
@@ -2224,8 +2593,9 @@ export class NearbyTransportManager {
         this.cancelAutoReconnect(session.peerId);
         this.upsertPeer({
           ...existing,
-          state: 'disconnected',
-          transportStatusLabel: 'Disconnected',
+          manuallyDisconnected: true,
+          state: 'manually-disconnected',
+          transportStatusLabel: 'Manually Disconnected',
           lastSeenAt: Date.now(),
         });
         this.stopHeartbeatMonitorIfIdle();
@@ -2250,13 +2620,15 @@ export class NearbyTransportManager {
     if (!existing) return;
 
     if (rtcState === 'connected') {
-      this.manualDisconnectPeers.delete(peerId);
+      this.setManualDisconnect(peerId, false);
       this.cancelAutoReconnect(peerId);
       this.markPeerAlive(peerId);
       this.startHeartbeatMonitor();
       if (existing.state !== 'connected') {
         this.upsertPeer({
           ...existing,
+          manuallyDisconnected: false,
+          pairedAt: existing.pairedAt || Date.now(),
           state: 'connected',
           transportStatusLabel: getTransportDisplayLabel(existing.transport, 'connected'),
           lastSeenAt: Date.now(),
@@ -2280,11 +2652,12 @@ export class NearbyTransportManager {
 
     if (this.manualDisconnectPeers.has(peerId)) {
       this.cancelAutoReconnect(peerId);
-      if (existing.state !== 'disconnected') {
+      if (existing.state !== 'manually-disconnected') {
         this.upsertPeer({
           ...existing,
-          state: 'disconnected',
-          transportStatusLabel: 'Disconnected',
+          manuallyDisconnected: true,
+          state: 'manually-disconnected',
+          transportStatusLabel: 'Manually Disconnected',
           lastSeenAt: Date.now(),
         });
       }
@@ -2399,8 +2772,8 @@ export class NearbyTransportManager {
     const peer = this.peersMap.get(peerId);
     if (!peer) return;
 
-    // Mark manual disconnect BEFORE closing sockets so onclose/state listeners do not auto-reconnect.
-    this.manualDisconnectPeers.add(peerId);
+    // Mark manual disconnect (persisted) BEFORE closing sockets so onclose/state listeners do not auto-reconnect.
+    this.setManualDisconnect(peerId, true);
     this.cancelAutoReconnect(peerId);
     this.inFlightConnectPeers.delete(peerId);
     this.lastPeerActivityAt.delete(peerId);
@@ -2411,6 +2784,15 @@ export class NearbyTransportManager {
       peerId: this.myIdentity?.peerId || '',
       reason: 'User disconnected manually',
     }).catch(() => {});
+
+    const androidWd = this.getAndroidWifiDirectBridge();
+    if (peer.transport === 'wifi-direct' && androidWd?.disconnectPeer) {
+      try {
+        androidWd.disconnectPeer();
+      } catch {
+        // ignore
+      }
+    }
 
     const bridge = getNativeBridge();
     if (bridge && peer.transport !== 'webrtc-local-p2p' && peer.transport !== 'web-bluetooth') {
@@ -2430,10 +2812,12 @@ export class NearbyTransportManager {
       ble.device.gatt?.disconnect();
     }
 
+    // Keep the paired device remembered (never auto-forget) with state = 'manually-disconnected'.
     await this.upsertPeer({
       ...peer,
-      state: 'disconnected',
-      transportStatusLabel: 'Disconnected',
+      manuallyDisconnected: true,
+      state: 'manually-disconnected',
+      transportStatusLabel: 'Manually Disconnected',
       lastSeenAt: Date.now(),
     });
     this.stopHeartbeatMonitorIfIdle();
@@ -2443,8 +2827,8 @@ export class NearbyTransportManager {
       deviceName: peer.deviceName,
       username: peer.username,
       transport: peer.transport,
-      event: 'disconnected',
-      note: 'Disconnected manually',
+      event: 'manually-disconnected',
+      note: 'Manually disconnected (device remains remembered)',
       timestamp: Date.now(),
     }).catch(() => {});
   }
@@ -2454,14 +2838,24 @@ export class NearbyTransportManager {
     const peer = this.peersMap.get(peerId);
     if (!peer) return { needsPairing: true };
 
-    this.manualDisconnectPeers.delete(peerId);
+    this.setManualDisconnect(peerId, false);
     this.cancelAutoReconnect(peerId);
 
     await this.upsertPeer({
       ...peer,
+      manuallyDisconnected: false,
       state: 'reconnecting',
       transportStatusLabel: 'Reconnecting',
     });
+
+    const androidWd = this.getAndroidWifiDirectBridge();
+    if (peer.transport === 'wifi-direct' && androidWd?.reconnectSavedPeer && peer.nativeDeviceAddress) {
+      const ok = androidWd.reconnectSavedPeer(peer.nativeDeviceAddress);
+      if (ok) {
+        this.scheduleAutoReconnect(peerId, 'Reconnecting to paired Wi-Fi Direct device');
+        return { needsPairing: false };
+      }
+    }
 
     const bridge = getNativeBridge();
     if (bridge && peer.transport !== 'webrtc-local-p2p' && peer.transport !== 'web-bluetooth') {
@@ -2478,6 +2872,7 @@ export class NearbyTransportManager {
           this.startHeartbeatMonitor();
           await this.upsertPeer({
             ...peer,
+            manuallyDisconnected: false,
             state: 'connected',
             transportStatusLabel: getTransportDisplayLabel('web-bluetooth', 'connected'),
             lastConnectedAt: Date.now(),
@@ -2497,6 +2892,7 @@ export class NearbyTransportManager {
       this.startHeartbeatMonitor();
       await this.upsertPeer({
         ...peer,
+        manuallyDisconnected: false,
         state: 'connected',
         transportStatusLabel: 'Local P2P Connected',
         lastConnectedAt: Date.now(),
@@ -2506,9 +2902,11 @@ export class NearbyTransportManager {
 
     await this.upsertPeer({
       ...peer,
-      state: 'disconnected',
-      transportStatusLabel: 'Disconnected',
+      manuallyDisconnected: false,
+      state: 'waiting-for-device',
+      transportStatusLabel: 'Waiting for Device',
     });
+    this.scheduleAutoReconnect(peerId, 'Waiting for paired device');
     return { needsPairing: true };
   }
 
@@ -2813,6 +3211,498 @@ export class NearbyTransportManager {
     return sentCount > 0;
   }
 
+  /**
+   * RAM-safe 256 KB streaming offline file sender (supports files up to 1 GB).
+   * Reads one 256 KB slice at a time via File.slice(), encrypts per-chunk with ECDH + AES-GCM-256,
+   * computes incremental SHA-256 in O(1) memory, and supports real Pause/Resume/Cancel/Retry.
+   */
+  async sendLargeFile(params: {
+    targetPeerId: string;
+    conversationId: string;
+    msgType: Exclude<NearbyMessageType, 'text'>;
+    file: File;
+    groupName?: string;
+    groupMemberIds?: string[];
+  }): Promise<NearbyMessage> {
+    const identity = await this.waitUntilReady();
+    const peer = this.peersMap.get(params.targetPeerId);
+    if (!peer || peer.state !== 'connected') {
+      throw new Error('Connect to the nearby device before sending a large file.');
+    }
+    if (peer.transport === 'ble-gatt' || peer.transport === 'web-bluetooth') {
+      throw new Error(
+        'Bluetooth Low Energy cannot carry large files. Connect over Wi-Fi Direct or Local Wi-Fi P2P.'
+      );
+    }
+    if (params.file.size > MAX_STREAM_FILE_BYTES) {
+      throw new Error('File exceeds the 1 GB offline transfer limit.');
+    }
+
+    const safeName = sanitizeOfflineFilename(params.file.name);
+    const mime = params.file.type || 'application/octet-stream';
+    const messageId = `nmsg_${Date.now()}_${crypto.randomUUID().slice(0, 6)}`;
+    const transferId = `sxfer_${Date.now()}_${crypto.randomUUID().slice(0, 6)}`;
+    const now = Date.now();
+    const totalChunks = calculateChunkCount(params.file.size, STREAM_CHUNK_BYTES);
+    const aesKey = peer.publicKeyJwk
+      ? await deriveSharedAesKeyForPeer(identity.peerId, peer.publicKeyJwk)
+      : null;
+    const isEncrypted = Boolean(aesKey);
+
+    const localMsg: NearbyMessage = {
+      id: messageId,
+      conversationId: params.conversationId,
+      senderId: identity.peerId,
+      senderName: identity.displayName,
+      type: params.msgType,
+      text: '',
+      isEncrypted,
+      mediaName: safeName,
+      mediaMime: mime,
+      mediaSize: params.file.size,
+      savedToDevice: true,
+      timestamp: now,
+      deliveryStatus: 'sending',
+      transportUsed: peer.transport,
+    };
+    await saveNearbyMessage(localMsg);
+
+    const state: OutgoingStreamState = {
+      transferId,
+      messageId,
+      targetPeerId: params.targetPeerId,
+      conversationId: params.conversationId,
+      groupName: params.groupName,
+      groupMemberIds: params.groupMemberIds,
+      msgType: params.msgType,
+      file: params.file,
+      mediaName: safeName,
+      mediaMime: mime,
+      mediaSize: params.file.size,
+      chunkSize: STREAM_CHUNK_BYTES,
+      totalChunks,
+      nextChunkIndex: 0,
+      bytesTransferred: 0,
+      activeElapsedMs: 0,
+      segmentStartMs: now,
+      isEncrypted,
+      aesKey,
+      hasher: new StreamingSha256(),
+      paused: false,
+      cancelled: false,
+      running: false,
+      timestamp: now,
+    };
+    this.outgoingStreams.set(transferId, state);
+
+    const started = await this.sendRawPacket(params.targetPeerId, {
+      kind: 'stream-start',
+      transferId,
+      messageId,
+      conversationId: params.conversationId,
+      groupName: params.groupName,
+      groupMemberIds: params.groupMemberIds,
+      senderId: identity.peerId,
+      senderName: identity.displayName,
+      msgType: params.msgType,
+      mediaName: safeName,
+      mediaMime: mime,
+      mediaSize: params.file.size,
+      chunkSize: STREAM_CHUNK_BYTES,
+      totalChunks,
+      isEncrypted,
+      senderPublicKeyJwk: identity.publicKeyJwk,
+      timestamp: now,
+    }).catch(() => false);
+
+    if (!started) {
+      this.outgoingStreams.delete(transferId);
+      const errMsg = 'Could not start offline stream transfer. Check device connection.';
+      await updateNearbyMessageStatus(messageId, 'failed', errMsg);
+      this.events.onMessageStatusChanged?.(messageId, 'failed', errMsg);
+      this.events.onTransferProgress?.({
+        transferId,
+        messageId,
+        peerId: params.targetPeerId,
+        mediaName: safeName,
+        msgType: params.msgType,
+        direction: 'send',
+        bytesTransferred: 0,
+        totalBytes: params.file.size,
+        percent: 0,
+        status: 'failed',
+        resumable: false,
+        errorReason: errMsg,
+        transport: peer.transport,
+        updatedAt: Date.now(),
+      });
+      localMsg.deliveryStatus = 'failed';
+      localMsg.errorReason = errMsg;
+      return localMsg;
+    }
+
+    this.events.onTransferProgress?.({
+      transferId,
+      messageId,
+      peerId: params.targetPeerId,
+      mediaName: safeName,
+      msgType: params.msgType,
+      direction: 'send',
+      bytesTransferred: 0,
+      totalBytes: params.file.size,
+      percent: 0,
+      speedBytesPerSec: 0,
+      etaSeconds: 0,
+      status: 'transferring',
+      resumable: true,
+      chunkIndex: 0,
+      totalChunks,
+      transport: peer.transport,
+      updatedAt: now,
+    });
+
+    // Pump chunks asynchronously without blocking the UI thread
+    void this.pumpOutgoingStream(state);
+    return localMsg;
+  }
+
+  private async pumpOutgoingStream(state: OutgoingStreamState): Promise<void> {
+    if (state.running) return;
+    state.running = true;
+    state.segmentStartMs = Date.now();
+    let lastEmitAt = 0;
+
+    try {
+      while (state.nextChunkIndex < state.totalChunks) {
+        if (state.cancelled) {
+          this.events.onTransferProgress?.({
+            transferId: state.transferId,
+            messageId: state.messageId,
+            peerId: state.targetPeerId,
+            mediaName: state.mediaName,
+            msgType: state.msgType,
+            direction: 'send',
+            bytesTransferred: state.bytesTransferred,
+            totalBytes: state.mediaSize,
+            percent: Math.round((state.bytesTransferred / Math.max(1, state.mediaSize)) * 100),
+            status: 'cancelled',
+            resumable: false,
+            updatedAt: Date.now(),
+          });
+          await updateNearbyMessageStatus(state.messageId, 'failed', 'Transfer cancelled.');
+          this.events.onMessageStatusChanged?.(state.messageId, 'failed', 'Transfer cancelled.');
+          this.outgoingStreams.delete(state.transferId);
+          return;
+        }
+
+        if (state.paused) {
+          state.activeElapsedMs += Date.now() - state.segmentStartMs;
+          const rate = computeTransferRateAndEta(
+            state.bytesTransferred,
+            state.mediaSize,
+            state.activeElapsedMs
+          );
+          this.events.onTransferProgress?.({
+            transferId: state.transferId,
+            messageId: state.messageId,
+            peerId: state.targetPeerId,
+            mediaName: state.mediaName,
+            msgType: state.msgType,
+            direction: 'send',
+            bytesTransferred: state.bytesTransferred,
+            totalBytes: state.mediaSize,
+            percent: rate.percent,
+            speedBytesPerSec: 0,
+            etaSeconds: rate.etaSeconds,
+            status: 'paused',
+            resumable: true,
+            chunkIndex: state.nextChunkIndex,
+            totalChunks: state.totalChunks,
+            updatedAt: Date.now(),
+          });
+          return;
+        }
+
+        const chunkIdx = state.nextChunkIndex;
+        const start = chunkIdx * state.chunkSize;
+        const end = Math.min(state.mediaSize, start + state.chunkSize);
+        const sliceBuffer = await state.file.slice(start, end).arrayBuffer();
+        const plainBytes = new Uint8Array(sliceBuffer);
+
+        // Incremental O(1) RAM SHA-256 update
+        state.hasher.update(plainBytes);
+
+        let wireBytes: Uint8Array = plainBytes;
+        let ivB64: string | undefined;
+        if (state.isEncrypted && state.aesKey) {
+          const encrypted = await encryptStreamChunk(
+            state.aesKey,
+            plainBytes,
+            state.transferId,
+            chunkIdx
+          );
+          wireBytes = encrypted.ciphertext;
+          ivB64 = bytesToBase64Chunk(encrypted.iv);
+        }
+
+        const totalFrames = Math.max(1, Math.ceil(wireBytes.length / STREAM_FRAME_BYTES));
+        for (let frameIdx = 0; frameIdx < totalFrames; frameIdx += 1) {
+          if (state.cancelled) break;
+          const fStart = frameIdx * STREAM_FRAME_BYTES;
+          const fEnd = Math.min(wireBytes.length, fStart + STREAM_FRAME_BYTES);
+          const frameSlice = wireBytes.subarray(fStart, fEnd);
+          const ok = await this.sendRawPacket(state.targetPeerId, {
+            kind: 'stream-chunk-frame',
+            transferId: state.transferId,
+            chunkIndex: chunkIdx,
+            chunkByteLength: plainBytes.length,
+            frameIndex: frameIdx,
+            totalFrames,
+            iv: frameIdx === 0 ? ivB64 : undefined,
+            data: bytesToBase64Chunk(frameSlice),
+          }).catch(() => false);
+
+          if (!ok) {
+            state.activeElapsedMs += Date.now() - state.segmentStartMs;
+            state.paused = true;
+            const errMsg =
+              'Connection interrupted. Reconnect the devices and tap Resume or Retry.';
+            this.events.onTransferProgress?.({
+              transferId: state.transferId,
+              messageId: state.messageId,
+              peerId: state.targetPeerId,
+              mediaName: state.mediaName,
+              msgType: state.msgType,
+              direction: 'send',
+              bytesTransferred: state.bytesTransferred,
+              totalBytes: state.mediaSize,
+              percent: Math.round((state.bytesTransferred / Math.max(1, state.mediaSize)) * 100),
+              status: 'failed',
+              resumable: true,
+              errorReason: errMsg,
+              chunkIndex: state.nextChunkIndex,
+              totalChunks: state.totalChunks,
+              updatedAt: Date.now(),
+            });
+            await updateNearbyMessageStatus(state.messageId, 'failed', errMsg);
+            this.events.onMessageStatusChanged?.(state.messageId, 'failed', errMsg);
+            return;
+          }
+          // Refresh heartbeat activity so healthy large transfers never time out
+          this.lastPeerActivityAt.set(state.targetPeerId, Date.now());
+        }
+
+        if (state.cancelled) continue;
+
+        state.nextChunkIndex += 1;
+        state.bytesTransferred += plainBytes.length;
+
+        const now = Date.now();
+        if (now - lastEmitAt >= 200 || state.nextChunkIndex === state.totalChunks) {
+          lastEmitAt = now;
+          const totalElapsed = state.activeElapsedMs + (now - state.segmentStartMs);
+          const rate = computeTransferRateAndEta(
+            state.bytesTransferred,
+            state.mediaSize,
+            totalElapsed
+          );
+          this.events.onTransferProgress?.({
+            transferId: state.transferId,
+            messageId: state.messageId,
+            peerId: state.targetPeerId,
+            mediaName: state.mediaName,
+            msgType: state.msgType,
+            direction: 'send',
+            bytesTransferred: state.bytesTransferred,
+            totalBytes: state.mediaSize,
+            percent: Math.min(99, rate.percent),
+            speedBytesPerSec: rate.speedBytesPerSec,
+            etaSeconds: rate.etaSeconds,
+            status: 'transferring',
+            resumable: true,
+            chunkIndex: state.nextChunkIndex,
+            totalChunks: state.totalChunks,
+            updatedAt: now,
+          });
+        }
+      }
+
+      const finalSha256 = state.hasher.digestHex();
+      const sentComplete = await this.sendRawPacket(state.targetPeerId, {
+        kind: 'stream-complete',
+        transferId: state.transferId,
+        sha256: finalSha256,
+        totalBytes: state.mediaSize,
+      }).catch(() => false);
+
+      if (!sentComplete) {
+        const errMsg = 'Final verification packet failed. Tap Retry to resend.';
+        await updateNearbyMessageStatus(state.messageId, 'failed', errMsg);
+        this.events.onMessageStatusChanged?.(state.messageId, 'failed', errMsg);
+        this.events.onTransferProgress?.({
+          transferId: state.transferId,
+          messageId: state.messageId,
+          peerId: state.targetPeerId,
+          mediaName: state.mediaName,
+          msgType: state.msgType,
+          direction: 'send',
+          bytesTransferred: state.bytesTransferred,
+          totalBytes: state.mediaSize,
+          percent: 99,
+          status: 'failed',
+          resumable: true,
+          errorReason: errMsg,
+          updatedAt: Date.now(),
+        });
+        return;
+      }
+
+      await updateNearbyMessageStatus(state.messageId, 'sent');
+      this.events.onMessageStatusChanged?.(state.messageId, 'sent');
+      this.events.onTransferProgress?.({
+        transferId: state.transferId,
+        messageId: state.messageId,
+        peerId: state.targetPeerId,
+        mediaName: state.mediaName,
+        msgType: state.msgType,
+        direction: 'send',
+        bytesTransferred: state.mediaSize,
+        totalBytes: state.mediaSize,
+        percent: 100,
+        speedBytesPerSec: 0,
+        etaSeconds: 0,
+        status: 'completed',
+        resumable: false,
+        sha256Verified: true,
+        updatedAt: Date.now(),
+      });
+      this.outgoingStreams.delete(state.transferId);
+    } finally {
+      state.running = false;
+    }
+  }
+
+  async pauseStreamTransfer(transferId: string): Promise<void> {
+    const out = this.outgoingStreams.get(transferId);
+    if (out) {
+      out.paused = true;
+      await this.sendRawPacket(out.targetPeerId, {
+        kind: 'stream-control',
+        transferId,
+        action: 'pause',
+      }).catch(() => {});
+      return;
+    }
+    const inc = this.incomingStreams.get(transferId);
+    if (inc) {
+      inc.paused = true;
+      inc.activeElapsedMs += Date.now() - inc.segmentStartMs;
+      const rate = computeTransferRateAndEta(
+        inc.bytesReceived,
+        inc.header.mediaSize,
+        inc.activeElapsedMs
+      );
+      this.events.onTransferProgress?.({
+        transferId,
+        messageId: inc.header.messageId,
+        peerId: inc.header.senderId,
+        mediaName: inc.header.mediaName,
+        msgType: inc.header.msgType,
+        direction: 'receive',
+        bytesTransferred: inc.bytesReceived,
+        totalBytes: inc.header.mediaSize,
+        percent: rate.percent,
+        speedBytesPerSec: 0,
+        etaSeconds: rate.etaSeconds,
+        status: 'paused',
+        resumable: true,
+        chunkIndex: inc.expectedChunkIndex,
+        totalChunks: inc.header.totalChunks,
+        updatedAt: Date.now(),
+      });
+      await this.sendRawPacket(inc.header.senderId, {
+        kind: 'stream-control',
+        transferId,
+        action: 'pause',
+      }).catch(() => {});
+    }
+  }
+
+  async resumeStreamTransfer(transferId: string): Promise<void> {
+    const out = this.outgoingStreams.get(transferId);
+    if (out) {
+      out.paused = false;
+      out.cancelled = false;
+      await updateNearbyMessageStatus(out.messageId, 'sending');
+      this.events.onMessageStatusChanged?.(out.messageId, 'sending');
+      await this.sendRawPacket(out.targetPeerId, {
+        kind: 'stream-control',
+        transferId,
+        action: 'resume',
+        resumeFromChunk: out.nextChunkIndex,
+      }).catch(() => {});
+      void this.pumpOutgoingStream(out);
+      return;
+    }
+    const inc = this.incomingStreams.get(transferId);
+    if (inc) {
+      inc.paused = false;
+      inc.segmentStartMs = Date.now();
+      await this.sendRawPacket(inc.header.senderId, {
+        kind: 'stream-control',
+        transferId,
+        action: 'resume',
+        resumeFromChunk: inc.expectedChunkIndex,
+      }).catch(() => {});
+    }
+  }
+
+  async cancelStreamTransfer(transferId: string): Promise<void> {
+    const out = this.outgoingStreams.get(transferId);
+    if (out) {
+      out.cancelled = true;
+      out.paused = false;
+      await this.sendRawPacket(out.targetPeerId, {
+        kind: 'stream-control',
+        transferId,
+        action: 'cancel',
+      }).catch(() => {});
+      return;
+    }
+    const inc = this.incomingStreams.get(transferId);
+    if (inc) {
+      inc.cancelled = true;
+      await inc.writer.cleanup();
+      this.incomingStreams.delete(transferId);
+      this.events.onTransferProgress?.({
+        transferId,
+        messageId: inc.header.messageId,
+        peerId: inc.header.senderId,
+        mediaName: inc.header.mediaName,
+        msgType: inc.header.msgType,
+        direction: 'receive',
+        bytesTransferred: inc.bytesReceived,
+        totalBytes: inc.header.mediaSize,
+        percent: Math.round((inc.bytesReceived / Math.max(1, inc.header.mediaSize)) * 100),
+        status: 'cancelled',
+        resumable: false,
+        updatedAt: Date.now(),
+      });
+      await this.sendRawPacket(inc.header.senderId, {
+        kind: 'stream-control',
+        transferId,
+        action: 'cancel',
+      }).catch(() => {});
+    }
+  }
+
+  async retryStreamTransfer(transferId: string): Promise<boolean> {
+    const out = this.outgoingStreams.get(transferId);
+    if (!out) return false;
+    await this.resumeStreamTransfer(transferId);
+    return true;
+  }
+
   async retryFailedMessage(
     messageId: string,
     targetPeerIds: string[]
@@ -2880,10 +3770,15 @@ export class NearbyTransportManager {
         }).catch(() => {});
       }
       const existing = this.peersMap.get(fromPeerId);
-      if (existing && existing.state === 'reconnecting' && !this.manualDisconnectPeers.has(fromPeerId)) {
+      if (
+        existing &&
+        isRecoveringPeerState(existing.state) &&
+        !this.manualDisconnectPeers.has(fromPeerId)
+      ) {
         this.cancelAutoReconnect(fromPeerId);
         await this.upsertPeer({
           ...existing,
+          manuallyDisconnected: false,
           state: 'connected',
           transportStatusLabel: getTransportDisplayLabel(transport, 'connected'),
           lastSeenAt: Date.now(),
@@ -3117,6 +4012,372 @@ export class NearbyTransportManager {
       return;
     }
 
+    if (packet.kind === 'stream-start') {
+      if (this.seenTransferIds.has(packet.transferId) || this.incomingStreams.has(packet.transferId)) {
+        return;
+      }
+      if (packet.mediaSize > MAX_STREAM_FILE_BYTES) {
+        await this.sendRawPacket(fromPeerId, {
+          kind: 'stream-verified',
+          transferId: packet.transferId,
+          messageId: packet.messageId,
+          conversationId: packet.conversationId,
+          ok: false,
+          error: 'File exceeds 1 GB offline transfer limit.',
+        }).catch(() => {});
+        return;
+      }
+      const writer = new OfflineStreamFileWriter(
+        packet.transferId,
+        packet.mediaName,
+        packet.mediaMime
+      );
+      const initPromise = writer.init();
+      const peerKey = packet.senderPublicKeyJwk || this.peersMap.get(fromPeerId)?.publicKeyJwk;
+      const aesKey =
+        packet.isEncrypted && peerKey
+          ? await deriveSharedAesKeyForPeer(this.myIdentity.peerId, peerKey)
+          : null;
+      this.incomingStreams.set(packet.transferId, {
+        header: packet,
+        writer,
+        hasher: new StreamingSha256(),
+        aesKey,
+        expectedChunkIndex: 0,
+        currentChunkFrames: [],
+        currentChunkReceived: 0,
+        currentChunkByteLength: 0,
+        bytesReceived: 0,
+        activeElapsedMs: 0,
+        segmentStartMs: Date.now(),
+        lastProgressEmitAt: Date.now(),
+        paused: false,
+        cancelled: false,
+        initPromise,
+      });
+      this.events.onTransferProgress?.({
+        transferId: packet.transferId,
+        messageId: packet.messageId,
+        peerId: fromPeerId,
+        mediaName: packet.mediaName,
+        msgType: packet.msgType,
+        direction: 'receive',
+        bytesTransferred: 0,
+        totalBytes: packet.mediaSize,
+        percent: 0,
+        speedBytesPerSec: 0,
+        etaSeconds: 0,
+        status: 'transferring',
+        resumable: true,
+        chunkIndex: 0,
+        totalChunks: packet.totalChunks,
+        transport,
+        updatedAt: Date.now(),
+      });
+      return;
+    }
+
+    if (packet.kind === 'stream-chunk-frame') {
+      const inc = this.incomingStreams.get(packet.transferId);
+      if (!inc || inc.cancelled) return;
+      if (packet.chunkIndex < inc.expectedChunkIndex) return; // Duplicate chunk already written
+      if (packet.chunkIndex > inc.expectedChunkIndex) return; // Ordered channel safety
+
+      if (inc.currentChunkFrames.length !== packet.totalFrames) {
+        inc.currentChunkFrames = new Array<string>(packet.totalFrames).fill('');
+        inc.currentChunkReceived = 0;
+        inc.currentChunkByteLength = packet.chunkByteLength;
+        inc.currentChunkIv = undefined;
+      }
+      if (packet.frameIndex === 0 && packet.iv) {
+        inc.currentChunkIv = packet.iv;
+      }
+      if (!inc.currentChunkFrames[packet.frameIndex]) {
+        inc.currentChunkReceived += 1;
+      }
+      inc.currentChunkFrames[packet.frameIndex] = packet.data;
+
+      if (inc.currentChunkReceived === packet.totalFrames) {
+        await inc.initPromise;
+        const frameBytes = inc.currentChunkFrames.map((f) => base64ToBytesChunk(f));
+        const totalWireLen = frameBytes.reduce((sum, b) => sum + b.length, 0);
+        const combined = new Uint8Array(totalWireLen);
+        let off = 0;
+        for (const fb of frameBytes) {
+          combined.set(fb, off);
+          off += fb.length;
+        }
+        inc.currentChunkFrames = [];
+        inc.currentChunkReceived = 0;
+
+        let plainBytes: Uint8Array;
+        if (inc.header.isEncrypted) {
+          if (!inc.aesKey || !inc.currentChunkIv) {
+            await inc.writer.cleanup();
+            this.incomingStreams.delete(packet.transferId);
+            this.events.onTransferProgress?.({
+              transferId: packet.transferId,
+              messageId: inc.header.messageId,
+              peerId: fromPeerId,
+              mediaName: inc.header.mediaName,
+              msgType: inc.header.msgType,
+              direction: 'receive',
+              bytesTransferred: inc.bytesReceived,
+              totalBytes: inc.header.mediaSize,
+              percent: Math.round((inc.bytesReceived / Math.max(1, inc.header.mediaSize)) * 100),
+              status: 'failed',
+              resumable: true,
+              errorReason: 'Missing encryption key/IV for chunk decryption.',
+              updatedAt: Date.now(),
+            });
+            return;
+          }
+          try {
+            plainBytes = await decryptStreamChunk(
+              inc.aesKey,
+              base64ToBytesChunk(inc.currentChunkIv),
+              combined,
+              packet.transferId,
+              packet.chunkIndex
+            );
+          } catch {
+            await inc.writer.cleanup();
+            this.incomingStreams.delete(packet.transferId);
+            this.events.onTransferProgress?.({
+              transferId: packet.transferId,
+              messageId: inc.header.messageId,
+              peerId: fromPeerId,
+              mediaName: inc.header.mediaName,
+              msgType: inc.header.msgType,
+              direction: 'receive',
+              bytesTransferred: inc.bytesReceived,
+              totalBytes: inc.header.mediaSize,
+              percent: Math.round((inc.bytesReceived / Math.max(1, inc.header.mediaSize)) * 100),
+              status: 'failed',
+              resumable: true,
+              errorReason: 'Encrypted chunk integrity verification failed.',
+              updatedAt: Date.now(),
+            });
+            return;
+          }
+        } else {
+          plainBytes = combined;
+        }
+
+        inc.hasher.update(plainBytes);
+        await inc.writer.append(plainBytes);
+        inc.expectedChunkIndex += 1;
+        inc.bytesReceived += plainBytes.length;
+
+        const now = Date.now();
+        if (now - inc.lastProgressEmitAt >= 200 || inc.expectedChunkIndex === inc.header.totalChunks) {
+          inc.lastProgressEmitAt = now;
+          const elapsed = inc.activeElapsedMs + (now - inc.segmentStartMs);
+          const rate = computeTransferRateAndEta(inc.bytesReceived, inc.header.mediaSize, elapsed);
+          this.events.onTransferProgress?.({
+            transferId: packet.transferId,
+            messageId: inc.header.messageId,
+            peerId: fromPeerId,
+            mediaName: inc.header.mediaName,
+            msgType: inc.header.msgType,
+            direction: 'receive',
+            bytesTransferred: inc.bytesReceived,
+            totalBytes: inc.header.mediaSize,
+            percent: Math.min(99, rate.percent),
+            speedBytesPerSec: rate.speedBytesPerSec,
+            etaSeconds: rate.etaSeconds,
+            status: 'transferring',
+            resumable: true,
+            chunkIndex: inc.expectedChunkIndex,
+            totalChunks: inc.header.totalChunks,
+            transport,
+            updatedAt: now,
+          });
+        }
+      }
+      return;
+    }
+
+    if (packet.kind === 'stream-control') {
+      if (packet.action === 'pause') {
+        const out = this.outgoingStreams.get(packet.transferId);
+        if (out) out.paused = true;
+        const inc = this.incomingStreams.get(packet.transferId);
+        if (inc && !inc.paused) {
+          inc.paused = true;
+          inc.activeElapsedMs += Date.now() - inc.segmentStartMs;
+          this.events.onTransferProgress?.({
+            transferId: packet.transferId,
+            messageId: inc.header.messageId,
+            peerId: fromPeerId,
+            mediaName: inc.header.mediaName,
+            msgType: inc.header.msgType,
+            direction: 'receive',
+            bytesTransferred: inc.bytesReceived,
+            totalBytes: inc.header.mediaSize,
+            percent: Math.round((inc.bytesReceived / Math.max(1, inc.header.mediaSize)) * 100),
+            speedBytesPerSec: 0,
+            status: 'paused',
+            resumable: true,
+            chunkIndex: inc.expectedChunkIndex,
+            totalChunks: inc.header.totalChunks,
+            updatedAt: Date.now(),
+          });
+        }
+      } else if (packet.action === 'resume') {
+        const out = this.outgoingStreams.get(packet.transferId);
+        if (out) {
+          if (typeof packet.resumeFromChunk === 'number' && packet.resumeFromChunk >= 0) {
+            out.nextChunkIndex = Math.min(packet.resumeFromChunk, out.totalChunks);
+          }
+          out.paused = false;
+          void this.pumpOutgoingStream(out);
+        }
+        const inc = this.incomingStreams.get(packet.transferId);
+        if (inc) {
+          inc.paused = false;
+          inc.segmentStartMs = Date.now();
+        }
+      } else if (packet.action === 'cancel') {
+        const out = this.outgoingStreams.get(packet.transferId);
+        if (out) out.cancelled = true;
+        const inc = this.incomingStreams.get(packet.transferId);
+        if (inc) {
+          inc.cancelled = true;
+          await inc.writer.cleanup();
+          this.incomingStreams.delete(packet.transferId);
+          this.events.onTransferProgress?.({
+            transferId: packet.transferId,
+            messageId: inc.header.messageId,
+            peerId: fromPeerId,
+            mediaName: inc.header.mediaName,
+            msgType: inc.header.msgType,
+            direction: 'receive',
+            bytesTransferred: inc.bytesReceived,
+            totalBytes: inc.header.mediaSize,
+            percent: Math.round((inc.bytesReceived / Math.max(1, inc.header.mediaSize)) * 100),
+            status: 'cancelled',
+            resumable: false,
+            updatedAt: Date.now(),
+          });
+        }
+      }
+      return;
+    }
+
+    if (packet.kind === 'stream-complete') {
+      const inc = this.incomingStreams.get(packet.transferId);
+      if (!inc) return;
+      this.incomingStreams.delete(packet.transferId);
+      if (this.trackSeenId(this.seenTransferIds, packet.transferId)) {
+        await inc.writer.cleanup();
+        return;
+      }
+
+      await inc.initPromise;
+      const actualSha = inc.hasher.digestHex();
+      const verified = actualSha === packet.sha256 && inc.bytesReceived === packet.totalBytes;
+      if (!verified) {
+        await inc.writer.cleanup();
+        const errText = 'SHA-256 integrity check failed on received offline file.';
+        this.events.onTransferProgress?.({
+          transferId: packet.transferId,
+          messageId: inc.header.messageId,
+          peerId: fromPeerId,
+          mediaName: inc.header.mediaName,
+          msgType: inc.header.msgType,
+          direction: 'receive',
+          bytesTransferred: inc.bytesReceived,
+          totalBytes: inc.header.mediaSize,
+          percent: 0,
+          status: 'failed',
+          sha256Verified: false,
+          errorReason: errText,
+          updatedAt: Date.now(),
+        });
+        await this.sendRawPacket(fromPeerId, {
+          kind: 'stream-verified',
+          transferId: packet.transferId,
+          messageId: inc.header.messageId,
+          conversationId: inc.header.conversationId,
+          ok: false,
+          error: errText,
+        }).catch(() => {});
+        return;
+      }
+
+      const blob = await inc.writer.finalizeAsBlob();
+      const blobUrl = triggerLocalBlobDownload(blob, inc.writer.filename);
+      await inc.writer.cleanup();
+
+      const convId = inc.header.conversationId.startsWith('group:')
+        ? inc.header.conversationId
+        : `dm:${fromPeerId}`;
+      const msg: NearbyMessage = {
+        id: inc.header.messageId,
+        conversationId: convId,
+        senderId: fromPeerId,
+        senderName: inc.header.senderName,
+        type: inc.header.msgType,
+        text: '',
+        isEncrypted: inc.header.isEncrypted,
+        mediaName: inc.writer.filename,
+        mediaMime: inc.header.mediaMime,
+        mediaSize: inc.header.mediaSize,
+        savedToDevice: true,
+        savedPath: `Downloads/${inc.writer.filename}`,
+        sha256: actualSha,
+        sha256Verified: true,
+        timestamp: inc.header.timestamp,
+        deliveryStatus: 'delivered',
+        transportUsed: transport,
+      };
+      // Only attach transient blobUrl in-memory for instant preview; never bloat IndexedDB with base64
+      await saveNearbyMessage(msg);
+      msg.mediaDataUrl = blobUrl;
+
+      this.events.onTransferProgress?.({
+        transferId: packet.transferId,
+        messageId: inc.header.messageId,
+        peerId: fromPeerId,
+        mediaName: inc.writer.filename,
+        msgType: inc.header.msgType,
+        direction: 'receive',
+        bytesTransferred: inc.header.mediaSize,
+        totalBytes: inc.header.mediaSize,
+        percent: 100,
+        speedBytesPerSec: 0,
+        etaSeconds: 0,
+        status: 'completed',
+        savedToDevice: true,
+        savedPath: `Downloads/${inc.writer.filename}`,
+        sha256Verified: true,
+        transport,
+        updatedAt: Date.now(),
+      });
+      this.events.onMessageReceived?.(msg);
+      await this.sendRawPacket(fromPeerId, {
+        kind: 'stream-verified',
+        transferId: packet.transferId,
+        messageId: inc.header.messageId,
+        conversationId: inc.header.conversationId,
+        ok: true,
+        savedPath: `Downloads/${inc.writer.filename}`,
+      }).catch(() => {});
+      return;
+    }
+
+    if (packet.kind === 'stream-verified') {
+      if (packet.ok) {
+        await updateNearbyMessageStatus(packet.messageId, 'delivered');
+        this.events.onMessageStatusChanged?.(packet.messageId, 'delivered');
+      } else {
+        await updateNearbyMessageStatus(packet.messageId, 'failed', packet.error);
+        this.events.onMessageStatusChanged?.(packet.messageId, 'failed', packet.error);
+      }
+      return;
+    }
+
     if (packet.kind === 'delivery-ack') {
       await updateNearbyMessageStatus(packet.messageId, 'delivered');
       this.events.onMessageStatusChanged?.(packet.messageId, 'delivered');
@@ -3124,8 +4385,8 @@ export class NearbyTransportManager {
     }
 
     if (packet.kind === 'disconnect-notice') {
-      // Remote peer explicitly pressed Disconnect — do NOT auto-reconnect.
-      this.manualDisconnectPeers.add(fromPeerId);
+      // Remote peer explicitly pressed Disconnect — persist flag & do NOT auto-reconnect.
+      this.setManualDisconnect(fromPeerId, true);
       this.cancelAutoReconnect(fromPeerId);
       this.lastPeerActivityAt.delete(fromPeerId);
       this.missedHeartbeats.delete(fromPeerId);
@@ -3139,8 +4400,9 @@ export class NearbyTransportManager {
       if (existing) {
         await this.upsertPeer({
           ...existing,
-          state: 'disconnected',
-          transportStatusLabel: 'Disconnected',
+          manuallyDisconnected: true,
+          state: 'manually-disconnected',
+          transportStatusLabel: 'Manually Disconnected',
           lastSeenAt: Date.now(),
         });
       }
@@ -3213,6 +4475,14 @@ export class NearbyTransportManager {
     this.nativeRemovers.forEach((rm) => rm());
     this.nativeRemovers = [];
     this.nativeListenersAttached = false;
+    this.lifecycleRemovers.forEach((rm) => rm());
+    this.lifecycleRemovers = [];
+    this.lifecycleListenersAttached = false;
+    if (this.nativeWifiStatusRemover) {
+      this.nativeWifiStatusRemover();
+      this.nativeWifiStatusRemover = null;
+    }
+    this.nativeWifiStatusListenerAttached = false;
     this.webRtcSessions.forEach((s) => {
       s.dc?.close();
       s.pc.close();

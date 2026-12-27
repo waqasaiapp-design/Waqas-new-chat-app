@@ -14,7 +14,9 @@ import {
   Mic,
   Music,
   Paperclip,
+  Pause,
   Phone,
+  Play,
   QrCode,
   Radio,
   RefreshCw,
@@ -36,7 +38,14 @@ import {
 } from 'lucide-react';
 import { t } from '../i18n/translations';
 import { ensureIdentityKeyPair } from '../lib/crypto';
-import { canTransportSupportLiveCalls, MAX_NEARBY_FILE_BYTES } from '../lib/nearbyProtocol';
+import {
+  canTransportSupportLiveCalls,
+  getConnectionStateLabel,
+  INLINE_DATAURL_THRESHOLD_BYTES,
+  isRecoveringPeerState,
+  MAX_NEARBY_FILE_BYTES,
+} from '../lib/nearbyProtocol';
+import { formatEtaSeconds, formatTransferSpeed } from '../lib/nearbyLargeTransfer';
 import { OfflineCallEngine } from '../lib/offlineCallEngine';
 import {
   appendNearbyHistory,
@@ -86,6 +95,22 @@ const QUICK_EMOJIS = ['👍', '❤️', '😊', '🙏', '✅', '📍', '📶', '
 
 function formatMsgTime(ts: number): string {
   return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function getPeerStateColorClass(state: string): string {
+  switch (state) {
+    case 'connected':
+      return 'text-emerald-700 dark:text-emerald-400 font-semibold';
+    case 'reconnecting':
+      return 'text-amber-600 dark:text-amber-400 font-semibold';
+    case 'temporarily-disconnected':
+      return 'text-orange-600 dark:text-orange-400 font-semibold';
+    case 'waiting-for-device':
+      return 'text-sky-600 dark:text-sky-400 font-semibold';
+    case 'manually-disconnected':
+    default:
+      return 'text-slate-500 dark:text-slate-400';
+  }
 }
 
 function formatBytes(bytes?: number): string {
@@ -319,8 +344,45 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
       manager.seedStoredPeers(storedPeers);
     })();
 
+    const onNativeTransfer = (event: Event) => {
+      if (!active) return;
+      const d = (event as CustomEvent<Record<string, unknown>>).detail;
+      if (!d || typeof d.transferId !== 'string') return;
+      const status = (d.status as NearbyTransferProgress['status']) || 'transferring';
+      const totalBytes = typeof d.totalBytes === 'number' ? d.totalBytes : 0;
+      const bytesTransferred = typeof d.bytesTransferred === 'number' ? d.bytesTransferred : 0;
+      const prog: NearbyTransferProgress = {
+        transferId: d.transferId,
+        messageId: String(d.transferId),
+        peerId: 'wifi-direct-peer',
+        mediaName: String(d.mediaName || 'Offline file'),
+        msgType: 'file',
+        direction: d.direction === 'receive' ? 'receive' : 'send',
+        bytesTransferred,
+        totalBytes,
+        percent: typeof d.percent === 'number' ? d.percent : 0,
+        speedBytesPerSec:
+          typeof d.speedBytesPerSec === 'number' ? d.speedBytesPerSec : undefined,
+        etaSeconds: typeof d.etaSeconds === 'number' ? d.etaSeconds : undefined,
+        status,
+        resumable: status === 'paused' || status === 'failed',
+        savedToDevice: Boolean(d.savedPath),
+        savedPath: typeof d.savedPath === 'string' ? d.savedPath : undefined,
+        sha256Verified: Boolean(d.sha256Verified),
+        errorReason: typeof d.errorReason === 'string' ? d.errorReason : undefined,
+        transport: 'wifi-direct',
+        updatedAt: typeof d.updatedAt === 'number' ? d.updatedAt : Date.now(),
+      };
+      setTransferProgressMap((prev) => ({
+        ...prev,
+        [prog.transferId]: prog,
+      }));
+    };
+    window.addEventListener('waqas:nearby-native-transfer', onNativeTransfer);
+
     return () => {
       active = false;
+      window.removeEventListener('waqas:nearby-native-transfer', onNativeTransfer);
       if (voiceTimerRef.current !== null) {
         window.clearInterval(voiceTimerRef.current);
       }
@@ -660,16 +722,16 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
     if (file.size > MAX_NEARBY_FILE_BYTES) {
       setBanner({
         type: 'error',
-        text: `File exceeds ${formatBytes(MAX_NEARBY_FILE_BYTES)} local P2P transfer limit.`,
+        text: `File exceeds ${formatBytes(MAX_NEARBY_FILE_BYTES)} offline P2P transfer limit.`,
       });
       return;
     }
 
     const { targetPeerIds, groupName, groupMemberIds } = getActiveTargetPeers();
-    const hasConnectedTarget = targetPeerIds.some((id) =>
+    const firstConnectedPeer = targetPeerIds.find((id) =>
       connectedPeers.some((p) => p.peerId === id)
     );
-    if (!hasConnectedTarget) {
+    if (!firstConnectedPeer) {
       setBanner({
         type: 'error',
         text: 'Connect to the nearby peer before sharing photos, videos, audio, or files.',
@@ -679,7 +741,6 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
 
     setSending(true);
     try {
-      const dataUrl = await fileToDataUrl(file);
       const mime = file.type || 'application/octet-stream';
       const resolvedType: Exclude<NearbyMessage['type'], 'text'> =
         mime.startsWith('image/')
@@ -692,6 +753,32 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                 ? 'image'
                 : 'file';
 
+      // Never load files > 4 MB into RAM as base64 DataURL! Stream in 256 KB encrypted chunks.
+      if (file.size > INLINE_DATAURL_THRESHOLD_BYTES || targetPeerIds.length === 1 && file.size > 1024 * 1024) {
+        const connectedTargets = targetPeerIds.filter((id) =>
+          connectedPeers.some((p) => p.peerId === id)
+        );
+        for (const peerId of connectedTargets) {
+          const msg = await transportRef.current.sendLargeFile({
+            targetPeerId: peerId,
+            conversationId: activeConvId,
+            msgType: resolvedType,
+            file,
+            groupName,
+            groupMemberIds,
+          });
+          setMessages((prev) =>
+            prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]
+          );
+        }
+        setBanner({
+          type: 'info',
+          text: `Streaming ${file.name} (${formatBytes(file.size)}) in 256 KB encrypted offline chunks.`,
+        });
+        return;
+      }
+
+      const dataUrl = await fileToDataUrl(file);
       const msg = await transportRef.current.sendMediaMessage({
         targetPeerIds,
         conversationId: activeConvId,
@@ -866,9 +953,43 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
   );
 
   const activeTransfers = useMemo(
-    () => transferHistoryList.filter((t) => t.status === 'transferring'),
+    () =>
+      transferHistoryList.filter(
+        (tr) => tr.status === 'transferring' || tr.status === 'paused' || (tr.status === 'failed' && tr.resumable)
+      ),
     [transferHistoryList]
   );
+
+  const handleTransferControl = async (
+    tr: NearbyTransferProgress,
+    action: 'pause' | 'resume' | 'cancel' | 'retry'
+  ) => {
+    const nativeWd = (
+      window as unknown as {
+        WaqasWifiDirectBridge?: {
+          pauseTransfer?: (id: string) => boolean;
+          resumeTransfer?: (id: string) => boolean;
+          cancelTransfer?: (id: string) => boolean;
+          retryTransfer?: (id: string) => boolean;
+        };
+      }
+    ).WaqasWifiDirectBridge;
+
+    if (tr.transport === 'wifi-direct' && nativeWd) {
+      if (action === 'pause') nativeWd.pauseTransfer?.(tr.transferId);
+      if (action === 'resume') nativeWd.resumeTransfer?.(tr.transferId);
+      if (action === 'cancel') nativeWd.cancelTransfer?.(tr.transferId);
+      if (action === 'retry') nativeWd.retryTransfer?.(tr.transferId);
+      return;
+    }
+
+    const mgr = transportRef.current;
+    if (!mgr) return;
+    if (action === 'pause') await mgr.pauseStreamTransfer(tr.transferId);
+    if (action === 'resume') await mgr.resumeStreamTransfer(tr.transferId);
+    if (action === 'cancel') await mgr.cancelStreamTransfer(tr.transferId);
+    if (action === 'retry') await mgr.retryStreamTransfer(tr.transferId);
+  };
 
   const subTabs: Array<{ id: NearbySubTab; label: string; icon: React.ReactNode }> = [
     { id: 'scan', label: t(language, 'nearbyScanTab'), icon: <Radio className="w-4 h-4" /> },
@@ -1194,23 +1315,8 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                             <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
                               @{peer.username} · {peer.deviceName}
                             </p>
-                            <p
-                              className={`text-[11px] truncate mt-0.5 ${
-                                peer.state === 'connected'
-                                  ? 'text-emerald-700 dark:text-emerald-400 font-semibold'
-                                  : peer.state === 'reconnecting'
-                                    ? 'text-amber-600 dark:text-amber-400 font-semibold'
-                                    : 'text-slate-500 dark:text-slate-400'
-                              }`}
-                            >
-                              {peer.state === 'connected'
-                                ? 'Connected'
-                                : peer.state === 'reconnecting'
-                                  ? 'Reconnecting...'
-                                  : peer.state === 'disconnected'
-                                    ? 'Disconnected'
-                                    : peer.transportStatusLabel}{' '}
-                              · {peer.approxRangeLabel}
+                            <p className={`text-[11px] truncate mt-0.5 ${getPeerStateColorClass(peer.state)}`}>
+                              {getConnectionStateLabel(peer.state)} · {peer.approxRangeLabel}
                               {typeof peer.signalRssi === 'number' ? ` · ${peer.signalRssi} dBm` : ''}
                             </p>
                           </div>
@@ -1264,13 +1370,21 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                                 Open Chat
                               </button>
                             </>
-                          ) : peer.state === 'reconnecting' ? (
+                          ) : isRecoveringPeerState(peer.state) ? (
                             <button
                               type="button"
                               onClick={() => transportRef.current?.disconnectPeer(peer.peerId)}
                               className="min-h-[40px] px-4 py-2 rounded-xl border border-rose-200 dark:border-rose-900 text-rose-600 text-xs font-semibold"
                             >
                               {t(language, 'disconnect')}
+                            </button>
+                          ) : peer.state === 'manually-disconnected' || peer.state === 'disconnected' ? (
+                            <button
+                              type="button"
+                              onClick={() => void transportRef.current?.reconnectPeer(peer.peerId)}
+                              className="min-h-[40px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
+                            >
+                              {t(language, 'reconnect')}
                             </button>
                           ) : (
                             <button
@@ -1341,22 +1455,10 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                         <p className="text-xs text-slate-500 truncate">
                           {peer.deviceName} · {peer.platform} · {peer.approxRangeLabel}
                         </p>
-                        <p
-                          className={`text-xs font-semibold ${
-                            peer.state === 'connected'
-                              ? 'text-emerald-600 dark:text-emerald-400'
-                              : peer.state === 'reconnecting'
-                                ? 'text-amber-600 dark:text-amber-400'
-                                : 'text-slate-500 dark:text-slate-400'
-                          }`}
-                        >
+                        <p className={`text-xs ${getPeerStateColorClass(peer.state)}`}>
                           {peer.state === 'connected'
                             ? `Connected · ${peer.transportStatusLabel}`
-                            : peer.state === 'reconnecting'
-                              ? 'Reconnecting...'
-                              : peer.state === 'disconnected'
-                                ? 'Disconnected'
-                                : peer.transportStatusLabel}
+                            : getConnectionStateLabel(peer.state)}
                         </p>
                       </div>
 
@@ -1409,7 +1511,7 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                         >
                           Chat
                         </button>
-                        {peer.state === 'connected' || peer.state === 'reconnecting' ? (
+                        {peer.state === 'connected' || isRecoveringPeerState(peer.state) ? (
                           <button
                             type="button"
                             onClick={() => transportRef.current?.disconnectPeer(peer.peerId)}
@@ -1421,11 +1523,11 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                           <button
                             type="button"
                             onClick={() => {
-                              if (peer.transport === 'webrtc-local-p2p') {
-                                openPairingModal('invite');
-                              } else {
-                                transportRef.current?.reconnectPeer(peer.peerId);
-                              }
+                              void transportRef.current?.reconnectPeer(peer.peerId).then((res) => {
+                                if (res?.needsPairing && peer.transport === 'webrtc-local-p2p') {
+                                  openPairingModal('invite');
+                                }
+                              });
                             }}
                             className="min-h-[40px] px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
                           >
@@ -1524,24 +1626,14 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                     <div className="min-w-0">
                       <p className="text-sm font-bold truncate">{activeConversation.title}</p>
                       <p
-                        className={`text-[11px] truncate font-medium ${
-                          activeConversation.kind === 'dm' && activeConversation.peer.state === 'reconnecting'
-                            ? 'text-amber-600 dark:text-amber-400'
-                            : activeConversation.kind === 'dm' && activeConversation.peer.state === 'disconnected'
-                              ? 'text-slate-500 dark:text-slate-400'
-                              : 'text-emerald-700 dark:text-emerald-400'
+                        className={`text-[11px] truncate ${
+                          activeConversation.kind === 'dm'
+                            ? getPeerStateColorClass(activeConversation.peer.state)
+                            : 'text-emerald-700 dark:text-emerald-400 font-medium'
                         }`}
                       >
                         {activeConversation.kind === 'dm'
-                          ? `${
-                              activeConversation.peer.state === 'connected'
-                                ? 'Connected'
-                                : activeConversation.peer.state === 'reconnecting'
-                                  ? 'Reconnecting...'
-                                  : activeConversation.peer.state === 'disconnected'
-                                    ? 'Disconnected'
-                                    : activeConversation.peer.transportStatusLabel
-                            } · ${activeConversation.peer.approxRangeLabel}`
+                          ? `${getConnectionStateLabel(activeConversation.peer.state)} · ${activeConversation.peer.approxRangeLabel}`
                           : activeConversation.subtitle}
                       </p>
                     </div>
@@ -1595,7 +1687,7 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                             {t(language, 'disconnect')}
                           </button>
                         </>
-                      ) : activeConversation.peer.state === 'reconnecting' ? (
+                      ) : isRecoveringPeerState(activeConversation.peer.state) ? (
                         <button
                           type="button"
                           onClick={() =>
@@ -1608,7 +1700,14 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                       ) : (
                         <button
                           type="button"
-                          onClick={() => openPairingModal('invite')}
+                          onClick={() => {
+                            const targetPeer = activeConversation.peer;
+                            void transportRef.current?.reconnectPeer(targetPeer.peerId).then((res) => {
+                              if (res?.needsPairing && targetPeer.transport === 'webrtc-local-p2p') {
+                                openPairingModal('invite');
+                              }
+                            });
+                          }}
                           className="min-h-[36px] px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-semibold"
                         >
                           {t(language, 'reconnect')}
@@ -1636,23 +1735,92 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                   <span>Direct device-to-device offline messaging · Stored locally only · ECDH + AES-GCM encrypted</span>
                 </div>
 
-                {/* Live Chunked Transfer Progress */}
+                {/* Live 256 KB Streaming Transfer Progress (up to 1 GB) */}
                 {activeTransfers.length > 0 && (
-                  <div className="px-4 py-2 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111B21] space-y-1.5">
+                  <div className="px-3 sm:px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111B21] space-y-2.5">
                     {activeTransfers.map((tr) => (
-                      <div key={tr.transferId} className="space-y-1">
-                        <div className="flex items-center justify-between text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                      <div key={tr.transferId} className="space-y-1.5 rounded-xl border border-slate-200 dark:border-slate-700/80 p-2.5 bg-slate-50/70 dark:bg-[#0B141A]/70">
+                        <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-slate-800 dark:text-slate-100">
                           <span className="truncate">
-                            {tr.direction === 'send' ? 'Sending' : 'Receiving'} {tr.mediaName}
+                            {tr.status === 'paused'
+                              ? 'Paused'
+                              : tr.status === 'failed'
+                                ? 'Failed'
+                                : tr.direction === 'send'
+                                  ? 'Sending'
+                                  : 'Receiving'}{' '}
+                            {tr.mediaName}
                           </span>
-                          <span className="tabular-nums shrink-0">{tr.percent}%</span>
+                          <span className="tabular-nums shrink-0 text-emerald-600 dark:text-emerald-400">
+                            {tr.percent}%
+                          </span>
                         </div>
                         <div className="h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
                           <div
-                            className="h-full bg-emerald-600 transition-all"
+                            className={`h-full transition-all ${
+                              tr.status === 'failed'
+                                ? 'bg-rose-500'
+                                : tr.status === 'paused'
+                                  ? 'bg-amber-500'
+                                  : 'bg-emerald-600'
+                            }`}
                             style={{ width: `${tr.percent}%` }}
                           />
                         </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
+                          <span>
+                            {formatBytes(tr.bytesTransferred)} / {formatBytes(tr.totalBytes)}
+                            {tr.status === 'transferring' && tr.speedBytesPerSec
+                              ? ` · ${formatTransferSpeed(tr.speedBytesPerSec)}`
+                              : ''}
+                            {tr.status === 'transferring' && tr.etaSeconds
+                              ? ` · ETA ${formatEtaSeconds(tr.etaSeconds)}`
+                              : ''}
+                          </span>
+                          <div className="flex items-center gap-1">
+                            {tr.status === 'transferring' && (
+                              <button
+                                type="button"
+                                onClick={() => void handleTransferControl(tr, 'pause')}
+                                className="px-2 py-0.5 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-200 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 inline-flex items-center gap-1"
+                              >
+                                <Pause className="w-3 h-3" />
+                                <span>Pause</span>
+                              </button>
+                            )}
+                            {tr.status === 'paused' && (
+                              <button
+                                type="button"
+                                onClick={() => void handleTransferControl(tr, 'resume')}
+                                className="px-2 py-0.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white inline-flex items-center gap-1"
+                              >
+                                <Play className="w-3 h-3" />
+                                <span>Resume</span>
+                              </button>
+                            )}
+                            {tr.status === 'failed' && (
+                              <button
+                                type="button"
+                                onClick={() => void handleTransferControl(tr, 'retry')}
+                                className="px-2 py-0.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white inline-flex items-center gap-1"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                                <span>Retry</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => void handleTransferControl(tr, 'cancel')}
+                              className="px-2 py-0.5 rounded-lg border border-rose-200 dark:border-rose-800 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 inline-flex items-center gap-1"
+                            >
+                              <X className="w-3 h-3" />
+                              <span>Cancel</span>
+                            </button>
+                          </div>
+                        </div>
+                        {tr.errorReason && (
+                          <p className="text-[10px] text-rose-600 dark:text-rose-400">{tr.errorReason}</p>
+                        )}
                       </div>
                     ))}
                   </div>
@@ -1723,27 +1891,51 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                               </div>
                             )}
 
-                            {msg.type === 'file' && msg.mediaDataUrl && (
-                              <a
-                                href={msg.mediaDataUrl}
-                                download={msg.mediaName || 'nearby-file'}
-                                className={`flex items-center gap-2 p-2 rounded-xl border mb-1 ${
-                                  mine
-                                    ? 'border-white/25 bg-white/10 text-white'
-                                    : 'border-slate-200 dark:border-slate-700 bg-emerald-50/40 dark:bg-[#0B141A]'
-                                }`}
-                              >
-                                <FileText className="w-4 h-4 shrink-0" />
-                                <div className="min-w-0 flex-1">
-                                  <p className="text-xs font-semibold truncate">
-                                    {msg.mediaName || 'Shared File'}
-                                  </p>
-                                  <p className="text-[10px] opacity-80">
-                                    {formatBytes(msg.mediaSize)}
-                                  </p>
+                            {(msg.type === 'file' || (msg.savedToDevice && !msg.mediaDataUrl)) && (
+                              msg.mediaDataUrl ? (
+                                <a
+                                  href={msg.mediaDataUrl}
+                                  download={msg.mediaName || 'nearby-file'}
+                                  className={`flex items-center gap-2 p-2 rounded-xl border mb-1 ${
+                                    mine
+                                      ? 'border-white/25 bg-white/10 text-white'
+                                      : 'border-slate-200 dark:border-slate-700 bg-emerald-50/40 dark:bg-[#0B141A]'
+                                  }`}
+                                >
+                                  <FileText className="w-4 h-4 shrink-0" />
+                                  <div className="min-w-0 flex-1">
+                                    <p className="text-xs font-semibold truncate">
+                                      {msg.mediaName || 'Shared File'}
+                                    </p>
+                                    <p className="text-[10px] opacity-80">
+                                      {formatBytes(msg.mediaSize)}
+                                      {msg.sha256Verified ? ' · SHA-256 verified' : ''}
+                                      {msg.savedPath ? ` · ${msg.savedPath}` : ''}
+                                    </p>
+                                  </div>
+                                  <Download className="w-4 h-4 shrink-0" />
+                                </a>
+                              ) : (
+                                <div
+                                  className={`flex items-center gap-2 p-2 rounded-xl border mb-1 ${
+                                    mine
+                                      ? 'border-white/25 bg-white/10 text-white'
+                                      : 'border-slate-200 dark:border-slate-700 bg-emerald-50/40 dark:bg-[#0B141A]'
+                                  }`}
+                                >
+                                  <FileText className="w-4 h-4 shrink-0" />
+                                  <div className="min-w-0 flex-1">
+                                    <p className="text-xs font-semibold truncate">
+                                      {msg.mediaName || 'Offline File'}
+                                    </p>
+                                    <p className="text-[10px] opacity-80">
+                                      {formatBytes(msg.mediaSize)}
+                                      {msg.sha256Verified ? ' · SHA-256 verified' : ''}
+                                      {msg.savedPath ? ` · Saved: ${msg.savedPath}` : ' · 256 KB offline stream'}
+                                    </p>
+                                  </div>
                                 </div>
-                                <Download className="w-4 h-4 shrink-0" />
-                              </a>
+                              )
                             )}
 
                             {msg.text && (
@@ -2226,6 +2418,45 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                 </label>
               </div>
             </div>
+
+            {typeof window !== 'undefined' &&
+              Boolean(
+                (
+                  window as unknown as {
+                    WaqasWifiDirectBridge?: {
+                      isIgnoringBatteryOptimizations?: () => boolean;
+                      requestIgnoreBatteryOptimizations?: () => boolean;
+                    };
+                  }
+                ).WaqasWifiDirectBridge?.requestIgnoreBatteryOptimizations
+              ) && (
+                <div className="rounded-2xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/40 dark:bg-emerald-950/20 p-5 flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                      Persistent Background Connection
+                    </h3>
+                    <p className="text-xs text-slate-600 dark:text-slate-400">
+                      Disable Android battery optimization so offline Nearby Chat stays connected when your screen locks or you switch apps.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const bridge = (
+                        window as unknown as {
+                          WaqasWifiDirectBridge?: {
+                            requestIgnoreBatteryOptimizations?: () => boolean;
+                          };
+                        }
+                      ).WaqasWifiDirectBridge;
+                      bridge?.requestIgnoreBatteryOptimizations?.();
+                    }}
+                    className="min-h-[40px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold whitespace-nowrap"
+                  >
+                    Allow Unrestricted Battery
+                  </button>
+                </div>
+              )}
 
             {/* Blocked Nearby Peers */}
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111B21] p-5 space-y-3">

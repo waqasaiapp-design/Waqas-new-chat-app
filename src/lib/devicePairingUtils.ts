@@ -84,7 +84,8 @@ export function parseDevicePairingInput(raw: string): ParsedDevicePairingInput {
 export function detectFriendlyDeviceMeta(
   uaRaw: string,
   requestedOs?: unknown,
-  requestedName?: unknown
+  requestedName?: unknown,
+  maxTouchPoints?: number
 ): {
   deviceName: string;
   osType: 'Android' | 'iPhone' | 'Web';
@@ -93,7 +94,8 @@ export function detectFriendlyDeviceMeta(
   const ua = String(uaRaw || '').toLowerCase();
 
   const isIpad =
-    /ipad/.test(ua) || (/macintosh/.test(ua) && /mobile/.test(ua));
+    /ipad/.test(ua) ||
+    (/macintosh/.test(ua) && (/mobile/.test(ua) || (typeof maxTouchPoints === 'number' && maxTouchPoints > 1)));
   const isIphone = /iphone|ipod/.test(ua);
   const isAndroid = /android/.test(ua);
   const isAndroidTablet = isAndroid && !/mobile/.test(ua);

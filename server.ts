@@ -934,6 +934,13 @@ async function startServer(): Promise<void> {
       if (u.protocol === 'https:' && (h.endsWith('.railway.app') || h.endsWith('.run.app'))) {
         return true;
       }
+      if (
+        u.protocol === 'https:' &&
+        firebaseProjectId &&
+        (h === `${firebaseProjectId}.firebaseapp.com` || h === `${firebaseProjectId}.web.app`)
+      ) {
+        return true;
+      }
     } catch {
       return false;
     }
@@ -3890,6 +3897,7 @@ async function startServer(): Promise<void> {
       userAgent: req.headers['user-agent'] || '',
       requestedOs: req.body?.osType,
       requestedName: req.body?.deviceName,
+      requestedDeviceId: req.body?.deviceId,
       previousPairId: req.body?.previousPairId,
       previousNonce: req.body?.previousNonce,
     });
@@ -3966,10 +3974,24 @@ async function startServer(): Promise<void> {
       }
 
       const uid = req.authUid!;
-      const cleanDeviceId =
+      const ownerDeviceId =
+        typeof req.body?.ownerDeviceId === 'string' && /^[a-zA-Z0-9_-]{6,64}$/.test(req.body.ownerDeviceId)
+          ? req.body.ownerDeviceId
+          : '';
+      const candidateDeviceId =
         typeof deviceId === 'string' && /^[a-zA-Z0-9_-]{6,64}$/.test(deviceId)
           ? deviceId
+          : session.requestedDeviceId || '';
+      const cleanDeviceId =
+        candidateDeviceId && candidateDeviceId !== ownerDeviceId
+          ? candidateDeviceId
           : `dev_${crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`;
+
+      // Owner explicitly approved this deviceId again — allow it to reconnect over WebSocket
+      const revokedMap = revokedDevicesByUid.get(uid);
+      if (revokedMap?.has(cleanDeviceId)) {
+        revokedMap.delete(cleanDeviceId);
+      }
 
       let customToken: string | null = null;
       let customTokenMode: 'custom_token' | 'owner_reauth_required' = 'owner_reauth_required';
@@ -4030,13 +4052,37 @@ async function startServer(): Promise<void> {
     }
   );
 
-  // New device polls status until main device approves/rejects, burning token immediately on claim
+  // New device polls status until main device approves/rejects (never sends raw customToken on GET)
   app.get('/api/devices/pairing/status/:pairId', pairingStatusLimiter, (req, res) => {
     const pairId = String(req.params.pairId || '').trim();
     const nonce = typeof req.query.nonce === 'string' ? req.query.nonce.trim() : '';
     const polled = devicePairingService.pollStatus(pairId, nonce);
     res.setHeader('Cache-Control', 'no-store');
     res.status(polled.httpStatus).json(polled.body);
+  });
+
+  // Dedicated single-use POST exchange endpoint: swaps exchangeCode + nonce for Firebase custom token once
+  app.post('/api/devices/pairing/exchange', pairingVerifyLimiter, (req, res) => {
+    const pairId = typeof req.body?.pairId === 'string' ? req.body.pairId.trim() : '';
+    const nonce = typeof req.body?.nonce === 'string' ? req.body.nonce.trim() : '';
+    const exchangeCode =
+      typeof req.body?.exchangeCode === 'string' ? req.body.exchangeCode.trim() : '';
+    const exchanged = devicePairingService.exchangeToken(pairId, nonce, exchangeCode);
+    res.setHeader('Cache-Control', 'no-store');
+    if (!exchanged.ok) {
+      res.status(exchanged.httpStatus).json({ error: exchanged.error, code: exchanged.code });
+      return;
+    }
+    res.json({
+      ok: true,
+      customToken: exchanged.customToken,
+      deviceId: exchanged.deviceId,
+      deviceName: exchanged.deviceName,
+      osType: exchanged.osType,
+      browserName: exchanged.browserName,
+      approvedUid: exchanged.approvedUid,
+      approvedEmailHint: exchanged.approvedEmailHint,
+    });
   });
 
   // Returns live WebSocket-connected deviceIds for the authenticated account owner

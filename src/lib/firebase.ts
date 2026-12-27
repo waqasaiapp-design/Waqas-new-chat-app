@@ -1,5 +1,11 @@
 import { initializeApp } from 'firebase/app';
-import { getAuth, User } from 'firebase/auth';
+import {
+  browserLocalPersistence,
+  getAuth,
+  indexedDBLocalPersistence,
+  setPersistence,
+  User,
+} from 'firebase/auth';
 import { Database, getDatabase } from 'firebase/database';
 import {
   doc,
@@ -73,6 +79,18 @@ export const db = (() => {
   }
 })();
 export const auth = getAuth(app);
+export const authPersistenceReady: Promise<void> = (async () => {
+  if (typeof window === 'undefined') return;
+  try {
+    await setPersistence(auth, indexedDBLocalPersistence);
+  } catch {
+    try {
+      await setPersistence(auth, browserLocalPersistence);
+    } catch (err) {
+      console.warn('[WAQAS AUTH] Persistent auth storage unavailable; using default persistence:', err);
+    }
+  }
+})();
 export const storage: FirebaseStorage | null = (() => {
   try {
     return firebaseConfig.storageBucket
@@ -257,14 +275,28 @@ export async function resolveVerifiedUserSession(
     return { verified: true, claims: null, transientError: false };
   }
   try {
-    const tokenResult = await withTimeout(
+    let tokenResult = await withTimeout(
       user.getIdTokenResult(),
       timeoutMs,
       'Token verification timed out.'
     );
-    const claims = (tokenResult.claims || {}) as Record<string, unknown>;
+    let claims = (tokenResult.claims || {}) as Record<string, unknown>;
+    let verified = isVerifiedUserWithTokenClaims(user, claims);
+    // Right after custom-token linking or email verification, cached claims can lag once; refresh once online.
+    if (
+      !verified &&
+      (typeof navigator === 'undefined' || navigator.onLine)
+    ) {
+      tokenResult = await withTimeout(
+        user.getIdTokenResult(true),
+        timeoutMs,
+        'Token refresh timed out.'
+      );
+      claims = (tokenResult.claims || {}) as Record<string, unknown>;
+      verified = isVerifiedUserWithTokenClaims(user, claims);
+    }
     return {
-      verified: isVerifiedUserWithTokenClaims(user, claims),
+      verified,
       claims,
       transientError: false,
     };

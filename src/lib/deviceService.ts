@@ -39,7 +39,8 @@ export function setLocalDeviceId(deviceId: string): void {
 export function getCurrentDeviceMeta(): LocalDeviceMeta {
   const deviceId = getOrCreateLocalDeviceId();
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
-  const detected = detectFriendlyDeviceMeta(ua);
+  const touchPoints = typeof navigator !== 'undefined' ? navigator.maxTouchPoints : 0;
+  const detected = detectFriendlyDeviceMeta(ua, undefined, undefined, touchPoints);
   return { deviceId, ...detected };
 }
 
@@ -163,6 +164,7 @@ export interface QrPairingCreateResponse {
 
 export interface QrPairingInspectResponse {
   pairId: string;
+  requestedDeviceId?: string;
   deviceName: string;
   osType: 'Android' | 'iPhone' | 'Web';
   browserName: string;
@@ -181,10 +183,22 @@ export interface QrPairingStatusResponse {
   browserName?: string;
   approvedUid?: string;
   approvedEmailHint?: string;
-  customToken?: string | null;
+  exchangeCode?: string | null;
+  exchangeExpiresAtMs?: number;
   customTokenMode?: 'custom_token' | 'owner_reauth_required';
   customTokenUnavailableReason?: 'disabled_by_env' | 'iam_sign_blob_error';
   error?: string;
+}
+
+export interface QrPairingExchangeResponse {
+  ok: true;
+  customToken: string;
+  deviceId: string;
+  deviceName: string;
+  osType: 'Android' | 'iPhone' | 'Web';
+  browserName: string;
+  approvedUid: string;
+  approvedEmailHint: string;
 }
 
 function formatPairingFetchError(err: unknown, fallback: string): Error {
@@ -217,6 +231,7 @@ export async function createDevicePairingRequest(previous?: {
       headers: { 'Content-Type': 'application/json' },
       cache: 'no-store',
       body: JSON.stringify({
+        deviceId: meta.deviceId,
         deviceName: meta.deviceName,
         osType: meta.osType,
         previousPairId: previous?.pairId,
@@ -305,6 +320,7 @@ export async function approveOrRejectPairingQr(params: {
   nonce?: string;
   code?: string;
   deviceId: string;
+  ownerDeviceId?: string;
   action: 'approve' | 'reject';
 }): Promise<{
   ok: boolean;
@@ -354,6 +370,29 @@ export async function pollPairingStatus(
   }
   const data = await res.json().catch(() => ({ status: 'expired' }));
   return data as QrPairingStatusResponse;
+}
+
+export async function exchangePairingToken(
+  pairId: string,
+  nonce: string,
+  exchangeCode: string
+): Promise<QrPairingExchangeResponse> {
+  let res: Response;
+  try {
+    res = await fetch('/api/devices/pairing/exchange', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      cache: 'no-store',
+      body: JSON.stringify({ pairId, nonce, exchangeCode }),
+    });
+  } catch (err) {
+    throw formatPairingFetchError(err, 'Could not exchange pairing token.');
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.customToken) {
+    throw new Error(data?.error || 'Pairing token exchange failed or expired.');
+  }
+  return data as QrPairingExchangeResponse;
 }
 
 export async function fetchOnlineDeviceIds(): Promise<string[]> {

@@ -184,18 +184,39 @@ describe('DevicePairingService atomic 120s security & multi-device flows', () =>
       assert.equal(fin.ok, true);
     }
 
-    // First poll receives approval + single-use token
+    // First poll returns approval + single-use exchangeCode (never raw customToken on GET)
     const claim1 = svc.pollStatus(s.pairId, s.nonce);
     assert.equal(claim1.httpStatus, 200);
     assert.equal(claim1.body.status, 'approved');
     assert.equal(claim1.body.deviceId, 'dev_linked_desktop_1');
-    assert.equal(claim1.body.customToken, 'signed-single-use-token');
+    assert.equal('customToken' in claim1.body, false);
+    assert.equal(typeof claim1.body.exchangeCode, 'string');
+    assert.ok((claim1.body.exchangeCode || '').length >= 20);
 
     // Second poll (replay attempt) is permanently blocked
     const claim2 = svc.pollStatus(s.pairId, s.nonce);
     assert.equal(claim2.httpStatus, 410);
     assert.equal(claim2.body.status, 'expired');
-    assert.equal(claim2.body.customToken, undefined);
+    assert.equal(claim2.body.exchangeCode, undefined);
+
+    // Wrong exchangeCode is rejected with 403 without burning valid code
+    const badExchange = svc.exchangeToken(s.pairId, s.nonce, 'wrong-code-value');
+    assert.equal(badExchange.ok, false);
+    if (!badExchange.ok) assert.equal(badExchange.httpStatus, 403);
+
+    // Valid single-use exchange returns customToken exactly once
+    const goodExchange = svc.exchangeToken(s.pairId, s.nonce, claim1.body.exchangeCode!);
+    assert.equal(goodExchange.ok, true);
+    if (goodExchange.ok) {
+      assert.equal(goodExchange.customToken, 'signed-single-use-token');
+      assert.equal(goodExchange.deviceId, 'dev_linked_desktop_1');
+      assert.equal(goodExchange.approvedUid, 'user_owner_1');
+    }
+
+    // Replaying the same exchangeCode fails with 410
+    const replayExchange = svc.exchangeToken(s.pairId, s.nonce, claim1.body.exchangeCode!);
+    assert.equal(replayExchange.ok, false);
+    if (!replayExchange.ok) assert.equal(replayExchange.httpStatus, 410);
 
     // Attempting to approve again after consume is rejected
     const replayApprove = svc.beginDecision({ pairId: s.pairId, nonce: s.nonce });
@@ -273,7 +294,7 @@ describe('DevicePairingService atomic 120s security & multi-device flows', () =>
     assert.equal(poll1.httpStatus, 200);
     assert.equal(poll1.body.status, 'approved');
     assert.equal(poll1.body.deviceId, 'dev_second_phone_1');
-    assert.equal(poll1.body.customToken, null);
+    assert.equal(poll1.body.exchangeCode, null);
     assert.equal(poll1.body.customTokenMode, 'owner_reauth_required');
     assert.equal(poll1.body.customTokenUnavailableReason, 'disabled_by_env');
 
@@ -301,6 +322,57 @@ describe('DevicePairingService atomic 120s security & multi-device flows', () =>
     // Replay of both sessions must fail
     assert.equal(svc.pollStatus(s1.pairId, s1.nonce).httpStatus, 410);
     assert.equal(svc.pollStatus(s2.pairId, s2.nonce).httpStatus, 410);
+  });
+
+  it('preserves requestedDeviceId on inspect to prevent duplicate registrations on re-link', () => {
+    const svc = new DevicePairingService();
+    const s = svc.createSession({
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126.0',
+      requestedDeviceId: 'dev_windows_persistent_01',
+    });
+    const inspected = svc.inspect({ pairId: s.pairId, nonce: s.nonce });
+    assert.equal(inspected.ok, true);
+    if (inspected.ok) {
+      assert.equal(inspected.requestedDeviceId, 'dev_windows_persistent_01');
+      assert.equal(inspected.browserName, 'Windows · Chrome');
+    }
+
+    const ipadDesktopMode = detectFriendlyDeviceMeta(
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15',
+      undefined,
+      undefined,
+      5
+    );
+    assert.equal(ipadDesktopMode.osType, 'iPhone');
+    assert.equal(ipadDesktopMode.browserName, 'iPad · Safari');
+  });
+
+  it('expires exchangeCode after 60s and refuses late custom token claim', () => {
+    let clock = 1_700_000_000_000;
+    const svc = new DevicePairingService({ ttlMs: 120_000, nowFn: () => clock });
+    const s = svc.createSession({ userAgent: 'Chrome Windows' });
+    const lock = svc.beginDecision({ pairId: s.pairId, nonce: s.nonce });
+    assert.equal(lock.ok, true);
+    if (lock.ok) {
+      assert.equal(
+        svc.finalizeApproval(lock.session, {
+          uid: 'owner_uid',
+          deviceId: 'dev_win_late',
+          emailHint: 'w***@gmail.com',
+          customToken: 'token-to-expire',
+          customTokenMode: 'custom_token',
+        }).ok,
+        true
+      );
+    }
+    const polled = svc.pollStatus(s.pairId, s.nonce);
+    assert.equal(polled.httpStatus, 200);
+    assert.ok(polled.body.exchangeCode);
+
+    clock += 60_000;
+    const lateExchange = svc.exchangeToken(s.pairId, s.nonce, polled.body.exchangeCode!);
+    assert.equal(lateExchange.ok, false);
+    if (!lateExchange.ok) assert.equal(lateExchange.httpStatus, 410);
   });
 
   it('completes two-session pairing end-to-end with QR payload and rejects stale code reuse', () => {

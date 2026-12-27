@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  FAST_RECONNECT_ATTEMPTS,
+  getConnectionStateLabel,
   getReconnectBackoffMs,
   INITIAL_RECONNECT_DELAY_MS,
   isHeartbeatPacket,
+  isRecoveringPeerState,
   MAX_RECONNECT_DELAY_MS,
   shouldPreservePeerStateOnDiscovery,
 } from '../src/lib/nearbyProtocol';
@@ -51,6 +54,7 @@ function makePeer(overrides: Partial<NearbyPeer> = {}): NearbyPeer {
     discoveredAt: now,
     lastSeenAt: now,
     lastConnectedAt: now,
+    pairedAt: now,
     blocked: false,
     ...overrides,
   };
@@ -67,17 +71,36 @@ describe('offline persistent connection protocol helpers', () => {
     assert.equal(isHeartbeatPacket({ kind: 'disconnect-notice', peerId: 'a', reason: 'x' }), false);
   });
 
-  it('computes bounded exponential reconnect backoff delays', () => {
+  it('computes bounded exponential reconnect backoff delays indefinitely without giving up', () => {
     assert.equal(getReconnectBackoffMs(1), INITIAL_RECONNECT_DELAY_MS);
     assert.equal(getReconnectBackoffMs(2), INITIAL_RECONNECT_DELAY_MS * 2);
     assert.equal(getReconnectBackoffMs(3), INITIAL_RECONNECT_DELAY_MS * 4);
     assert.equal(getReconnectBackoffMs(20), MAX_RECONNECT_DELAY_MS);
+    assert.equal(getReconnectBackoffMs(200), MAX_RECONNECT_DELAY_MS);
+    assert.ok(FAST_RECONNECT_ATTEMPTS >= 3);
   });
 
-  it('preserves active peer states against late discovery events', () => {
+  it('returns exact required labels for all 5 offline connection states', () => {
+    assert.equal(getConnectionStateLabel('connected'), 'Connected');
+    assert.equal(getConnectionStateLabel('reconnecting'), 'Reconnecting');
+    assert.equal(getConnectionStateLabel('temporarily-disconnected'), 'Temporarily Disconnected');
+    assert.equal(getConnectionStateLabel('waiting-for-device'), 'Waiting for Device');
+    assert.equal(getConnectionStateLabel('manually-disconnected'), 'Manually Disconnected');
+
+    assert.equal(isRecoveringPeerState('reconnecting'), true);
+    assert.equal(isRecoveringPeerState('temporarily-disconnected'), true);
+    assert.equal(isRecoveringPeerState('waiting-for-device'), true);
+    assert.equal(isRecoveringPeerState('connected'), false);
+    assert.equal(isRecoveringPeerState('manually-disconnected'), false);
+  });
+
+  it('preserves active and recovering peer states against late discovery events', () => {
     assert.equal(shouldPreservePeerStateOnDiscovery('connected'), true);
     assert.equal(shouldPreservePeerStateOnDiscovery('connecting'), true);
     assert.equal(shouldPreservePeerStateOnDiscovery('reconnecting'), true);
+    assert.equal(shouldPreservePeerStateOnDiscovery('temporarily-disconnected'), true);
+    assert.equal(shouldPreservePeerStateOnDiscovery('waiting-for-device'), true);
+    assert.equal(shouldPreservePeerStateOnDiscovery('manually-disconnected'), true);
     assert.equal(shouldPreservePeerStateOnDiscovery('request-sent'), true);
     assert.equal(shouldPreservePeerStateOnDiscovery('request-received'), true);
 
@@ -103,7 +126,6 @@ describe('NearbyTransportManager persistent lifecycle guards', () => {
       events: {},
     });
 
-    // Simulate a live connected peer stored internally
     (manager as unknown as { peersMap: Map<string, NearbyPeer> }).peersMap.set(
       'peer_1',
       makePeer({ state: 'connected', transportStatusLabel: 'Nearby Connection Established' })
@@ -118,10 +140,36 @@ describe('NearbyTransportManager persistent lifecycle guards', () => {
     manager.dispose();
   });
 
-  it('handles manual disconnect vs disconnect-notice cleanly without auto-reconnect', async () => {
+  it('restores remembered paired peers as waiting-for-device unless manually disconnected', () => {
+    const manager = new NearbyTransportManager();
+    manager.configure({
+      identity: makeIdentity(),
+      settings: makeSettings(),
+      events: {},
+    });
+
+    manager.seedStoredPeers([
+      makePeer({ peerId: 'peer_auto', state: 'connected', manuallyDisconnected: false }),
+      makePeer({ peerId: 'peer_manual', state: 'manually-disconnected', manuallyDisconnected: true }),
+    ]);
+
+    const autoPeer = manager.getPeers().find((p) => p.peerId === 'peer_auto');
+    const manualPeer = manager.getPeers().find((p) => p.peerId === 'peer_manual');
+
+    // Immediately scheduled for recovery (reconnecting or waiting-for-device) without forgetting the peer!
+    assert.ok(autoPeer && isRecoveringPeerState(autoPeer.state));
+    assert.equal(manualPeer?.state, 'manually-disconnected');
+    assert.equal(manualPeer?.manuallyDisconnected, true);
+
+    manager.dispose();
+  });
+
+  it('handles manual disconnect cleanly, remembers the peer, and never auto-reconnects', async () => {
     const originalWindow = (globalThis as Record<string, unknown>).window;
     const prevDisconnectCalls: string[] = [];
     (globalThis as Record<string, unknown>).window = {
+      addEventListener: () => {},
+      removeEventListener: () => {},
       Capacitor: {
         Plugins: {
           WaqasNearby: {
@@ -150,9 +198,17 @@ describe('NearbyTransportManager persistent lifecycle guards', () => {
       await manager.disconnectPeer('peer_1');
       assert.deepEqual(prevDisconnectCalls, ['peer_1']);
       const afterManual = manager.getPeers().find((p) => p.peerId === 'peer_1');
-      assert.equal(afterManual?.state, 'disconnected');
+      assert.equal(afterManual?.state, 'manually-disconnected');
+      assert.equal(afterManual?.manuallyDisconnected, true);
 
-      // Detaching UI events must not throw or clear the peer map
+      // Unexpected drop after manual disconnect must NOT schedule auto-reconnect.
+      (manager as unknown as { handleUnexpectedDrop: (id: string, r?: string) => void }).handleUnexpectedDrop(
+        'peer_1',
+        'Radio glitch'
+      );
+      assert.equal(manager.getPeers().find((p) => p.peerId === 'peer_1')?.state, 'manually-disconnected');
+
+      // Detaching UI events must not throw or clear the remembered peer map
       manager.detachEvents();
       assert.equal(manager.getPeers().length, 1);
 

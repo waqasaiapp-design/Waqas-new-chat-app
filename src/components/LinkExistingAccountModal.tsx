@@ -19,11 +19,12 @@ import {
 import {
   cancelDevicePairingRequest,
   createDevicePairingRequest,
+  exchangePairingToken,
   pollPairingStatus,
   QrPairingStatusResponse,
   setLocalDeviceId,
 } from '../lib/deviceService';
-import { auth } from '../lib/firebase';
+import { auth, authPersistenceReady } from '../lib/firebase';
 import { setLastSignedInUidHint } from '../lib/offlineStore';
 import { Language } from '../types/chat';
 import { QrMatrixSvg } from './QrMatrixSvg';
@@ -211,9 +212,14 @@ export const LinkExistingAccountModal: React.FC<LinkExistingAccountModalProps> =
             setLocalDeviceId(res.deviceId);
           }
           setApprovalInfo(res);
-          if (res.customToken) {
+          if (res.exchangeCode && res.customTokenMode === 'custom_token') {
             try {
-              const cred = await signInWithCustomToken(auth, res.customToken);
+              const exchanged = await exchangePairingToken(pairId, nonce, res.exchangeCode);
+              if (exchanged.deviceId) {
+                setLocalDeviceId(exchanged.deviceId);
+              }
+              await authPersistenceReady;
+              const cred = await signInWithCustomToken(auth, exchanged.customToken);
               await cred.user.getIdToken(true).catch(() => {});
               setLastSignedInUidHint(cred.user.uid, true);
               onClose();

@@ -13,6 +13,9 @@ export type NearbyConnectionState =
   | 'connecting'
   | 'connected'
   | 'reconnecting'
+  | 'temporarily-disconnected'
+  | 'waiting-for-device'
+  | 'manually-disconnected'
   | 'disconnected'
   | 'rejected'
   | 'blocked';
@@ -57,6 +60,9 @@ export interface NearbyPeer {
   discoveredAt: number;
   lastSeenAt: number;
   lastConnectedAt?: number;
+  pairedAt?: number;
+  nativeDeviceAddress?: string;
+  manuallyDisconnected?: boolean;
   blocked: boolean;
 }
 
@@ -120,12 +126,24 @@ export interface NearbyMessage {
   mediaMime?: string;
   mediaSize?: number;
   mediaDataUrl?: string;
+  /** True when the file was streamed directly to device storage (avoiding base64 in IndexedDB/RAM) */
+  savedToDevice?: boolean;
+  savedPath?: string;
+  sha256?: string;
+  sha256Verified?: boolean;
   audioDuration?: number;
   timestamp: number;
   deliveryStatus: 'sending' | 'sent' | 'delivered' | 'failed';
   errorReason?: string;
   transportUsed: NearbyTransportMethod;
 }
+
+export type NearbyTransferStatus =
+  | 'transferring'
+  | 'paused'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
 
 export interface NearbyTransferProgress {
   transferId: string;
@@ -137,7 +155,17 @@ export interface NearbyTransferProgress {
   bytesTransferred: number;
   totalBytes: number;
   percent: number;
-  status: 'transferring' | 'completed' | 'failed';
+  speedBytesPerSec?: number;
+  etaSeconds?: number;
+  status: NearbyTransferStatus;
+  resumable?: boolean;
+  savedToDevice?: boolean;
+  savedPath?: string;
+  sha256Verified?: boolean;
+  errorReason?: string;
+  chunkIndex?: number;
+  totalChunks?: number;
+  transport?: NearbyTransportMethod;
   updatedAt: number;
 }
 
@@ -164,6 +192,9 @@ export interface NearbyHistoryEntry {
     | 'request-rejected'
     | 'connected'
     | 'reconnecting'
+    | 'temporarily-disconnected'
+    | 'waiting-for-device'
+    | 'manually-disconnected'
     | 'disconnected'
     | 'blocked'
     | 'call-audio'

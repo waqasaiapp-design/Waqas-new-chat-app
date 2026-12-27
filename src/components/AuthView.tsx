@@ -3,6 +3,7 @@ import {
   ActionCodeSettings,
   ConfirmationResult,
   createUserWithEmailAndPassword,
+  getRedirectResult,
   GoogleAuthProvider,
   RecaptchaVerifier,
   sendEmailVerification,
@@ -10,6 +11,7 @@ import {
   signInWithEmailAndPassword,
   signInWithPhoneNumber,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
 } from 'firebase/auth';
 import {
@@ -32,12 +34,19 @@ import { t } from '../i18n/translations';
 import {
   activeFirebaseProjectId,
   auth,
+  authPersistenceReady,
   isConnectivityOrOfflineError,
   withTimeout,
 } from '../lib/firebase';
+import { setLastSignedInUidHint } from '../lib/offlineStore';
 import { Language, ThemeMode } from '../types/chat';
 import { LinkExistingAccountModal } from './LinkExistingAccountModal';
 import { OfflineIndicator, PWAInstallButton } from './PWAControls';
+
+export interface AuthNotice {
+  type: 'error' | 'info';
+  message: string;
+}
 
 interface AuthViewProps {
   language: Language;
@@ -46,6 +55,8 @@ interface AuthViewProps {
   onToggleTheme: () => void;
   pendingVerificationUser: boolean;
   onRefreshVerification: () => Promise<void>;
+  initialNotice?: AuthNotice | null;
+  onClearNotice?: () => void;
 }
 
 type AuthTab = 'login' | 'register-email' | 'register-phone' | 'forgot-password';
@@ -85,6 +96,8 @@ export const AuthView: React.FC<AuthViewProps> = ({
   onToggleTheme,
   pendingVerificationUser,
   onRefreshVerification,
+  initialNotice = null,
+  onClearNotice,
 }) => {
   const [tab, setTab] = useState<AuthTab>('login');
   const [emailRegStep, setEmailRegStep] = useState<EmailRegStep>(
@@ -211,6 +224,17 @@ export const AuthView: React.FC<AuthViewProps> = ({
   }, [resetCooldown]);
 
   useEffect(() => {
+    if (!initialNotice) return;
+    if (initialNotice.type === 'error') {
+      setErrorMsg(initialNotice.message);
+      setInfoMsg('');
+    } else {
+      setInfoMsg(initialNotice.message);
+      setErrorMsg('');
+    }
+  }, [initialNotice]);
+
+  useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     if (params.get('passwordReset') === 'done') {
       setTab('login');
@@ -219,7 +243,35 @@ export const AuthView: React.FC<AuthViewProps> = ({
       const nextUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}${window.location.hash}`;
       window.history.replaceState({}, '', nextUrl);
     }
-  }, []);
+
+    // Complete any pending Google OAuth redirect sign-in on Windows Chrome / mobile WebViews
+    let active = true;
+    (async () => {
+      try {
+        await authPersistenceReady;
+        const redirectCred = await getRedirectResult(auth);
+        if (!active || !redirectCred?.user) return;
+        await redirectCred.user.getIdToken(true).catch(() => {});
+        setLastSignedInUidHint(redirectCred.user.uid, true);
+      } catch (err: unknown) {
+        if (!active) return;
+        const code = (err as { code?: string })?.code || '';
+        const host = window.location.hostname || 'this domain';
+        if (code === 'auth/unauthorized-domain') {
+          setErrorMsg(
+            language === 'ur'
+              ? `یہ ڈومین (${host}) Firebase Authorized Domains میں شامل نہیں ہے۔ Firebase Console → Authentication → Settings → Authorized domains میں اسے شامل کریں۔`
+              : `This domain (${host}) is not authorized for Google Sign-In. Add it in Firebase Console (${activeFirebaseProjectId}) → Authentication → Settings → Authorized domains.`
+          );
+        } else if (code && code !== 'auth/no-current-user') {
+          setErrorMsg(err instanceof Error ? err.message : `Google sign-in redirect failed (${code}).`);
+        }
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [language]);
 
   // Manage RecaptchaVerifier strictly for the active phone OTP entry screen
   useEffect(() => {
@@ -261,6 +313,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
     setErrorMsg('');
     setInfoMsg('');
     setProviderHelpNeeded(null);
+    onClearNotice?.();
   };
 
   const requireOnlineForAuth = (): boolean => {
@@ -273,25 +326,90 @@ export const AuthView: React.FC<AuthViewProps> = ({
     return true;
   };
 
+  const isCrossOriginIframe = (): boolean => {
+    try {
+      return window.self !== window.top;
+    } catch {
+      return true;
+    }
+  };
+
   const handleGoogleSignIn = async () => {
     clearAlerts();
     if (!requireOnlineForAuth()) return;
     setLoading(true);
     try {
+      await authPersistenceReady;
       const provider = new GoogleAuthProvider();
       provider.setCustomParameters({ prompt: 'select_account' });
-      await withTimeout(
+      const cred = await withTimeout(
         signInWithPopup(auth, provider),
-        30000,
-        'Google sign-in timed out. Check your internet connection and try again.'
+        45000,
+        'Google sign-in timed out. Check your internet connection and popup settings, then retry.'
       );
+      if (cred?.user) {
+        await cred.user.getIdToken(true).catch(() => {});
+        setLastSignedInUidHint(cred.user.uid, true);
+      }
     } catch (err: unknown) {
-      const msg = isConnectivityOrOfflineError(err)
-        ? 'Network connection issue during Google sign-in. Please check your internet and retry.'
-        : err instanceof Error
-          ? err.message
-          : 'Google sign-in failed.';
-      setErrorMsg(msg);
+      const code = (err as { code?: string })?.code || '';
+      const host = window.location.hostname || 'this domain';
+      if (code === 'auth/popup-blocked') {
+        if (!isCrossOriginIframe()) {
+          try {
+            const provider = new GoogleAuthProvider();
+            provider.setCustomParameters({ prompt: 'select_account' });
+            await signInWithRedirect(auth, provider);
+            return;
+          } catch (redirectErr) {
+            setErrorMsg(
+              redirectErr instanceof Error
+                ? redirectErr.message
+                : 'Popup was blocked and redirect sign-in could not start.'
+            );
+            return;
+          }
+        }
+        setErrorMsg(
+          language === 'ur'
+            ? 'براؤزر نے Google پاپ اپ بلاک کر دیا۔ ایڈریس بار سے Pop-ups Allow کریں اور دوبارہ کوشش کریں۔'
+            : 'Your browser blocked the Google sign-in popup. Allow pop-ups for this site and click Continue with Google again.'
+        );
+      } else if (code === 'auth/unauthorized-domain') {
+        setErrorMsg(
+          language === 'ur'
+            ? `یہ ڈومین (${host}) Firebase Authorized Domains میں شامل نہیں ہے۔ Firebase Console → Authentication → Settings → Authorized domains میں اسے شامل کریں۔`
+            : `This domain (${host}) is not authorized in Firebase Console (${activeFirebaseProjectId}) → Authentication → Settings → Authorized domains.`
+        );
+      } else if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        setErrorMsg(
+          language === 'ur'
+            ? 'Google سائن ان ونڈو مکمل ہونے سے پہلے بند ہو گئی۔ دوبارہ کوشش کریں۔'
+            : 'Google sign-in window was closed before completing. Please try again.'
+        );
+      } else if (code === 'auth/operation-not-allowed') {
+        setErrorMsg(
+          language === 'ur'
+            ? 'Firebase Console میں Google Sign-In فعال نہیں ہے۔'
+            : `Google Sign-In is not enabled in Firebase Console (${activeFirebaseProjectId}) → Authentication → Sign-in method.`
+        );
+      } else if (code === 'auth/account-exists-with-different-credential') {
+        setErrorMsg(
+          language === 'ur'
+            ? 'یہ ای میل پہلے سے دوسرے طریقے (جیسے Email/Password) سے رجسٹرڈ ہے۔ وہی طریقہ استعمال کریں۔'
+            : 'An account already exists with this email using a different sign-in method (such as Email/Password). Please sign in with that method.'
+        );
+      } else if (code === 'auth/user-disabled') {
+        setErrorMsg(
+          language === 'ur'
+            ? 'یہ اکاؤنٹ Firebase میں معطل ہے۔'
+            : 'This account has been disabled.'
+        );
+      } else if (isConnectivityOrOfflineError(err)) {
+        setErrorMsg('Network connection issue during Google sign-in. Please check your internet and retry.');
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : 'Google sign-in failed.');
+      }
     } finally {
       setLoading(false);
     }
@@ -313,6 +431,7 @@ export const AuthView: React.FC<AuthViewProps> = ({
 
     setLoading(true);
     try {
+      await authPersistenceReady;
       const guardRes = await withTimeout(
         fetch('/api/auth/login-guard', {
           method: 'POST',
@@ -323,14 +442,14 @@ export const AuthView: React.FC<AuthViewProps> = ({
         'Server guard timed out.'
       ).catch(() => null);
       if (guardRes && guardRes.status === 429) {
-        const guardData = await guardRes.json();
+        const guardData = await guardRes.json().catch(() => ({}));
         setErrorMsg(guardData.error || 'Too many login attempts. Please wait.');
         return;
       }
 
       const cred = await withTimeout(
         signInWithEmailAndPassword(auth, cleanEmail, password),
-        12000,
+        15000,
         'Sign-in timed out. Check your internet connection and try again.'
       );
       fetch('/api/auth/login-guard', {
@@ -340,11 +459,20 @@ export const AuthView: React.FC<AuthViewProps> = ({
       }).catch(() => {});
 
       if (!cred.user.emailVerified) {
-        await withTimeout(sendEmailVerification(cred.user), 8000, 'Verification email request timed out.');
-        setInfoMsg('Your email is not verified yet. A fresh verification link has been sent.');
+        try {
+          await withTimeout(sendEmailVerification(cred.user), 8000, 'Verification email request timed out.');
+          setInfoMsg('Your email is not verified yet. A fresh verification link has been sent.');
+        } catch {
+          setInfoMsg(
+            'Your email is not verified yet. Open the verification link sent earlier to your inbox/spam folder, or tap Resend Link.'
+          );
+        }
         setTab('register-email');
         setEmailRegStep('verify-email');
+        return;
       }
+      await cred.user.getIdToken(true).catch(() => {});
+      setLastSignedInUidHint(cred.user.uid, true);
     } catch (err: unknown) {
       fetch('/api/auth/login-guard', {
         method: 'POST',
@@ -358,6 +486,10 @@ export const AuthView: React.FC<AuthViewProps> = ({
         setErrorMsg('Email/Password authentication is not yet enabled in the Firebase Console for this project.');
       } else if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
         setErrorMsg('Invalid email or WAQAS CHAT password.');
+      } else if (code === 'auth/invalid-email') {
+        setErrorMsg('Please enter a valid email address.');
+      } else if (code === 'auth/user-disabled') {
+        setErrorMsg('This account has been disabled.');
       } else if (code === 'auth/too-many-requests') {
         setErrorMsg('Too many failed attempts. Please wait before trying again or reset your password.');
       } else if (isConnectivityOrOfflineError(err)) {

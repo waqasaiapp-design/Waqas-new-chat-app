@@ -412,7 +412,16 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
     if (!inspectedTarget) return;
     setApproving(true);
     setStepError('');
-    if (action === 'approve' && activeDevices.length >= MAX_LINKED_DEVICES) {
+
+    const rawRequestedId = inspectedTarget.requestedDeviceId || '';
+    const canReuseId =
+      /^[a-zA-Z0-9_-]{6,64}$/.test(rawRequestedId) && rawRequestedId !== currentDeviceId;
+    const targetDeviceId = canReuseId
+      ? rawRequestedId
+      : `dev_${crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`;
+
+    const otherActiveCount = activeDevices.filter((d) => d.deviceId !== targetDeviceId).length;
+    if (action === 'approve' && otherActiveCount >= MAX_LINKED_DEVICES) {
       setStepError(
         isUr
           ? `زیادہ سے زیادہ ${MAX_LINKED_DEVICES} ڈیوائسز منسلک کی جا سکتی ہیں۔ پہلے پرانی ڈیوائس ہٹائیں۔`
@@ -423,7 +432,7 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
     }
 
     const newDeviceMeta = {
-      deviceId: `dev_${crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`,
+      deviceId: targetDeviceId,
       deviceName: inspectedTarget.deviceName,
       osType: inspectedTarget.osType,
       browserName: inspectedTarget.browserName,
@@ -436,12 +445,16 @@ export const LinkedDevicesSection: React.FC<LinkedDevicesSectionProps> = ({
         nonce: inspectedTarget.nonce,
         code: inspectedTarget.code,
         deviceId: newDeviceMeta.deviceId,
+        ownerDeviceId: currentDeviceId,
         action,
       });
     } catch (err) {
       setStepError(err instanceof Error ? err.message : 'Could not process pairing approval.');
       setApproving(false);
       return;
+    }
+    if (res.deviceId && /^[a-zA-Z0-9_-]{6,64}$/.test(res.deviceId)) {
+      newDeviceMeta.deviceId = res.deviceId;
     }
 
     if (action === 'approve' && res.status === 'approved') {

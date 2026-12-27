@@ -29,6 +29,7 @@ import androidx.core.content.ContextCompat
 import com.waqaspos.waqaschat.media.WaqasAndroidMediaPlaybackBridge
 import com.waqaspos.waqaschat.media.WaqasMediaStoreBridge
 import com.waqaspos.waqaschat.media.WaqasYouTubeBackgroundService
+import com.waqaspos.waqaschat.nearby.WaqasWifiDirectBridge
 import java.io.ByteArrayInputStream
 import java.io.InputStream
 
@@ -75,6 +76,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var webView: BackgroundAwareWebView
     private lateinit var mediaBridge: WaqasMediaStoreBridge
     private lateinit var backgroundMediaBridge: WaqasAndroidMediaPlaybackBridge
+    private lateinit var nearbyWifiDirectBridge: WaqasWifiDirectBridge
 
     private var customFullscreenView: View? = null
     private var customFullscreenCallback: WebChromeClient.CustomViewCallback? = null
@@ -108,6 +110,7 @@ class MainActivity : AppCompatActivity() {
 
         mediaBridge = WaqasMediaStoreBridge(this)
         backgroundMediaBridge = WaqasAndroidMediaPlaybackBridge(this, webView)
+        nearbyWifiDirectBridge = WaqasWifiDirectBridge(this, webView)
 
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
@@ -124,6 +127,7 @@ class MainActivity : AppCompatActivity() {
 
         webView.addJavascriptInterface(mediaBridge, "WaqasAndroidMediaBridge")
         webView.addJavascriptInterface(backgroundMediaBridge, "WaqasAndroidMediaPlaybackBridge")
+        webView.addJavascriptInterface(nearbyWifiDirectBridge, "WaqasWifiDirectBridge")
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -302,6 +306,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         backgroundMediaBridge.attachListeners()
+        nearbyWifiDirectBridge.onAppResumed()
         keepWebViewAlive()
         refreshPipParams()
         dispatchNativeServiceSnapshot()
@@ -383,6 +388,7 @@ class MainActivity : AppCompatActivity() {
             isEmbeddedVideoPipActive = false
             isCurrentlyInPip = false
             backgroundMediaBridge.detachListeners()
+            nearbyWifiDirectBridge.release()
             // Only stop the YouTube IFrame companion service when the WebView Activity is closing.
             // Legally permitted direct audio playing in Media3 ExoPlayer can continue independently.
             if (WaqasYouTubeBackgroundService.isBackgroundSessionActive &&
@@ -427,6 +433,11 @@ class MainActivity : AppCompatActivity() {
                 webView.post {
                     webView.evaluateJavascript("window.dispatchEvent(new Event('focus'));", null)
                 }
+            }
+        } else if (requestCode == WaqasWifiDirectBridge.REQ_PICK_OFFLINE_FILE && resultCode == RESULT_OK) {
+            val fileUri = data?.data
+            if (fileUri != null) {
+                nearbyWifiDirectBridge.onFilePicked(fileUri)
             }
         }
     }

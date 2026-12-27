@@ -31,7 +31,7 @@ import {
 } from 'lucide-react';
 import { AllVideoDownloaderPage } from './components/AllVideoDownloaderPage';
 import { AudioPlayerPage } from './components/AudioPlayerPage';
-import { AuthView } from './components/AuthView';
+import { AuthNotice, AuthView } from './components/AuthView';
 import { ActiveCallSession, CallOverlay } from './components/CallOverlay';
 import { CallsPanel } from './components/CallsPanel';
 import { ChatThread } from './components/ChatThread';
@@ -106,6 +106,7 @@ import { ensureIdentityKeyPair } from './lib/crypto';
 import { getCurrentDeviceMeta, MAX_LINKED_DEVICES } from './lib/deviceService';
 import {
   auth,
+  authPersistenceReady,
   ensureFreshVerifiedToken,
   formatAppError,
   isConnectivityOrOfflineError,
@@ -202,6 +203,7 @@ export default function App() {
   const [privateInfo, setPrivateInfo] = useState<UserPrivateInfo | null>(null);
   const [loadingProfile, setLoadingProfile] = useState(false);
   const [profileLoadError, setProfileLoadError] = useState('');
+  const [authNotice, setAuthNotice] = useState<AuthNotice | null>(null);
   const syncStatus = useSyncStatus();
 
   const [language, setLanguage] = useState<Language>(() => {
@@ -279,7 +281,7 @@ export default function App() {
 
   const [myAvatarErr, setMyAvatarErr] = useState(false);
 
-  const handleSafeSignOutRef = useRef<() => Promise<void>>(async () => {});
+  const handleSafeSignOutRef = useRef<(notice?: AuthNotice | null) => Promise<void>>(async () => {});
   const inboxRef = useRef<InboxEntry[]>([]);
   const activeCallRef = useRef<ActiveCallSession | null>(null);
   const pendingCallActionRef = useRef<{ callId: string; action: 'answer' | 'decline' } | null>(null);
@@ -521,7 +523,7 @@ export default function App() {
     [evaluateInitialLockState, hydrateLocalAccount]
   );
 
-  const handleSafeSignOut = useCallback(async () => {
+  const handleSafeSignOut = useCallback(async (notice?: AuthNotice | null) => {
     const currentUid = myProfile?.uid || auth.currentUser?.uid || cachedVerifiedUid || null;
     stopOfflineSyncEngine();
     if (currentUid && navigator.onLine) {
@@ -541,6 +543,7 @@ export default function App() {
     setLockedDrawerUnlocked(false);
     setViewingLockedDrawer(false);
     setProfileLoadError('');
+    setAuthNotice(notice ?? null);
     setSelectedConvId(null);
     setPeerProfiles({});
     setPeerAllowedMap({});
@@ -578,60 +581,68 @@ export default function App() {
   // Phase 2: Firebase Auth + online sync listener (runs independently of local render)
   useEffect(() => {
     let active = true;
+    let unsub: (() => void) | null = null;
     // Give slower mobile WebViews/IndexedDB persistence enough time to restore Auth before showing Login
     const authFallbackTimer = window.setTimeout(() => {
       if (active) setAuthReady(true);
-    }, 4500);
+    }, 6000);
 
-    const unsub = onAuthStateChanged(auth, async (user) => {
-      window.clearTimeout(authFallbackTimer);
+    (async () => {
+      await authPersistenceReady;
       if (!active) return;
-      setFirebaseUser(user);
 
-      if (user) {
-        const verification = await resolveVerifiedUserSession(user, 4500);
+      unsub = onAuthStateChanged(auth, async (user) => {
+        window.clearTimeout(authFallbackTimer);
         if (!active) return;
-        const verified =
-          verification.verified ||
-          (verification.transientError && Boolean(cachedVerifiedUidRef.current === user.uid));
-        setAuthVerified(verified);
-        setAuthReady(true);
+        setFirebaseUser(user);
 
-        if (verified) {
-          setLastSignedInUidHint(user.uid, true);
-          setCachedVerifiedUid(user.uid);
-          presenceService.start(user.uid);
-          presenceService.notifyAuthReady();
-          const localProf = await hydrateLocalAccount(user.uid);
+        if (user) {
+          const verification = await resolveVerifiedUserSession(user, 5000);
           if (!active) return;
-          await loadAccountDocs(user, { silent: Boolean(localProf) });
-        } else if (!verification.transientError) {
-          // User is signed in with Firebase Auth but genuinely unverified (e.g. pending email link)
-          stopOfflineSyncEngine();
-          await presenceService.stop(false).catch(() => {});
+          const verified =
+            verification.verified ||
+            (verification.transientError && Boolean(cachedVerifiedUidRef.current === user.uid));
+          setAuthVerified(verified);
+          setAuthReady(true);
+
+          if (verified) {
+            setAuthNotice(null);
+            setLastSignedInUidHint(user.uid, true);
+            setCachedVerifiedUid(user.uid);
+            presenceService.start(user.uid);
+            presenceService.notifyAuthReady();
+            const localProf = await hydrateLocalAccount(user.uid);
+            if (!active) return;
+            await loadAccountDocs(user, { silent: Boolean(localProf) });
+          } else if (!verification.transientError) {
+            // User is signed in with Firebase Auth but genuinely unverified (e.g. pending email link)
+            stopOfflineSyncEngine();
+            await presenceService.stop(false).catch(() => {});
+          }
+        } else {
+          setAuthVerified(false);
+          setAuthReady(true);
+          // Only clear cached session if Firebase Auth truly has no current user
+          if (!auth.currentUser) {
+            stopOfflineSyncEngine();
+            clearCachedSessionOnSignOut(getLastSignedInUidHint());
+            setCachedVerifiedUid(null);
+            setMyProfile(null);
+            setPrivateInfo(null);
+            setPinUnlocked(false);
+            setLockedDrawerUnlocked(false);
+            setViewingLockedDrawer(false);
+            setProfileLoadError('');
+            await presenceService.stop(false).catch(() => {});
+          }
         }
-      } else {
-        setAuthVerified(false);
-        setAuthReady(true);
-        // Only clear cached session if Firebase Auth truly has no current user
-        if (!auth.currentUser) {
-          stopOfflineSyncEngine();
-          clearCachedSessionOnSignOut(getLastSignedInUidHint());
-          setCachedVerifiedUid(null);
-          setMyProfile(null);
-          setPrivateInfo(null);
-          setPinUnlocked(false);
-          setLockedDrawerUnlocked(false);
-          setViewingLockedDrawer(false);
-          setProfileLoadError('');
-          await presenceService.stop(false).catch(() => {});
-        }
-      }
-    });
+      });
+    })();
+
     return () => {
       active = false;
       window.clearTimeout(authFallbackTimer);
-      unsub();
+      unsub?.();
     };
   }, [hydrateLocalAccount, loadAccountDocs]);
 
@@ -871,16 +882,28 @@ export default function App() {
     let wasRegisteredOnThisDevice = false;
     const deviceMeta = getCurrentDeviceMeta();
 
+    const revokedNotice: AuthNotice = {
+      type: 'error',
+      message:
+        language === 'ur'
+          ? 'اس ڈیوائس کی رسائی مرکزی فون سے ختم (Revoke / Unlink) کر دی گئی ہے۔ دوبارہ جوڑنے کے لیے نیا QR کوڈ اسکین کر کے منظوری لیں۔'
+          : 'This device was unlinked or revoked from your main phone. Generate a new QR code below to request approval again.',
+    };
+
     registerOrTouchCurrentDevice(myProfile.uid, deviceMeta, MAX_LINKED_DEVICES).then((res) => {
       if (cancelled) return;
       if (res.status === 'revoked') {
-        handleSafeSignOutRef.current().catch(() => {});
+        handleSafeSignOutRef.current(revokedNotice).catch(() => {});
         return;
       }
       if (res.status === 'limit_reached') {
-        setProfileLoadError(
-          `Maximum ${MAX_LINKED_DEVICES} linked devices active on this account. Remove an older device from Settings → Linked Devices on your main phone before signing in on this browser.`
-        );
+        handleSafeSignOutRef.current({
+          type: 'error',
+          message:
+            language === 'ur'
+              ? `زیادہ سے زیادہ ${MAX_LINKED_DEVICES} منسلک ڈیوائسز کی حد پوری ہو چکی ہے۔ مرکزی فون پر Settings → Linked Devices سے پرانی ڈیوائس ہٹائیں اور دوبارہ کوشش کریں۔`
+              : `Maximum ${MAX_LINKED_DEVICES} linked devices active on this account. Remove an older device from Settings → Linked Devices on your main phone before linking this device.`,
+        }).catch(() => {});
         return;
       }
       if (res.status === 'error') {
@@ -895,7 +918,7 @@ export default function App() {
       if (meta?.fromCache) return;
       const mine = devices.find((d) => d.deviceId === deviceMeta.deviceId);
       if (mine?.status === 'revoked' || (wasRegisteredOnThisDevice && !mine)) {
-        handleSafeSignOutRef.current().catch(() => {});
+        handleSafeSignOutRef.current(revokedNotice).catch(() => {});
       }
     });
 
@@ -964,7 +987,7 @@ export default function App() {
 
     const unsubWs = wsClient.subscribe((evt) => {
       if (evt.type === 'device:revoked' && (!evt.deviceId || evt.deviceId === deviceMeta.deviceId)) {
-        handleSafeSignOutRef.current().catch(() => {});
+        handleSafeSignOutRef.current(revokedNotice).catch(() => {});
         return;
       }
       if (evt.type === 'notify:event' && typeof evt.convId === 'string') {
@@ -1484,6 +1507,8 @@ export default function App() {
           onToggleTheme={() => handleThemeChange(theme === 'light' ? 'dark' : 'light')}
           pendingVerificationUser={Boolean(firebaseUser && !isVerified)}
           onRefreshVerification={handleRefreshVerification}
+          initialNotice={authNotice}
+          onClearNotice={() => setAuthNotice(null)}
         />
       </ErrorBoundary>
     );
@@ -1511,7 +1536,7 @@ export default function App() {
             )}
             <button
               type="button"
-              onClick={handleSafeSignOut}
+              onClick={() => void handleSafeSignOut()}
               className="py-2.5 px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium"
             >
               Sign Out
@@ -1533,6 +1558,8 @@ export default function App() {
             onToggleTheme={() => handleThemeChange(theme === 'light' ? 'dark' : 'light')}
             pendingVerificationUser={false}
             onRefreshVerification={handleRefreshVerification}
+            initialNotice={authNotice}
+            onClearNotice={() => setAuthNotice(null)}
           />
         </ErrorBoundary>
       );
