@@ -3,7 +3,7 @@ import crypto from 'crypto';
 import dotenv from 'dotenv';
 import express, { NextFunction, Request, Response } from 'express';
 import rateLimit from 'express-rate-limit';
-import { getApp, getApps, initializeApp } from 'firebase-admin/app';
+import { cert, getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { getMessaging } from 'firebase-admin/messaging';
 import fs from 'fs';
@@ -43,6 +43,7 @@ import {
   openVerifiedDownloadStream,
 } from './server/videoDownloaderService';
 import { DevicePairingService } from './server/devicePairingService';
+import { parseServiceAccount } from './server/adminCredentials';
 import {
   extractStatusFilenameFromUrl,
   getShareAcrossAppsConfigStatus,
@@ -134,9 +135,16 @@ if (fs.existsSync(firebaseConfigPath)) {
   }
 }
 
+// A service-account key lets the server mint custom tokens, which QR device linking needs.
+// Without one the app still verifies ID tokens using the project ID alone.
+const serviceAccount = parseServiceAccount(process.env.FIREBASE_SERVICE_ACCOUNT_JSON, firebaseProjectId || undefined);
+
 const adminApp = getApps().length
   ? getApp()
-  : initializeApp(firebaseProjectId ? { projectId: firebaseProjectId } : {});
+  : initializeApp({
+      ...(firebaseProjectId ? { projectId: firebaseProjectId } : {}),
+      ...(serviceAccount.ok ? { credential: cert(serviceAccount.account) } : {}),
+    });
 const adminAuth = getAuth(adminApp);
 const adminMessaging = getMessaging(adminApp);
 
@@ -329,7 +337,9 @@ function validateAndResolveRuntimeConfig(): RuntimeEnvironmentReport {
       `Invalid ENABLE_CUSTOM_TOKEN_LINKING="${process.env.ENABLE_CUSTOM_TOKEN_LINKING}"; expected "true" or "false".`
     );
   }
-  const customTokenLinkingEnabled = rawCustomTokenFlag === 'true';
+  // Enabled by a usable service-account key unless explicitly switched off.
+  const customTokenLinkingEnabled =
+    rawCustomTokenFlag === 'true' || (rawCustomTokenFlag !== 'false' && serviceAccount.ok);
 
   const vapidConfigured = Boolean((process.env.VITE_FIREBASE_VAPID_KEY || '').trim());
   if (fcmServerEnabled && !vapidConfigured) {

@@ -1,7 +1,7 @@
 # WAQAS CHAT — Android Studio Gradle Project & APK Build Guide
 
 Developer: **WAQAS POS SOFTWARE**  
-Production Railway URL: `https://waqas-new-chat-app-production-ee394337.up.railway.app`
+Production Railway URL: `https://waqas-new-chat-app-production-5b6be238.up.railway.app`
 
 ## Included Android Gradle Project Structure (`android-companion/`)
 - `settings.gradle.kts`
