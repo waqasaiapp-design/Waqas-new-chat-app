@@ -11,7 +11,6 @@ import {
   signInWithEmailAndPassword,
   signInWithPhoneNumber,
   signInWithPopup,
-  signInWithRedirect,
   signOut,
 } from 'firebase/auth';
 import {
@@ -363,14 +362,6 @@ export const AuthView: React.FC<AuthViewProps> = ({
     return true;
   };
 
-  const isCrossOriginIframe = (): boolean => {
-    try {
-      return window.self !== window.top;
-    } catch {
-      return true;
-    }
-  };
-
   const handleGoogleSignIn = async () => {
     clearAlerts();
     if (!requireOnlineForAuth()) return;
@@ -400,31 +391,8 @@ export const AuthView: React.FC<AuthViewProps> = ({
       if (isAbortError(err)) return;
       const code = getAuthErrorCode(err);
       const host = window.location.hostname || 'this domain';
-      if (code === 'auth/popup-blocked') {
-        if (!isCrossOriginIframe()) {
-          try {
-            const provider = new GoogleAuthProvider();
-            provider.setCustomParameters({ prompt: 'select_account' });
-            await runAuthOperation(() => signInWithRedirect(auth, provider), {
-              signal,
-              timeoutMs: 15_000,
-              retryOnNetworkFailure: false,
-            });
-            return;
-          } catch (redirectErr) {
-            if (isAbortError(redirectErr)) return;
-            setErrorMsg(
-              formatAuthErrorMessage(redirectErr, {
-                language: uiLang,
-                projectId: activeFirebaseProjectId,
-                host,
-                context: 'google',
-              })
-            );
-            return;
-          }
-        }
-      }
+      // No signInWithRedirect fallback for blocked popups: authDomain differs from the app's domain,
+      // so browsers that partition third-party storage lose the result and return to the login screen.
       setErrorMsg(
         formatAuthErrorMessage(err, {
           language: uiLang,
