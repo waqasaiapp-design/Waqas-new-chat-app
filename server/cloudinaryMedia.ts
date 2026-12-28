@@ -386,6 +386,9 @@ export function describeCloudinaryError(err: unknown): string {
   const raw = err as { http_code?: number; message?: string; error?: { http_code?: number; message?: string } } | undefined;
   const e = { http_code: raw?.http_code ?? raw?.error?.http_code, message: raw?.message || raw?.error?.message };
   const msg = (e.message || '').toLowerCase();
+  if (/cloud_name is disabled|disabled customer|account is disabled/.test(msg)) {
+    return 'The media storage account is disabled. Please contact support.';
+  }
   if (e?.http_code === 401 || e?.http_code === 403 || /invalid api|invalid signature|unauthorized|must supply api/.test(msg)) {
     return 'Media storage rejected the server credentials. Please contact support.';
   }
