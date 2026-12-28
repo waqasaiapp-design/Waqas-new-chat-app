@@ -89,6 +89,8 @@ export interface OfflinePairingInvite {
   compactQrPayload: string;
   hostName: string;
   hostOrigin?: string;
+  registrationMode?: 'native' | 'lan-server' | 'local-only';
+  warningMessage?: string;
   status: OfflinePairingInviteStatus;
   createdAt: number;
   expiresAt: number;

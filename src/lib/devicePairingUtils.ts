@@ -138,6 +138,11 @@ export function parseDevicePairingInput(raw: string): ParsedDevicePairingInput {
     .toUpperCase()
     .replace(/[\s-]+/g, '');
   const normCode = normalizePairingCode(trimmed);
+  if (compactUpper.length === 8 && /^[0-9]{8}$/.test(compactUpper) && /[01]/.test(compactUpper)) {
+    throw new Error(
+      'This looks like an 8-digit Nearby Offline Pairing code (account linking codes never contain 0, O, 1, or I). Use Nearby Chat → Offline Device Pairing for digit codes, or double-check the Linked Devices code.'
+    );
+  }
   if (compactUpper.length === 8 && /[01IO]/.test(compactUpper)) {
     throw new Error(
       'Pairing codes never use the characters 0, O, 1, or I. Please double-check the 8-character code on the second phone.'

@@ -10,6 +10,7 @@ import {
   db,
   formatAppError,
   isConnectivityOrOfflineError,
+  recoverFirestoreNetwork,
   withTimeout,
 } from './firebase';
 import {
@@ -205,7 +206,11 @@ export function startOfflineSyncEngine(uid: string, profile: UserProfile): void 
     onlineListenerBound = true;
     window.addEventListener('online', () => {
       setSyncStatusPatch({ isOnline: true, mode: 'syncing', lastError: '' });
-      flushOfflineOutbox(true).catch(() => {});
+      recoverFirestoreNetwork('outbox-online')
+        .catch(() => {})
+        .finally(() => {
+          flushOfflineOutbox(true).catch(() => {});
+        });
     });
     window.addEventListener('offline', () => {
       setSyncStatusPatch({ isOnline: false, mode: 'offline' });

@@ -204,6 +204,7 @@ export default function App() {
   const [loadingProfile, setLoadingProfile] = useState(false);
   const [profileLoadError, setProfileLoadError] = useState('');
   const [authNotice, setAuthNotice] = useState<AuthNotice | null>(null);
+  const [bootSlow, setBootSlow] = useState(false);
   const syncStatus = useSyncStatus();
 
   const [language, setLanguage] = useState<Language>(() => {
@@ -284,6 +285,7 @@ export default function App() {
   const handleSafeSignOutRef = useRef<(notice?: AuthNotice | null) => Promise<void>>(async () => {});
   const inboxRef = useRef<InboxEntry[]>([]);
   const activeCallRef = useRef<ActiveCallSession | null>(null);
+  const privateInfoRef = useRef<UserPrivateInfo | null>(null);
   const pendingCallActionRef = useRef<{ callId: string; action: 'answer' | 'decline' } | null>(null);
   const lastActivityRef = useRef<number>(Date.now());
   const backgroundedAtRef = useRef<number | null>(null);
@@ -295,6 +297,10 @@ export default function App() {
   useEffect(() => {
     activeCallRef.current = activeCall;
   }, [activeCall]);
+
+  useEffect(() => {
+    privateInfoRef.current = privateInfo;
+  }, [privateInfo]);
 
   useEffect(() => {
     setMyAvatarErr(false);
@@ -662,13 +668,13 @@ export default function App() {
         saveCachedAccount({
           uid,
           profile: fresh,
-          privateInfo,
+          privateInfo: privateInfoRef.current,
           isVerified: true,
           updatedAtMs: Date.now(),
         }).catch(() => {});
       }
     });
-  }, [myProfile?.uid, privateInfo]);
+  }, [myProfile?.uid]);
 
   // Start background offline-to-online outbox sync engine once profile is active
   useEffect(() => {
@@ -1466,11 +1472,22 @@ export default function App() {
   );
 
   const hasLocalSession = Boolean(myProfile && (cachedVerifiedUid || firebaseUser));
+  const isBooting =
+    !localBootReady || (!authReady && !hasLocalSession) || (loadingProfile && !myProfile);
 
-  if (!localBootReady || (!authReady && !hasLocalSession) || (loadingProfile && !myProfile)) {
+  useEffect(() => {
+    if (!isBooting) {
+      setBootSlow(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setBootSlow(true), 7000);
+    return () => window.clearTimeout(timer);
+  }, [isBooting]);
+
+  if (isBooting) {
     return (
       <div className="min-h-screen bg-white dark:bg-[#0B141A] flex items-center justify-center p-6">
-        <div className="text-center space-y-3">
+        <div className="text-center space-y-3 max-w-xs w-full">
           <div className="w-14 h-14 rounded-2xl bg-emerald-600 text-white font-display font-bold text-2xl flex items-center justify-center mx-auto shadow-lg overflow-hidden">
             <img
               src="/pwa-192x192.png"
@@ -1487,6 +1504,38 @@ export default function App() {
           <p className="text-xs text-slate-500">
             {navigator.onLine ? 'Opening local workspace...' : 'Starting Offline Mode...'}
           </p>
+          {bootSlow && (
+            <div className="pt-2 space-y-2">
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="w-full py-2 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
+              >
+                Reload App
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    if ('serviceWorker' in navigator) {
+                      const regs = await navigator.serviceWorker.getRegistrations();
+                      await Promise.all(regs.map((r) => r.unregister().catch(() => false)));
+                    }
+                    if (typeof caches !== 'undefined') {
+                      const keys = await caches.keys();
+                      await Promise.all(keys.map((k) => caches.delete(k).catch(() => false)));
+                    }
+                  } catch {
+                    // ignore cleanup failures
+                  }
+                  window.location.reload();
+                }}
+                className="w-full py-2 px-4 rounded-xl border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium"
+              >
+                Clear Cache &amp; Reload
+              </button>
+            </div>
+          )}
         </div>
       </div>
     );

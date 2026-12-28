@@ -19,6 +19,7 @@ import {
 import { Database, getDatabase } from 'firebase/database';
 import {
   doc,
+  enableNetwork,
   getDocFromServer,
   getFirestore,
   initializeFirestore,
@@ -200,12 +201,28 @@ export async function runAuthOperation<T>(
   });
 }
 
+/**
+ * Force short-lived long-polling in browser environments so Firestore does not stall
+ * for 10s on buffered WebChannel streaming responses inside embedded iframes,
+ * Android WebViews, mobile carrier NATs, or strict proxies (`[code=unavailable]`).
+ * Mutually exclusive with `experimentalAutoDetectLongPolling` and disallowed in Node.
+ */
+const firestoreTransportSettings =
+  typeof window !== 'undefined'
+    ? {
+        experimentalForceLongPolling: true,
+        experimentalLongPollingOptions: {
+          timeoutSeconds: 20,
+        },
+      }
+    : {};
+
 export const db = (() => {
   try {
     return initializeFirestore(
       app,
       {
-        experimentalAutoDetectLongPolling: true,
+        ...firestoreTransportSettings,
         localCache: persistentLocalCache({
           tabManager: persistentMultipleTabManager(),
         }),
@@ -217,7 +234,7 @@ export const db = (() => {
       return initializeFirestore(
         app,
         {
-          experimentalAutoDetectLongPolling: true,
+          ...firestoreTransportSettings,
           localCache: persistentLocalCache(),
         },
         firebaseConfig.firestoreDatabaseId
@@ -227,7 +244,7 @@ export const db = (() => {
         return initializeFirestore(
           app,
           {
-            experimentalAutoDetectLongPolling: true,
+            ...firestoreTransportSettings,
             localCache: memoryLocalCache(),
           },
           firebaseConfig.firestoreDatabaseId
@@ -295,6 +312,7 @@ export function isConnectivityOrOfflineError(err: unknown): boolean {
     msg.includes('unavailable') ||
     msg.includes('client is offline') ||
     msg.includes('could not reach cloud firestore') ||
+    msg.includes("backend didn't respond") ||
     msg.includes('failed to get document because the client is offline') ||
     msg.includes('network request failed') ||
     msg.includes('networkerror') ||
@@ -539,8 +557,43 @@ export function formatAppError(
 }
 
 let activeConnectionCheck: Promise<boolean> | null = null;
+let activeNetworkRecovery: Promise<boolean> | null = null;
+let lastNetworkRecoveryMs = 0;
+let lastConnectionCheckOk: boolean | null = null;
+let lifecycleRecoveryBound = false;
 
-export async function testConnection(): Promise<boolean> {
+const NETWORK_RECOVERY_COOLDOWN_MS = 2500;
+
+/**
+ * Nudges Firestore out of offline backoff after connectivity returns,
+ * app foregrounds on mobile, or the user taps Retry.
+ * Deduped and cooldown-throttled to avoid hammering the SDK.
+ */
+export async function recoverFirestoreNetwork(reason = 'manual'): Promise<boolean> {
+  if (typeof window === 'undefined') return false;
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return false;
+  const now = Date.now();
+  if (activeNetworkRecovery) {
+    return activeNetworkRecovery;
+  }
+  if (now - lastNetworkRecoveryMs < NETWORK_RECOVERY_COOLDOWN_MS && reason !== 'manual-retry') {
+    return false;
+  }
+  lastNetworkRecoveryMs = now;
+  activeNetworkRecovery = withTimeout(
+    enableNetwork(db),
+    6000,
+    'Firestore network recovery timed out.'
+  )
+    .then(() => true)
+    .catch(() => false)
+    .finally(() => {
+      activeNetworkRecovery = null;
+    });
+  return activeNetworkRecovery;
+}
+
+export async function testConnection(options?: { forceReconnect?: boolean }): Promise<boolean> {
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
     return false;
   }
@@ -549,13 +602,18 @@ export async function testConnection(): Promise<boolean> {
   }
   activeConnectionCheck = (async () => {
     try {
+      if (options?.forceReconnect || lastConnectionCheckOk === false) {
+        await recoverFirestoreNetwork(options?.forceReconnect ? 'manual-retry' : 'test-connection');
+      }
       await withTimeout(
         getDocFromServer(doc(db, 'test', 'connection')),
-        8000,
+        12000,
         'Firestore reachability check timed out.'
       );
+      lastConnectionCheckOk = true;
       return true;
     } catch (error) {
+      lastConnectionCheckOk = false;
       if (
         error instanceof Error &&
         !isConnectivityOrOfflineError(error) &&
@@ -571,17 +629,40 @@ export async function testConnection(): Promise<boolean> {
   return activeConnectionCheck;
 }
 
-if (typeof window !== 'undefined') {
+if (typeof window !== 'undefined' && !lifecycleRecoveryBound) {
+  lifecycleRecoveryBound = true;
   const runInitialCheck = () => {
-    if (navigator.onLine && document.visibilityState !== 'hidden') {
-      testConnection().catch(() => {});
-    }
+    if (!navigator.onLine || document.visibilityState === 'hidden') return;
+    withTimeout(authPersistenceReady, 4500, 'Auth init timed out.')
+      .catch(() => {})
+      .finally(() => {
+        if (navigator.onLine && document.visibilityState !== 'hidden') {
+          testConnection().catch(() => {});
+        }
+      });
   };
   if (document.readyState === 'complete') {
     window.setTimeout(runInitialCheck, 300);
   } else {
     window.addEventListener('load', () => window.setTimeout(runInitialCheck, 300), { once: true });
   }
+
+  window.addEventListener('online', () => {
+    window.setTimeout(() => {
+      if (!navigator.onLine) return;
+      recoverFirestoreNetwork('online')
+        .then(() => testConnection())
+        .catch(() => {});
+    }, 250);
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && navigator.onLine && lastConnectionCheckOk !== true) {
+      recoverFirestoreNetwork('visibilitychange')
+        .then(() => testConnection())
+        .catch(() => {});
+    }
+  });
 }
 
 

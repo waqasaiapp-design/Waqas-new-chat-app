@@ -82,6 +82,11 @@ export const OfflineQrPairingModal: React.FC<OfflineQrPairingModalProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const rafRef = useRef<number | null>(null);
+  const scanInFlightRef = useRef(false);
+  const lastScanAtRef = useRef(0);
+  const lastFailedRawRef = useRef('');
+  const lastFailedAtRef = useRef(0);
+  const resolveRef = useRef<(raw: string) => Promise<boolean>>(async () => false);
 
   const stopCamera = () => {
     if (rafRef.current !== null) {
@@ -184,13 +189,14 @@ export const OfflineQrPairingModal: React.FC<OfflineQrPairingModalProps> = ({
 
   useEffect(() => () => stopCamera(), []);
 
-  if (!isOpen) return null;
-
   const canResolveInput = (() => {
     const trimmed = codeInput.trim();
     if (!trimmed) return false;
-    if (trimmed.startsWith('WN2:') || trimmed.startsWith('WNC1:')) return true;
-    return isValidPairingCode(trimmed);
+    if (trimmed.startsWith('WN2:') || trimmed.startsWith('WNC1:') || trimmed.startsWith('{')) {
+      return true;
+    }
+    const clean = normalizePairingCode(trimmed);
+    return isValidPairingCode(clean) || /^[A-Za-z0-9]{8}$/.test(clean);
   })();
 
   const handleCopyCode = async () => {
@@ -229,7 +235,7 @@ export const OfflineQrPairingModal: React.FC<OfflineQrPairingModalProps> = ({
     setQrDataUrl('');
   };
 
-  const resolveInputString = async (rawValue: string) => {
+  const resolveInputString = async (rawValue: string): Promise<boolean> => {
     setJoinBusy(true);
     setJoinError(null);
     setPreview(null);
@@ -237,20 +243,187 @@ export const OfflineQrPairingModal: React.FC<OfflineQrPairingModalProps> = ({
     try {
       const resolved = await onResolvePairingInput(rawValue);
       setPreview(resolved);
+      return true;
     } catch (err) {
       setJoinError(
         err instanceof Error
           ? err.message
           : 'Could not find device with that code. Check Wi-Fi / Hotspot and retry.'
       );
+      return false;
     } finally {
       setJoinBusy(false);
     }
   };
 
+  resolveRef.current = resolveInputString;
+
+  // Attach MediaStream & run throttled downscaled QR decoder (BarcodeDetector + jsQR fallback).
+  // Resumes automatically on error while deduping repeated failed QR payloads.
+  useEffect(() => {
+    if (!isOpen || !cameraActive || !streamRef.current) return;
+    let cancelled = false;
+    const stream = streamRef.current;
+
+    type BarcodeDetectorLike = {
+      detect: (source: ImageBitmapSource) => Promise<Array<{ rawValue?: string }>>;
+    };
+    const BarcodeDetectorCtor = (
+      window as unknown as {
+        BarcodeDetector?: new (opts?: { formats?: string[] }) => BarcodeDetectorLike;
+      }
+    ).BarcodeDetector;
+    let nativeDetector: BarcodeDetectorLike | null = null;
+    if (BarcodeDetectorCtor) {
+      try {
+        nativeDetector = new BarcodeDetectorCtor({ formats: ['qr_code'] });
+      } catch {
+        nativeDetector = null;
+      }
+    }
+
+    const scheduleNext = () => {
+      if (!cancelled && streamRef.current) {
+        rafRef.current = requestAnimationFrame(scanFrame);
+      }
+    };
+
+    const handleQrCandidate = async (text: string) => {
+      const cleaned = text.trim();
+      if (!cleaned) {
+        scheduleNext();
+        return;
+      }
+      const now = Date.now();
+      if (cleaned === lastFailedRawRef.current && now - lastFailedAtRef.current < 4000) {
+        scheduleNext();
+        return;
+      }
+      const looksSupported =
+        cleaned.startsWith('WN2:') ||
+        cleaned.startsWith('WNC1:') ||
+        (cleaned.startsWith('{') && cleaned.includes('waqas-device-link')) ||
+        isValidPairingCode(cleaned);
+      if (!looksSupported) {
+        scheduleNext();
+        return;
+      }
+      scanInFlightRef.current = true;
+      try {
+        setCodeInput(
+          cleaned.startsWith('WN2:') || cleaned.startsWith('WNC1:') || cleaned.startsWith('{')
+            ? cleaned
+            : formatPairingCode(cleaned)
+        );
+        const ok = await resolveRef.current(cleaned);
+        if (ok) {
+          cancelled = true;
+          lastFailedRawRef.current = '';
+          stopCamera();
+          return;
+        }
+        lastFailedRawRef.current = cleaned;
+        lastFailedAtRef.current = Date.now();
+      } finally {
+        scanInFlightRef.current = false;
+      }
+      scheduleNext();
+    };
+
+    const scanFrame = () => {
+      if (cancelled || !streamRef.current) return;
+      const video = videoRef.current;
+      const canvas = canvasRef.current;
+      const now = Date.now();
+
+      if (video && video.srcObject !== stream) {
+        video.srcObject = stream;
+        video.play().catch(() => {});
+      }
+
+      if (
+        video &&
+        canvas &&
+        !scanInFlightRef.current &&
+        now - lastScanAtRef.current >= 140 &&
+        video.readyState >= 2 &&
+        video.videoWidth > 0 &&
+        video.videoHeight > 0
+      ) {
+        lastScanAtRef.current = now;
+        const maxWidth = 720;
+        const scale = Math.min(1, maxWidth / video.videoWidth);
+        const targetW = Math.max(1, Math.round(video.videoWidth * scale));
+        const targetH = Math.max(1, Math.round(video.videoHeight * scale));
+        if (canvas.width !== targetW) canvas.width = targetW;
+        if (canvas.height !== targetH) canvas.height = targetH;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        if (ctx) {
+          ctx.drawImage(video, 0, 0, targetW, targetH);
+          if (nativeDetector) {
+            scanInFlightRef.current = true;
+            nativeDetector
+              .detect(canvas)
+              .then((hits) => {
+                if (cancelled) return;
+                const hit = hits.find((r) => typeof r.rawValue === 'string' && r.rawValue.trim());
+                if (hit?.rawValue) {
+                  void handleQrCandidate(hit.rawValue);
+                  return;
+                }
+                const img = ctx.getImageData(0, 0, targetW, targetH);
+                const decoded = jsQR(img.data, img.width, img.height, {
+                  inversionAttempts: 'attemptBoth',
+                });
+                scanInFlightRef.current = false;
+                if (decoded?.data) {
+                  void handleQrCandidate(decoded.data);
+                } else {
+                  scheduleNext();
+                }
+              })
+              .catch(() => {
+                nativeDetector = null;
+                scanInFlightRef.current = false;
+                scheduleNext();
+              });
+            return;
+          }
+          const img = ctx.getImageData(0, 0, targetW, targetH);
+          const decoded = jsQR(img.data, img.width, img.height, {
+            inversionAttempts: 'attemptBoth',
+          });
+          if (decoded?.data) {
+            void handleQrCandidate(decoded.data);
+            return;
+          }
+        }
+      }
+      scheduleNext();
+    };
+
+    rafRef.current = requestAnimationFrame(scanFrame);
+
+    return () => {
+      cancelled = true;
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    };
+  }, [isOpen, cameraActive]);
+
+  if (!isOpen) return null;
+
   const startCameraScan = async () => {
     stopCamera();
+    lastFailedRawRef.current = '';
+    lastFailedAtRef.current = 0;
     setJoinError(null);
+    if (!window.isSecureContext) {
+      setJoinError('Camera scanning requires HTTPS. Enter the 6–8 digit pairing code below.');
+      return;
+    }
     if (!navigator.mediaDevices?.getUserMedia) {
       setJoinError('Camera is unavailable here. Enter the 6–8 digit pairing code below.');
       return;
@@ -258,45 +431,20 @@ export const OfflineQrPairingModal: React.FC<OfflineQrPairingModalProps> = ({
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: { ideal: 'environment' } },
+        audio: false,
       });
       streamRef.current = stream;
       setCameraActive(true);
-      window.setTimeout(() => {
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-          videoRef.current.play().catch(() => {});
-          scanNextFrame();
-        }
-      }, 60);
-    } catch {
-      setJoinError('Camera permission denied. Allow camera access or enter the pairing code below.');
-    }
-  };
-
-  const scanNextFrame = () => {
-    const video = videoRef.current;
-    const canvas = canvasRef.current;
-    if (!video || !canvas || !streamRef.current) return;
-    if (video.readyState === video.HAVE_ENOUGH_DATA) {
-      canvas.width = video.videoWidth || 320;
-      canvas.height = video.videoHeight || 240;
-      const ctx = canvas.getContext('2d');
-      if (ctx) {
-        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-        const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
-        const decoded = jsQR(img.data, img.width, img.height);
-        if (decoded?.data) {
-          const text = decoded.data.trim();
-          if (text.startsWith('WN2:') || isValidPairingCode(text) || text.startsWith('WNC1:')) {
-            stopCamera();
-            setCodeInput(text.startsWith('WN2:') ? text : formatPairingCode(text));
-            void resolveInputString(text);
-            return;
-          }
-        }
+    } catch (err) {
+      const name = err instanceof Error ? err.name : '';
+      if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+        setJoinError('No camera detected on this device. Enter the 6–8 digit pairing code below.');
+      } else if (name === 'NotReadableError' || name === 'TrackStartError') {
+        setJoinError('Camera is busy in another app. Close it and retry, or enter the code below.');
+      } else {
+        setJoinError('Camera permission denied. Allow camera access or enter the pairing code below.');
       }
     }
-    rafRef.current = requestAnimationFrame(scanNextFrame);
   };
 
   const handleAccept = async () => {
@@ -439,6 +587,22 @@ export const OfflineQrPairingModal: React.FC<OfflineQrPairingModalProps> = ({
                       </div>
                     </div>
                   )}
+
+                  {activeInvite?.warningMessage &&
+                    activeInvite.status === 'waiting' &&
+                    !inviteError && (
+                      <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-200 space-y-1.5">
+                        <p>{activeInvite.warningMessage}</p>
+                        <button
+                          type="button"
+                          onClick={handleGenerateInvite}
+                          disabled={generatingInvite}
+                          className="font-bold underline"
+                        >
+                          Retry Registration
+                        </button>
+                      </div>
+                    )}
 
                   {/* QR Card */}
                   <div className="flex flex-col items-center p-4 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
@@ -744,7 +908,15 @@ export const OfflineQrPairingModal: React.FC<OfflineQrPairingModalProps> = ({
                     <div className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
                   </div>
 
-                  <div className="space-y-2.5">
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (!joinBusy && canResolveInput) {
+                        void resolveInputString(codeInput);
+                      }
+                    }}
+                    className="space-y-2.5"
+                  >
                     <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
                       6–8 Digit Pairing Code
                     </label>
@@ -752,12 +924,20 @@ export const OfflineQrPairingModal: React.FC<OfflineQrPairingModalProps> = ({
                       <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
                       <input
                         type="text"
-                        inputMode="numeric"
+                        inputMode="text"
+                        autoCorrect="off"
+                        spellCheck={false}
                         value={codeInput}
                         onChange={(e) => {
                           setJoinError(null);
                           const val = e.target.value;
-                          if (val.trim().startsWith('WN2:') || val.trim().startsWith('WNC1:')) {
+                          const trimmed = val.trim();
+                          if (
+                            trimmed.startsWith('WN2:') ||
+                            trimmed.startsWith('WNC1:') ||
+                            trimmed.startsWith('{') ||
+                            /[A-Za-z]/.test(trimmed)
+                          ) {
                             setCodeInput(val);
                           } else {
                             // Keep digits and clean spacing cleanly up to 8 digits
@@ -780,9 +960,8 @@ export const OfflineQrPairingModal: React.FC<OfflineQrPairingModalProps> = ({
                     )}
 
                     <button
-                      type="button"
+                      type="submit"
                       disabled={joinBusy || !canResolveInput}
-                      onClick={() => resolveInputString(codeInput)}
                       className="w-full min-h-[46px] rounded-xl bg-slate-900 dark:bg-emerald-600 hover:opacity-95 text-white text-sm font-bold flex items-center justify-center gap-2 disabled:opacity-45"
                     >
                       {joinBusy ? (
@@ -794,7 +973,7 @@ export const OfflineQrPairingModal: React.FC<OfflineQrPairingModalProps> = ({
                         <span>Find Device &amp; Connect</span>
                       )}
                     </button>
-                  </div>
+                  </form>
                 </>
               )}
             </div>

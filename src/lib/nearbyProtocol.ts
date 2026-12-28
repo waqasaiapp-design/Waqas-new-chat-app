@@ -263,8 +263,15 @@ export function generatePairingCode(digits = 8): string {
   return code;
 }
 
+const NEARBY_ZERO_WIDTH_REGEX = /[\u200B-\u200D\uFEFF]/g;
+const NEARBY_SMART_DASH_REGEX = /[\u2010-\u2015\u2212]/g;
+
 export function normalizePairingCode(raw: string): string {
-  return raw.replace(/[\s-]+/g, '').trim();
+  return String(raw || '')
+    .replace(NEARBY_ZERO_WIDTH_REGEX, '')
+    .replace(NEARBY_SMART_DASH_REGEX, '-')
+    .replace(/[\s-]+/g, '')
+    .trim();
 }
 
 export function formatPairingCode(code: string): string {
@@ -298,7 +305,7 @@ export function encodeCompactInviteToken(payload: CompactOfflineInvitePayload): 
     h?: string;
   } = {
     v: 2,
-    i: payload.inviteId.slice(0, 16),
+    i: payload.inviteId.slice(0, 24),
     c: normalizePairingCode(payload.pairingCode),
     n: shortName,
     e: Math.floor(payload.expiresAt / 1000),
@@ -388,7 +395,7 @@ export type DecodedPairingInput =
   | { kind: 'legacy-wnc1'; payload: OfflinePairingTokenPayload };
 
 export function decodeOfflinePairingInput(rawInput: string): DecodedPairingInput {
-  const trimmed = rawInput.trim();
+  const trimmed = String(rawInput || '').replace(NEARBY_ZERO_WIDTH_REGEX, '').trim();
   if (!trimmed) {
     throw new Error('Enter a pairing code or scan a QR code first.');
   }
@@ -398,9 +405,19 @@ export function decodeOfflinePairingInput(rawInput: string): DecodedPairingInput
   if (trimmed.startsWith('WNC1:')) {
     return { kind: 'legacy-wnc1', payload: decodeOfflinePairingToken(trimmed) };
   }
-  const numeric = normalizePairingCode(trimmed);
-  if (isValidPairingCode(numeric)) {
-    return { kind: 'pairing-code', code: numeric };
+  if (trimmed.startsWith('{') && trimmed.includes('waqas-device-link')) {
+    throw new Error(
+      'This is a Linked Devices account QR code. Open Settings → Linked Devices → Link a Device to scan it.'
+    );
+  }
+  const normalized = normalizePairingCode(trimmed);
+  if (/^[A-Za-z0-9]{8}$/.test(normalized) && /[A-Za-z]/.test(normalized)) {
+    throw new Error(
+      'This looks like a Linked Devices account code (contains letters). Use Settings → Linked Devices → Link a Device, or enter the 6–8 digit Offline Pairing code.'
+    );
+  }
+  if (isValidPairingCode(normalized)) {
+    return { kind: 'pairing-code', code: normalized };
   }
   throw new Error('Enter a valid 6 to 8 digit pairing code or scan a WAQAS pairing QR code.');
 }

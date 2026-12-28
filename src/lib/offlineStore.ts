@@ -192,41 +192,70 @@ function openOfflineDb(): Promise<IDBDatabase> {
   }
   if (dbPromise) return dbPromise;
   dbPromise = new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, DB_VERSION);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains(STORE_ACCOUNTS)) {
-        db.createObjectStore(STORE_ACCOUNTS, { keyPath: 'uid' });
-      }
-      if (!db.objectStoreNames.contains(STORE_INBOX)) {
-        db.createObjectStore(STORE_INBOX, { keyPath: 'uid' });
-      }
-      if (!db.objectStoreNames.contains(STORE_CONTACTS)) {
-        db.createObjectStore(STORE_CONTACTS, { keyPath: 'uid' });
-      }
-      if (!db.objectStoreNames.contains(STORE_MESSAGES)) {
-        db.createObjectStore(STORE_MESSAGES, { keyPath: 'convId' });
-      }
-      if (!db.objectStoreNames.contains(STORE_PEERS)) {
-        db.createObjectStore(STORE_PEERS, { keyPath: 'uid' });
-      }
-      if (!db.objectStoreNames.contains(STORE_STATUSES)) {
-        db.createObjectStore(STORE_STATUSES, { keyPath: 'uid' });
-      }
-      if (!db.objectStoreNames.contains(STORE_CALLS)) {
-        db.createObjectStore(STORE_CALLS, { keyPath: 'uid' });
-      }
-      if (!db.objectStoreNames.contains(STORE_OUTBOX)) {
-        const outboxStore = db.createObjectStore(STORE_OUTBOX, { keyPath: 'opId' });
-        outboxStore.createIndex('uid', 'uid', { unique: false });
-        outboxStore.createIndex('createdAtMs', 'createdAtMs', { unique: false });
-      }
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
       dbPromise = null;
-      reject(req.error);
+      reject(new Error('IndexedDB open timed out'));
+    }, 3000);
+    const finishResolve = (db: IDBDatabase) => {
+      if (settled) {
+        try {
+          db.close();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      resolve(db);
     };
+    const finishReject = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      dbPromise = null;
+      reject(err);
+    };
+    try {
+      const req = indexedDB.open(DB_NAME, DB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(STORE_ACCOUNTS)) {
+          db.createObjectStore(STORE_ACCOUNTS, { keyPath: 'uid' });
+        }
+        if (!db.objectStoreNames.contains(STORE_INBOX)) {
+          db.createObjectStore(STORE_INBOX, { keyPath: 'uid' });
+        }
+        if (!db.objectStoreNames.contains(STORE_CONTACTS)) {
+          db.createObjectStore(STORE_CONTACTS, { keyPath: 'uid' });
+        }
+        if (!db.objectStoreNames.contains(STORE_MESSAGES)) {
+          db.createObjectStore(STORE_MESSAGES, { keyPath: 'convId' });
+        }
+        if (!db.objectStoreNames.contains(STORE_PEERS)) {
+          db.createObjectStore(STORE_PEERS, { keyPath: 'uid' });
+        }
+        if (!db.objectStoreNames.contains(STORE_STATUSES)) {
+          db.createObjectStore(STORE_STATUSES, { keyPath: 'uid' });
+        }
+        if (!db.objectStoreNames.contains(STORE_CALLS)) {
+          db.createObjectStore(STORE_CALLS, { keyPath: 'uid' });
+        }
+        if (!db.objectStoreNames.contains(STORE_OUTBOX)) {
+          const outboxStore = db.createObjectStore(STORE_OUTBOX, { keyPath: 'opId' });
+          outboxStore.createIndex('uid', 'uid', { unique: false });
+          outboxStore.createIndex('createdAtMs', 'createdAtMs', { unique: false });
+        }
+      };
+      req.onblocked = () => finishReject(new Error('IndexedDB open blocked by another tab'));
+      req.onsuccess = () => finishResolve(req.result);
+      req.onerror = () => finishReject(req.error || new Error('IndexedDB open failed'));
+    } catch (err) {
+      finishReject(err);
+    }
   });
   return dbPromise;
 }

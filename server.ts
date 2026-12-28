@@ -782,7 +782,7 @@ function isBlockedPair(uidA: string, uidB: string): boolean {
 interface NearbyOfflineInviteRecord {
   inviteId: string;
   pairingCode: string;
-  hostSecret: string;
+  hostSecretHash: string;
   hostIdentity: Record<string, unknown>;
   offerSdp: { type: string; sdp: string };
   answerSdp?: { type: string; sdp: string };
@@ -793,11 +793,108 @@ interface NearbyOfflineInviteRecord {
 }
 
 const NEARBY_OFFLINE_MAX_TTL_MS = 10 * 60 * 1000;
+const NEARBY_INVITES_PERSIST_PATH = path.resolve(UPLOADS_DIR, '.nearby-offline-invites.json');
 const nearbyOfflineInvites = new Map<string, NearbyOfflineInviteRecord>();
 const nearbyPairingCodeIndex = new Map<string, string>(); // pairingCode -> inviteId
 
+function sha256HexServer(value: string): string {
+  return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+function saveNearbyOfflineInvitesToDisk(): void {
+  try {
+    const tmpPath = `${NEARBY_INVITES_PERSIST_PATH}.${process.pid}.${Date.now()}.tmp`;
+    const list = Array.from(nearbyOfflineInvites.values());
+    fs.writeFileSync(tmpPath, JSON.stringify(list), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpPath, NEARBY_INVITES_PERSIST_PATH);
+  } catch (err) {
+    console.warn(
+      '[WAQAS NEARBY] Could not persist offline pairing invites:',
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+}
+
+function loadNearbyOfflineInvitesFromDisk(): void {
+  try {
+    if (!fs.existsSync(NEARBY_INVITES_PERSIST_PATH)) return;
+    const raw = fs.readFileSync(NEARBY_INVITES_PERSIST_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return;
+    const now = Date.now();
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Partial<NearbyOfflineInviteRecord>;
+      if (
+        typeof rec.inviteId !== 'string' ||
+        typeof rec.pairingCode !== 'string' ||
+        typeof rec.hostSecretHash !== 'string' ||
+        !rec.hostIdentity ||
+        !rec.offerSdp ||
+        typeof rec.expiresAt !== 'number' ||
+        typeof rec.status !== 'string'
+      ) {
+        continue;
+      }
+      if (rec.expiresAt + 15 * 60 * 1000 < now) continue;
+      const validRec: NearbyOfflineInviteRecord = {
+        inviteId: rec.inviteId,
+        pairingCode: rec.pairingCode,
+        hostSecretHash: rec.hostSecretHash,
+        hostIdentity: rec.hostIdentity,
+        offerSdp: rec.offerSdp,
+        answerSdp: rec.answerSdp,
+        responderIdentity: rec.responderIdentity,
+        status: rec.status as NearbyOfflineInviteRecord['status'],
+        createdAt: typeof rec.createdAt === 'number' ? rec.createdAt : now,
+        expiresAt: rec.expiresAt,
+      };
+      nearbyOfflineInvites.set(validRec.inviteId, validRec);
+      if (validRec.status === 'waiting' && validRec.expiresAt > now) {
+        nearbyPairingCodeIndex.set(validRec.pairingCode, validRec.inviteId);
+      }
+    }
+  } catch (err) {
+    console.warn(
+      '[WAQAS NEARBY] Could not load persisted offline pairing invites:',
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+}
+
+loadNearbyOfflineInvitesFromDisk();
+
+function resolveNearbyInviteRecord(
+  inviteIdQuery: string,
+  code: string
+): NearbyOfflineInviteRecord | undefined {
+  if (inviteIdQuery) {
+    const direct = nearbyOfflineInvites.get(inviteIdQuery);
+    if (direct) return direct;
+  }
+  if (code) {
+    const indexedId = nearbyPairingCodeIndex.get(code);
+    if (indexedId) {
+      const indexed = nearbyOfflineInvites.get(indexedId);
+      if (indexed) return indexed;
+    }
+    // Check retained terminal records so expired/cancelled/used codes return exact error reasons
+    let newestMatch: NearbyOfflineInviteRecord | undefined;
+    for (const rec of nearbyOfflineInvites.values()) {
+      if (rec.pairingCode === code) {
+        if (!newestMatch || rec.createdAt >= newestMatch.createdAt) {
+          newestMatch = rec;
+        }
+      }
+    }
+    return newestMatch;
+  }
+  return undefined;
+}
+
 function pruneNearbyOfflineInvites(): void {
   const now = Date.now();
+  let changed = false;
   for (const [id, rec] of nearbyOfflineInvites.entries()) {
     // Retain briefly for clear "expired" / "cancelled" errors up to 15 min
     if (rec.expiresAt + 15 * 60 * 1000 < now) {
@@ -805,13 +902,22 @@ function pruneNearbyOfflineInvites(): void {
       if (nearbyPairingCodeIndex.get(rec.pairingCode) === id) {
         nearbyPairingCodeIndex.delete(rec.pairingCode);
       }
+      changed = true;
     }
+  }
+  if (changed) {
+    saveNearbyOfflineInvitesToDisk();
   }
 }
 
 function normalizeNearbyCode(raw: unknown): string {
   if (typeof raw !== 'string') return '';
-  return raw.replace(/[\s-]+/g, '').trim();
+  return raw
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/[\u2010-\u2015\u2212]/g, '-')
+    .replace(/[\s-]+/g, '')
+    .replace(/[^\d]/g, '')
+    .trim();
 }
 
 const SHARE_TMP_DIR = path.resolve(UPLOADS_DIR, '.share-tmp');
@@ -4339,7 +4445,7 @@ async function startServer(): Promise<void> {
     const record: NearbyOfflineInviteRecord = {
       inviteId: rawInviteId,
       pairingCode,
-      hostSecret,
+      hostSecretHash: sha256HexServer(hostSecret),
       hostIdentity,
       offerSdp,
       status: 'waiting',
@@ -4348,6 +4454,7 @@ async function startServer(): Promise<void> {
     };
     nearbyOfflineInvites.set(rawInviteId, record);
     nearbyPairingCodeIndex.set(pairingCode, rawInviteId);
+    saveNearbyOfflineInvitesToDisk();
 
     res.status(201).json({
       ok: true,
@@ -4364,11 +4471,7 @@ async function startServer(): Promise<void> {
     const code = normalizeNearbyCode(req.query.code);
     const inviteIdQuery = typeof req.query.inviteId === 'string' ? req.query.inviteId.trim() : '';
 
-    let resolvedId = inviteIdQuery;
-    if (!resolvedId && code) {
-      resolvedId = nearbyPairingCodeIndex.get(code) || '';
-    }
-    const rec = resolvedId ? nearbyOfflineInvites.get(resolvedId) : undefined;
+    const rec = resolveNearbyInviteRecord(inviteIdQuery, code);
     if (!rec) {
       res.status(404).json({
         error: 'Offer unavailable. Invalid pairing code or invitation not found.',
@@ -4442,8 +4545,7 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const resolvedId = inviteIdBody || (code ? nearbyPairingCodeIndex.get(code) || '' : '');
-    const rec = resolvedId ? nearbyOfflineInvites.get(resolvedId) : undefined;
+    const rec = resolveNearbyInviteRecord(inviteIdBody, code);
     if (!rec) {
       res.status(404).json({
         error: 'Offer unavailable. Invitation not found or already closed.',
@@ -4476,6 +4578,7 @@ async function startServer(): Promise<void> {
     rec.status = 'accepted';
     rec.responderIdentity = peerIdentity;
     rec.answerSdp = answerSdp;
+    saveNearbyOfflineInvitesToDisk();
 
     res.json({
       ok: true,
@@ -4489,14 +4592,14 @@ async function startServer(): Promise<void> {
     const body = req.body || {};
     const inviteIdBody = typeof body.inviteId === 'string' ? body.inviteId.trim() : '';
     const code = normalizeNearbyCode(body.pairingCode);
-    const resolvedId = inviteIdBody || (code ? nearbyPairingCodeIndex.get(code) || '' : '');
-    const rec = resolvedId ? nearbyOfflineInvites.get(resolvedId) : undefined;
+    const rec = resolveNearbyInviteRecord(inviteIdBody, code);
     if (!rec) {
       res.status(404).json({ error: 'Invitation not found.' });
       return;
     }
     if (rec.status === 'waiting') {
       rec.status = 'rejected';
+      saveNearbyOfflineInvitesToDisk();
     }
     res.json({ ok: true, status: rec.status });
   });
@@ -4506,7 +4609,7 @@ async function startServer(): Promise<void> {
     const inviteId = String(req.params.inviteId || '').trim();
     const hostSecret = typeof req.query.hostSecret === 'string' ? req.query.hostSecret.trim() : '';
     const rec = nearbyOfflineInvites.get(inviteId);
-    if (!rec || !timingSafeMatch(rec.hostSecret, hostSecret)) {
+    if (!rec || !timingSafeMatch(rec.hostSecretHash, sha256HexServer(hostSecret))) {
       res.status(404).json({ status: 'expired', error: 'Invitation not found.' });
       return;
     }
@@ -4531,6 +4634,7 @@ async function startServer(): Promise<void> {
       };
       // Enforce single-use strictly
       rec.status = 'used';
+      saveNearbyOfflineInvitesToDisk();
       res.json(payload);
       return;
     }
@@ -4547,19 +4651,21 @@ async function startServer(): Promise<void> {
     const pairingCode = normalizeNearbyCode(body.pairingCode);
     const hostSecret = typeof body.hostSecret === 'string' ? body.hostSecret.trim() : '';
 
-    const resolvedId = inviteId || (pairingCode ? nearbyPairingCodeIndex.get(pairingCode) || '' : '');
-    const rec = resolvedId ? nearbyOfflineInvites.get(resolvedId) : undefined;
+    const rec = resolveNearbyInviteRecord(inviteId, pairingCode);
     if (!rec) {
       res.json({ ok: true, status: 'cancelled' });
       return;
     }
-    if (hostSecret && !timingSafeMatch(rec.hostSecret, hostSecret)) {
+    if (hostSecret && !timingSafeMatch(rec.hostSecretHash, sha256HexServer(hostSecret))) {
       res.status(403).json({ error: 'Invalid invitation secret.' });
       return;
     }
-    rec.status = 'cancelled';
-    if (nearbyPairingCodeIndex.get(rec.pairingCode) === rec.inviteId) {
-      nearbyPairingCodeIndex.delete(rec.pairingCode);
+    if (rec.status === 'waiting') {
+      rec.status = 'cancelled';
+      if (nearbyPairingCodeIndex.get(rec.pairingCode) === rec.inviteId) {
+        nearbyPairingCodeIndex.delete(rec.pairingCode);
+      }
+      saveNearbyOfflineInvitesToDisk();
     }
     res.json({ ok: true, status: 'cancelled' });
   });
@@ -5398,13 +5504,32 @@ async function startServer(): Promise<void> {
 
   if (process.env.NODE_ENV !== 'production') {
     // Clear any previously cached VitePWA dev service worker that can trap mobile navigations
-    app.get('/dev-sw.js', (_req, res) => {
+    app.get(['/dev-sw.js', '/sw.js'], (_req, res) => {
       res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
       res.setHeader('Service-Worker-Allowed', '/');
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       res.send(
         `self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',(e)=>{e.waitUntil((async()=>{try{const keys=await caches.keys();await Promise.all(keys.map((k)=>caches.delete(k)));}catch{}try{await self.registration.unregister();}catch{}try{const cs=await self.clients.matchAll({type:'window'});cs.forEach((c)=>{try{c.navigate(c.url);}catch{}});}catch{}})());});`
       );
+    });
+    app.get(['/manifest.webmanifest', '/manifest.json'], (_req, res) => {
+      const builtManifest = path.resolve(ROOT_DIR, 'dist', 'manifest.webmanifest');
+      res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      if (fs.existsSync(builtManifest)) {
+        res.sendFile(builtManifest);
+        return;
+      }
+      res.json({
+        id: '/',
+        name: 'WAQAS CHAT',
+        short_name: 'WAQAS CHAT',
+        display: 'standalone',
+        start_url: '/',
+        scope: '/',
+        theme_color: '#128C7E',
+        background_color: '#0B141A',
+      });
     });
 
     const vite = await createViteServer({

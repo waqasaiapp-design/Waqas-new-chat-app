@@ -1711,7 +1711,7 @@ export const ChatThread: React.FC<ChatThreadProps> = ({
                 onClick={() => {
                   presenceService.refresh();
                   flushOfflineOutbox(true).catch(() => {});
-                  testConnection().catch(() => {});
+                  testConnection({ forceReconnect: true }).catch(() => {});
                 }}
                 className="px-2 py-0.5 rounded-md bg-amber-600/15 hover:bg-amber-600/25 text-amber-900 dark:text-amber-200 font-semibold flex items-center gap-1"
               >

@@ -1692,8 +1692,8 @@ export class NearbyTransportManager {
       await this.cancelOfflineInvitation(this.activeInvite.invite.inviteId).catch(() => {});
     }
 
-    const inviteId = `inv_${Date.now().toString(36)}_${crypto.randomUUID().slice(0, 6)}`;
-    const pairingCode = generatePairingCode(8);
+    const inviteId = `inv_${Date.now().toString(36)}_${crypto.randomUUID().slice(0, 4)}`;
+    let pairingCode = generatePairingCode(8);
     const createdAt = Date.now();
     const expiresAt = createdAt + OFFLINE_INVITE_TTL_MS;
 
@@ -1725,9 +1725,12 @@ export class NearbyTransportManager {
       sdp: pc.localDescription.sdp,
     };
 
+    const isHttpsPage =
+      typeof window !== 'undefined' && window.location?.protocol === 'https:';
     let hostOrigin: string | undefined;
     let hostSecret: string | undefined;
-    let lanRegistered = false;
+    let registrationMode: 'native' | 'lan-server' | 'local-only' = 'local-only';
+    let registrationError: string | undefined;
 
     // 1. Register on Android Native Local Hotspot Signaling + NSD if available
     const bridge = getNativeBridge();
@@ -1744,43 +1747,75 @@ export class NearbyTransportManager {
         if (nativeRes.localHostUrl) {
           hostOrigin = nativeRes.localHostUrl;
         }
-        lanRegistered = true;
-      } catch {
-        // Continue to LAN server / BroadcastChannel
+        registrationMode = 'native';
+      } catch (err) {
+        registrationError = err instanceof Error ? err.message : undefined;
       }
     }
 
-    // 2. Register on Local Hotspot / Wi-Fi Node Server if reachable on current host (works offline on LAN!)
-    try {
-      const resp = await fetchWithTimeout(
-        '/api/nearby/invite',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            inviteId,
-            pairingCode,
-            hostIdentity: identity,
-            offerSdp,
-            expiresAt,
-          }),
-        },
-        2200
-      );
-      if (resp.ok) {
-        const json = (await resp.json()) as {
-          hostSecret?: string;
-          lanUrls?: string[];
-        };
-        hostSecret = json.hostSecret;
-        if (!hostOrigin && Array.isArray(json.lanUrls) && json.lanUrls.length > 0) {
-          hostOrigin = json.lanUrls[0];
+    // 2. Register on Local Hotspot / Wi-Fi Node Server (retry once on duplicate 8-digit code)
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const resp = await fetchWithTimeout(
+          '/api/nearby/invite',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              inviteId,
+              pairingCode,
+              hostIdentity: identity,
+              offerSdp,
+              expiresAt,
+            }),
+          },
+          8000
+        );
+        if (resp.ok) {
+          const json = (await resp.json()) as {
+            hostSecret?: string;
+            lanUrls?: string[];
+          };
+          hostSecret = json.hostSecret;
+          if (
+            !hostOrigin &&
+            !isHttpsPage &&
+            Array.isArray(json.lanUrls) &&
+            json.lanUrls.length > 0
+          ) {
+            hostOrigin = json.lanUrls[0];
+          }
+          if (registrationMode === 'local-only') {
+            registrationMode = 'lan-server';
+          }
+          registrationError = undefined;
+          break;
         }
-        lanRegistered = true;
+        const errJson = (await resp.json().catch(() => ({}))) as {
+          error?: string;
+          code?: string;
+        };
+        if (resp.status === 409 && errJson.code === 'DUPLICATE_PAIRING_CODE' && attempt === 0) {
+          pairingCode = generatePairingCode(8);
+          continue;
+        }
+        registrationError = errJson.error || `Server registration failed (HTTP ${resp.status}).`;
+        break;
+      } catch (err) {
+        registrationError =
+          err instanceof Error && err.message
+            ? err.message
+            : 'Could not reach the pairing server.';
+        break;
       }
-    } catch {
-      // Offline against remote origin or server unreachable; local BroadcastChannel still active
     }
+
+    const warningMessage =
+      registrationMode === 'local-only'
+        ? `Could not register this pairing code with the server${
+            registrationError ? ` (${registrationError})` : ''
+          }. Other phones will not be able to find this code until you tap Refresh Code while connected to the same Wi-Fi/Hotspot or server.`
+        : undefined;
 
     const compactQrPayload = encodeCompactInviteToken({
       v: 2,
@@ -1797,6 +1832,8 @@ export class NearbyTransportManager {
       compactQrPayload,
       hostName: identity.displayName || identity.deviceName,
       hostOrigin,
+      registrationMode,
+      warningMessage,
       status: 'waiting',
       createdAt,
       expiresAt,
@@ -1812,7 +1849,7 @@ export class NearbyTransportManager {
       this.markInviteExpired(inviteId);
     }, OFFLINE_INVITE_TTL_MS + 250);
 
-    if (lanRegistered && hostSecret) {
+    if (hostSecret) {
       controller.pollTimer = window.setInterval(() => {
         this.pollLanInvite(inviteId).catch(() => {});
       }, 1200);
@@ -2068,8 +2105,12 @@ export class NearbyTransportManager {
       }
     }
 
-    // 2. Try Direct Host Origin (e.g. Android Local HTTP Host or LAN Node URL from QR)
-    if (!resolvedData && hostHint) {
+    // 2. Try Direct Host Origin (skip http:// direct fetches from HTTPS pages to avoid mixed-content stalls)
+    const isHttpsOrigin =
+      typeof window !== 'undefined' && window.location?.protocol === 'https:';
+    const canFetchHostHint =
+      Boolean(hostHint) && !(isHttpsOrigin && hostHint!.toLowerCase().startsWith('http://'));
+    if (!resolvedData && canFetchHostHint && hostHint) {
       try {
         const isNativeHttpHost = !hostHint.endsWith(':3000') && !hostHint.endsWith(':5173');
         const targetUrl = isNativeHttpHost
@@ -2080,7 +2121,7 @@ export class NearbyTransportManager {
               pairingCode
             )}&inviteId=${encodeURIComponent(inviteId)}`;
 
-        const resp = await fetchWithTimeout(targetUrl, { method: 'GET' }, 3000);
+        const resp = await fetchWithTimeout(targetUrl, { method: 'GET' }, 4500);
         const json = (await resp.json().catch(() => ({}))) as {
           ok?: boolean;
           error?: string;
@@ -2123,11 +2164,12 @@ export class NearbyTransportManager {
             pairingCode
           )}&inviteId=${encodeURIComponent(inviteId)}`,
           { method: 'GET' },
-          3000
+          6500
         );
         const json = (await resp.json().catch(() => ({}))) as {
           ok?: boolean;
           error?: string;
+          code?: string;
           inviteId?: string;
           pairingCode?: string;
           expiresAt?: number;
@@ -2144,8 +2186,11 @@ export class NearbyTransportManager {
             source: 'lan-server',
           };
         } else if (json.error) {
-          if (resp.status === 404 || resp.status === 409 || resp.status === 410) {
+          if (resp.status === 409 || resp.status === 410) {
             lastSpecificError = json.error;
+          } else if (resp.status === 404) {
+            lastSpecificError =
+              'Offer unavailable. Invalid pairing code or invitation not found. Make sure both phones are using the exact same WAQAS CHAT URL/app (same Wi-Fi/Hotspot), then tap Refresh Code on your friend’s phone and retry.';
           }
         }
       } catch {
@@ -2173,7 +2218,7 @@ export class NearbyTransportManager {
     if (!resolvedData) {
       throw new Error(
         lastSpecificError ||
-          'Offer unavailable. Check the pairing code, ensure both phones share the same Wi-Fi or Hotspot, and ask your friend to tap Refresh Code.'
+          'Offer unavailable. Check the pairing code, ensure both phones share the same Wi-Fi or Hotspot and exact same WAQAS CHAT link, and ask your friend to tap Refresh Code.'
       );
     }
 
@@ -2314,7 +2359,13 @@ export class NearbyTransportManager {
         answerSdp,
       });
     } else if (preview.source === 'lan-server') {
-      const hostHint = preview.hostHint;
+      const isHttpsOrigin =
+        typeof window !== 'undefined' && window.location?.protocol === 'https:';
+      const rawHostHint = preview.hostHint;
+      const hostHint =
+        rawHostHint && !(isHttpsOrigin && rawHostHint.toLowerCase().startsWith('http://'))
+          ? rawHostHint
+          : undefined;
       const isNativeHttpHost =
         Boolean(hostHint) && !hostHint!.endsWith(':3000') && !hostHint!.endsWith(':5173');
       const acceptUrl = isNativeHttpHost
@@ -2337,7 +2388,7 @@ export class NearbyTransportManager {
             answerSdp,
           }),
         },
-        3500
+        8000
       );
       if (!resp.ok) {
         const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
