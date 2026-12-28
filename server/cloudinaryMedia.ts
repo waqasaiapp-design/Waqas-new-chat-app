@@ -24,7 +24,8 @@ export type CloudinaryConfigReason =
   | 'invalid_url'
   | 'partial_vars';
 
-const CLOUDINARY_URL_RE = /^cloudinary:\/\/[^:\s]+:[^@\s]+@[^\s/?]+(\?\S*)?$/;
+// No part may contain '@' or '/', so a URL nested inside another is rejected instead of crashing the SDK.
+const CLOUDINARY_URL_RE = /^cloudinary:\/\/[^:@\s/]+:([^@\s/]+)@[^@\s/?]+(\?\S*)?$/;
 
 function stripSurroundingQuotes(raw: string): string {
   return raw.trim().replace(/^["']|["']$/g, '').trim();
@@ -33,7 +34,9 @@ function stripSurroundingQuotes(raw: string): string {
 const rawCloudinaryUrl = stripSurroundingQuotes(process.env.CLOUDINARY_URL || '');
 const rawCloudName = stripSurroundingQuotes(process.env.CLOUDINARY_CLOUD_NAME || '');
 const rawApiKey = stripSurroundingQuotes(process.env.CLOUDINARY_API_KEY || '');
-const rawApiSecret = stripSurroundingQuotes(process.env.CLOUDINARY_API_SECRET || '');
+const pastedApiSecret = stripSurroundingQuotes(process.env.CLOUDINARY_API_SECRET || '');
+// Accept the whole cloudinary:// URL pasted into the secret field: use only its secret part.
+const rawApiSecret = pastedApiSecret.match(CLOUDINARY_URL_RE)?.[1] ?? pastedApiSecret;
 
 // Prevent the Cloudinary SDK from throwing at module-load time when a hosting
 // dashboard passes a quoted or malformed CLOUDINARY_URL.
@@ -54,7 +57,9 @@ function initCloudinaryFromEnv(): {
   cloudName: string;
   message: string;
 } {
-  if (rawCloudinaryUrl) {
+  const presentSeparate = [rawCloudName, rawApiKey, rawApiSecret].filter(Boolean).length;
+  // A broken CLOUDINARY_URL does not disable storage when the three separate variables are complete.
+  if (rawCloudinaryUrl && (CLOUDINARY_URL_RE.test(rawCloudinaryUrl) || presentSeparate < 3)) {
     if (!CLOUDINARY_URL_RE.test(rawCloudinaryUrl)) {
       return {
         enabled: false,
@@ -82,7 +87,6 @@ function initCloudinaryFromEnv(): {
     };
   }
 
-  const presentSeparate = [rawCloudName, rawApiKey, rawApiSecret].filter(Boolean).length;
   if (presentSeparate === 3) {
     cloudinary.config({
       cloud_name: rawCloudName,
