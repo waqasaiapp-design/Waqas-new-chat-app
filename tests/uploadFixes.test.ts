@@ -65,6 +65,7 @@ test('cloudinaryMedia classifies all WAQAS CHAT upload types and scrubs credenti
   assert.equal(cloudinaryKindForMime('application/pdf'), 'raw');
 
   assert.match(describeCloudinaryError({ http_code: 401, message: 'Invalid API Key' }), /credentials/i);
+  assert.match(describeCloudinaryError({ http_code: 401, message: 'cloud_name is disabled' }), /account is disabled/i);
   assert.match(describeCloudinaryError({ message: 'File size too large' }), /too large/i);
   assert.match(describeCloudinaryError({ http_code: 429, message: 'rate limit' }), /busy/i);
 });
