@@ -2,7 +2,7 @@ import 'dotenv/config';
 import crypto from 'crypto';
 import dotenv from 'dotenv';
 import express, { NextFunction, Request, Response } from 'express';
-import rateLimit from 'express-rate-limit';
+import { rateLimit } from 'express-rate-limit';
 import { cert, getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { getMessaging } from 'firebase-admin/messaging';
@@ -96,10 +96,25 @@ const UNCONFIGURED_MEDIA_MESSAGE =
     ? `Media storage is not configured properly on the server. ${CLOUDINARY_CONFIG_MESSAGE}`
     : 'Media storage is not configured on the server yet. Please set CLOUDINARY_URL (or CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET) in Railway Variables and redeploy.';
 
-const rawPort = process.env.PORT?.trim();
+function readCliArg(flag: string): string | undefined {
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === flag && i + 1 < args.length) {
+      return args[i + 1]?.trim();
+    }
+    if (arg.startsWith(`${flag}=`)) {
+      return arg.slice(flag.length + 1).trim();
+    }
+  }
+  return undefined;
+}
+
+const rawPort = readCliArg('--port') || process.env.PORT?.trim();
 const parsedPort = rawPort ? Number(rawPort) : 3000;
 const PORT =
   Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535 ? parsedPort : 3000;
+const HOST = readCliArg('--host') || process.env.HOST?.trim() || '0.0.0.0';
 const ROOT_DIR = process.cwd();
 const UPLOADS_DIR = path.resolve(ROOT_DIR, 'uploads');
 
@@ -5637,8 +5652,8 @@ async function startServer(): Promise<void> {
   server.requestTimeout = 300_000;
   server.headersTimeout = 65_000;
 
-  server.listen(PORT, '0.0.0.0', () => {
-    console.log(`WAQAS CHAT server listening on http://0.0.0.0:${PORT}`);
+  server.listen(PORT, HOST, () => {
+    console.log(`WAQAS CHAT server listening on http://${HOST}:${PORT}`);
     if (process.env.NODE_ENV === 'production') void runStartupSelfCheck(waqasAiService);
   });
 }

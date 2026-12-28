@@ -1,14 +1,17 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bluetooth,
+  Camera,
   Check,
   CheckCheck,
   Download,
+  ExternalLink,
   EyeOff,
   FileText,
   FolderOpen,
   History,
   Image as ImageIcon,
+  Loader2,
   Lock,
   MessageSquare,
   Mic,
@@ -148,6 +151,11 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
 
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
   const [isScanning, setIsScanning] = useState(false);
+  const [requestingPerms, setRequestingPerms] = useState(false);
+  const [permFeedback, setPermFeedback] = useState<{
+    type: 'info' | 'error' | 'warn';
+    text: string;
+  } | null>(null);
   const [banner, setBanner] = useState<{ type: 'info' | 'error' | 'warn'; text: string } | null>(null);
   const [showQrModal, setShowQrModal] = useState(false);
   const [qrModalMode, setQrModalMode] = useState<'invite' | 'join'>('invite');
@@ -510,9 +518,61 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
   };
 
   const handleRequestPermissions = async () => {
+    if (!transportRef.current || requestingPerms) return;
+    setRequestingPerms(true);
+    setPermFeedback(null);
+    setBanner(null);
+    try {
+      const caps = await transportRef.current.requestPlatformPermissions();
+      setCapabilities(caps);
+      const anyDenied =
+        caps.permissions.bluetooth === 'denied' ||
+        caps.permissions.nearbyWifi === 'denied' ||
+        caps.permissions.camera === 'denied';
+      if (anyDenied) {
+        setPermFeedback({
+          type: 'error',
+          text: caps.canOpenSettings
+            ? 'One or more permissions were denied. Tap "Open App Settings" below to enable them.'
+            : 'Camera or wireless permission was denied. Tap "Open App Settings" below for instructions.',
+        });
+      } else if (caps.runtime === 'capacitor-android' || caps.runtime === 'capacitor-ios') {
+        setPermFeedback({
+          type: 'info',
+          text: 'Permissions checked and updated from Android system settings.',
+        });
+      } else if (caps.permissions.camera === 'granted') {
+        setPermFeedback({
+          type: 'info',
+          text: 'Camera is granted for QR scanning. Native Bluetooth / Wi-Fi Direct permissions apply inside the Android APK.',
+        });
+      } else {
+        setPermFeedback({
+          type: 'warn',
+          text: 'Web browsers only allow Camera/Web Bluetooth prompts here. Install the Android APK for native Nearby Devices & Wi-Fi Direct permissions.',
+        });
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Could not open the permissions prompt.';
+      setPermFeedback({ type: 'error', text: msg });
+      setBanner({ type: 'error', text: msg });
+    } finally {
+      setRequestingPerms(false);
+    }
+  };
+
+  const handleOpenAppSettings = async () => {
     if (!transportRef.current) return;
-    const caps = await transportRef.current.requestPlatformPermissions();
-    setCapabilities(caps);
+    const opened = await transportRef.current.openAppSettings();
+    if (!opened) {
+      setPermFeedback({
+        type: 'warn',
+        text: 'Open your browser lock/tune icon → Permissions → allow Camera, Nearby devices, and Location, or open Android Settings → Apps → Permissions.',
+      });
+    }
   };
 
   const openPairingModal = (mode: 'invite' | 'join') => {
@@ -1187,16 +1247,144 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                   </button>
                 </div>
 
-                {(capabilities?.permissions.bluetooth === 'denied' ||
-                  capabilities?.permissions.bluetooth === 'prompt') && (
-                  <button
-                    type="button"
-                    onClick={handleRequestPermissions}
-                    className="w-full min-h-[40px] py-2 px-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 text-amber-800 dark:text-amber-300 text-xs font-semibold"
-                  >
-                    Grant Wireless / Nearby Permissions
-                  </button>
-                )}
+                {capabilities && (() => {
+                  const p = capabilities.permissions;
+                  const needsPermission =
+                    p.bluetooth === 'prompt' ||
+                    p.bluetooth === 'denied' ||
+                    p.nearbyWifi === 'prompt' ||
+                    p.nearbyWifi === 'denied' ||
+                    p.camera === 'prompt' ||
+                    p.camera === 'denied';
+                  const anyDenied =
+                    p.bluetooth === 'denied' ||
+                    p.nearbyWifi === 'denied' ||
+                    p.camera === 'denied';
+
+                  const badgeClass = (state: string) =>
+                    state === 'granted'
+                      ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                      : state === 'denied'
+                        ? 'bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300'
+                        : state === 'prompt'
+                          ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                          : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400';
+
+                  const badgeLabel = (state: string, key?: 'bluetooth' | 'nearbyWifi' | 'camera') =>
+                    state === 'granted'
+                      ? 'Granted'
+                      : state === 'denied'
+                        ? 'Denied'
+                        : state === 'prompt'
+                          ? 'Needed'
+                          : key === 'bluetooth' && capabilities.runtime !== 'capacitor-android'
+                            ? capabilities.embeddedPreview
+                              ? 'Preview Blocked'
+                              : 'APK Required'
+                            : 'Unsupported';
+
+                  const showBrowserBtNote =
+                    p.bluetooth === 'unsupported' && capabilities.runtime !== 'capacitor-android';
+
+                  return (
+                    <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-[#0B141A]/70 p-3 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+                          <Shield className="w-3.5 h-3.5 text-emerald-600" />
+                          Wireless & Camera Permissions
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-1 gap-1.5 text-[11px]">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-600 dark:text-slate-400 flex items-center gap-1.5">
+                            <Bluetooth className="w-3.5 h-3.5" />
+                            Nearby Devices / Bluetooth
+                          </span>
+                          <span className={`px-2 py-0.5 rounded-full font-semibold ${badgeClass(p.bluetooth)}`}>
+                            {badgeLabel(p.bluetooth, 'bluetooth')}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-600 dark:text-slate-400 flex items-center gap-1.5">
+                            <Wifi className="w-3.5 h-3.5" />
+                            Nearby Wi-Fi / Wi-Fi Direct
+                          </span>
+                          <span className={`px-2 py-0.5 rounded-full font-semibold ${badgeClass(p.nearbyWifi)}`}>
+                            {badgeLabel(p.nearbyWifi, 'nearbyWifi')}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-600 dark:text-slate-400 flex items-center gap-1.5">
+                            <Camera className="w-3.5 h-3.5" />
+                            Camera (QR Scanning)
+                          </span>
+                          <span className={`px-2 py-0.5 rounded-full font-semibold ${badgeClass(p.camera)}`}>
+                            {badgeLabel(p.camera, 'camera')}
+                          </span>
+                        </div>
+                      </div>
+
+                      {showBrowserBtNote && (
+                        <div className="rounded-lg border border-blue-200 dark:border-blue-900 bg-blue-50/80 dark:bg-blue-950/30 p-2.5 text-[11px] text-blue-900 dark:text-blue-200 leading-relaxed space-y-1">
+                          <p className="font-semibold">
+                            {capabilities.embeddedPreview
+                              ? 'Opened inside Browser Preview (Not Android APK)'
+                              : 'Opened in Web Browser (Not Android APK)'}
+                          </p>
+                          <p>
+                            Native Android Bluetooth LE & Wi-Fi Direct are already implemented in{' '}
+                            <span className="font-mono font-semibold">android-companion/</span>, but browsers block them outside the installed APK. Here in the preview, use{' '}
+                            <span className="font-semibold">Invite Nearby Device</span> or{' '}
+                            <span className="font-semibold">Scan / Enter Code</span> (2-minute QR) on the same Wi-Fi or Hotspot.
+                          </p>
+                        </div>
+                      )}
+
+                      {needsPermission && (
+                        <button
+                          type="button"
+                          onClick={handleRequestPermissions}
+                          disabled={requestingPerms}
+                          className="w-full min-h-[42px] py-2 px-3 rounded-xl bg-amber-500 hover:bg-amber-600 disabled:opacity-60 text-white text-xs font-semibold flex items-center justify-center gap-2 transition-colors"
+                        >
+                          {requestingPerms ? (
+                            <>
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              <span>Requesting Permissions…</span>
+                            </>
+                          ) : (
+                            <span>Grant Wireless / Nearby Permissions</span>
+                          )}
+                        </button>
+                      )}
+
+                      {anyDenied && (
+                        <button
+                          type="button"
+                          onClick={handleOpenAppSettings}
+                          className="w-full min-h-[40px] py-2 px-3 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/30 hover:bg-red-100 dark:hover:bg-red-950/50 text-red-700 dark:text-red-300 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          <span>Open App Settings</span>
+                        </button>
+                      )}
+
+                      {permFeedback && (
+                        <p
+                          className={`text-[11px] rounded-lg px-2.5 py-2 border ${
+                            permFeedback.type === 'error'
+                              ? 'bg-red-50 border-red-200 text-red-700 dark:bg-red-950/30 dark:border-red-900 dark:text-red-300'
+                              : permFeedback.type === 'warn'
+                                ? 'bg-amber-50 border-amber-200 text-amber-800 dark:bg-amber-950/30 dark:border-amber-900 dark:text-amber-300'
+                                : 'bg-emerald-50 border-emerald-200 text-emerald-800 dark:bg-emerald-950/30 dark:border-emerald-900 dark:text-emerald-300'
+                          }`}
+                        >
+                          {permFeedback.text}
+                        </p>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
 
               {/* Honest Platform Capability Breakdown */}
@@ -1205,15 +1393,37 @@ export const NearbyChatPanel: React.FC<NearbyChatPanelProps> = ({
                   Real Transport & Range Status
                 </p>
                 <p>
-                  Android Native Nearby / Wi-Fi Direct:{' '}
-                  {capabilities?.supportsNativeNearbyConnections ? 'Active' : 'Requires Android Capacitor Build'}
+                  Android Native Bluetooth LE (GATT):{' '}
+                  {capabilities?.supportsNativeBleGatt
+                    ? capabilities.bluetoothEnabled === false
+                      ? 'Hardware Ready — Turn ON Bluetooth'
+                      : capabilities.permissions.bluetooth === 'granted'
+                        ? 'Active (Real Hardware Ready)'
+                        : 'Hardware Ready — Grant Permission'
+                    : capabilities?.runtime === 'capacitor-android'
+                      ? 'BLE Hardware Unavailable on Device'
+                      : 'Requires Android APK'}
+                </p>
+                <p>
+                  Android Native Wi-Fi Direct:{' '}
+                  {capabilities?.supportsNativeWifiDirect
+                    ? capabilities.wifiEnabled === false
+                      ? 'Hardware Ready — Turn ON Wi-Fi'
+                      : capabilities.permissions.nearbyWifi === 'granted'
+                        ? 'Active (Foreground Keep-Alive Ready)'
+                        : 'Hardware Ready — Grant Permission'
+                    : capabilities?.supportsNativeNearbyConnections
+                      ? 'Active (Nearby Connections)'
+                      : capabilities?.runtime === 'capacitor-android'
+                        ? 'Wi-Fi Direct Unavailable on Device'
+                        : 'Requires Android APK'}
                 </p>
                 <p>
                   iPhone Multipeer / CoreBluetooth:{' '}
-                  {capabilities?.supportsNativeMultipeer ? 'Active' : 'Requires iOS Capacitor Build'}
+                  {capabilities?.supportsNativeMultipeer ? 'Active' : 'Requires iOS Build'}
                 </p>
                 <p>
-                  Offline Local Wi-Fi / Hotspot P2P:{' '}
+                  Offline Local Wi-Fi / Hotspot P2P (2-min QR):{' '}
                   {capabilities?.supportsOfflineWebRtc ? 'Available (Zero Internet Needed)' : 'Unavailable'}
                 </p>
                 <p className="text-slate-500">

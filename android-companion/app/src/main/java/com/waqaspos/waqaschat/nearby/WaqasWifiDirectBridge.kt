@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pDevice
 import android.net.wifi.p2p.WifiP2pInfo
@@ -24,6 +25,7 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * WAQAS CHAT — Android Wi-Fi Direct Persistent Connection Bridge (`window.WaqasWifiDirectBridge`)
@@ -47,6 +49,7 @@ class WaqasWifiDirectBridge(
         private const val KEY_LAST_PEER_ADDRESS = "last_peer_address"
         private const val KEY_LAST_PEER_NAME = "last_peer_name"
         private const val KEY_MANUAL_DISCONNECT = "manual_disconnect_map"
+        private const val KEY_PERM_REQUESTED_ONCE = "nearby_perm_requested_once"
 
         private const val FAST_RECONNECT_ATTEMPTS = 6
         private const val INITIAL_BACKOFF_MS = 2_000L
@@ -84,6 +87,61 @@ class WaqasWifiDirectBridge(
     private var isReconnectScheduled: Boolean = false
 
     private val discoveredDevices = mutableListOf<WifiP2pDevice>()
+    private val discoveredBlePeers = ConcurrentHashMap<String, JSONObject>()
+
+    private val wifiManager: WifiManager? by lazy {
+        activity.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+    }
+
+    private val bleEngine: WaqasBleGattEngine by lazy {
+        WaqasBleGattEngine(
+            context = activity.applicationContext,
+            onPeerDiscovered = { address, name, rssi ->
+                discoveredBlePeers[address] = JSONObject().apply {
+                    put("deviceAddress", address)
+                    put("deviceName", name)
+                    put("rssi", rssi)
+                    put("transport", "ble-gatt")
+                    put("status", if (bleEngine.isPeerConnected(address)) 0 else 3)
+                }
+                dispatchMergedPeers()
+            },
+            onConnectionStateChanged = { address, name, state, reason ->
+                if (state == "connected") {
+                    savePairedDevice(address, name)
+                    updateServiceState("connected", "Connected (BLE)")
+                } else if (state == "reconnecting") {
+                    updateServiceState("reconnecting", "Reconnecting (BLE)")
+                } else if (state == "temporarily_disconnected") {
+                    updateServiceState("temporarily_disconnected", "Temporarily Disconnected")
+                }
+                val payload = JSONObject().apply {
+                    put("state", state)
+                    put("transport", "ble-gatt")
+                    put("deviceAddress", address)
+                    put("deviceName", name)
+                    if (!reason.isNullOrBlank()) put("reason", reason)
+                }.toString()
+                dispatchEvent("waqas:nearby-native-status", payload)
+            },
+            onMessageReceived = { address, rawJson ->
+                val detail = JSONObject().apply {
+                    put("transport", "ble-gatt")
+                    put("deviceAddress", address)
+                    put("raw", rawJson)
+                }.toString()
+                dispatchEvent("waqas:nearby-native-message", detail)
+            },
+            onMessageAck = { address, messageId ->
+                val detail = JSONObject().apply {
+                    put("transport", "ble-gatt")
+                    put("deviceAddress", address)
+                    put("messageId", messageId)
+                }.toString()
+                dispatchEvent("waqas:nearby-native-message-ack", detail)
+            }
+        )
+    }
 
     private val reconnectRunnable = Runnable {
         isReconnectScheduled = false
@@ -97,6 +155,22 @@ class WaqasWifiDirectBridge(
         WaqasNearbyOfflineService.connectionHealthListener = { state, reason ->
             handleServiceHealthUpdate(state, reason)
         }
+        WaqasNearbyOfflineService.incomingMessageListener = { rawJson ->
+            val detail = JSONObject().apply {
+                put("transport", "wifi-direct")
+                put("deviceAddress", connectedPeerAddress ?: "")
+                put("raw", rawJson)
+            }.toString()
+            dispatchEvent("waqas:nearby-native-message", detail)
+        }
+        WaqasNearbyOfflineService.incomingAckListener = { messageId ->
+            val detail = JSONObject().apply {
+                put("transport", "wifi-direct")
+                put("deviceAddress", connectedPeerAddress ?: "")
+                put("messageId", messageId)
+            }.toString()
+            dispatchEvent("waqas:nearby-native-message-ack", detail)
+        }
         WaqasNearbyOfflineService.manualDisconnectHandler = {
             handleManualDisconnectFromNotification()
         }
@@ -108,10 +182,27 @@ class WaqasWifiDirectBridge(
         }
     }
 
-    private fun requiredPermissions(): Array<String> {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+    private fun dispatchMergedPeers() {
+        val arr = JSONArray()
+        synchronized(discoveredDevices) {
+            discoveredDevices.forEach { d ->
+                arr.put(JSONObject().apply {
+                    put("deviceName", d.deviceName)
+                    put("deviceAddress", d.deviceAddress)
+                    put("status", d.status)
+                    put("transport", "wifi-direct")
+                })
+            }
+        }
+        discoveredBlePeers.values.forEach { bleObj ->
+            arr.put(bleObj)
+        }
+        dispatchEvent("waqas:nearby-native-peers", arr.toString())
+    }
+
+    private fun bluetoothPermissions(): Array<String> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             arrayOf(
-                Manifest.permission.NEARBY_WIFI_DEVICES,
                 Manifest.permission.BLUETOOTH_SCAN,
                 Manifest.permission.BLUETOOTH_CONNECT,
                 Manifest.permission.BLUETOOTH_ADVERTISE,
@@ -121,9 +212,98 @@ class WaqasWifiDirectBridge(
         }
     }
 
+    private fun wifiPermissions(): Array<String> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
+        } else {
+            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+    }
+
+    private fun requiredPermissions(): Array<String> {
+        val list = linkedSetOf<String>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            list.add(Manifest.permission.NEARBY_WIFI_DEVICES)
+            list.add(Manifest.permission.BLUETOOTH_SCAN)
+            list.add(Manifest.permission.BLUETOOTH_CONNECT)
+            list.add(Manifest.permission.BLUETOOTH_ADVERTISE)
+            list.add(Manifest.permission.POST_NOTIFICATIONS)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            list.add(Manifest.permission.BLUETOOTH_SCAN)
+            list.add(Manifest.permission.BLUETOOTH_CONNECT)
+            list.add(Manifest.permission.BLUETOOTH_ADVERTISE)
+            list.add(Manifest.permission.ACCESS_FINE_LOCATION)
+        } else {
+            list.add(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+        list.add(Manifest.permission.CAMERA)
+        return list.toTypedArray()
+    }
+
+    private fun wirelessRequiredPermissions(): Array<String> {
+        val list = linkedSetOf<String>()
+        list.addAll(bluetoothPermissions())
+        list.addAll(wifiPermissions())
+        return list.toTypedArray()
+    }
+
+    private fun hasPerm(permission: String): Boolean {
+        return ContextCompat.checkSelfPermission(activity, permission) == PackageManager.PERMISSION_GRANTED
+    }
+
     private fun hasAllPermissions(): Boolean {
-        return requiredPermissions().all {
-            ContextCompat.checkSelfPermission(activity, it) == PackageManager.PERMISSION_GRANTED
+        return wirelessRequiredPermissions().all { hasPerm(it) }
+    }
+
+    private fun resolveGroupState(perms: Array<String>): String {
+        if (perms.all { hasPerm(it) }) return "granted"
+        val requestedOnce = prefs.getBoolean(KEY_PERM_REQUESTED_ONCE, false)
+        return if (requestedOnce) "denied" else "prompt"
+    }
+
+    private fun buildPermissionsPayload(): JSONObject {
+        val btState = resolveGroupState(bluetoothPermissions())
+        val wifiState = resolveGroupState(wifiPermissions())
+        val cameraState = resolveGroupState(arrayOf(Manifest.permission.CAMERA))
+        val micState = resolveGroupState(arrayOf(Manifest.permission.RECORD_AUDIO))
+        val notifState = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            resolveGroupState(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+        } else {
+            "granted"
+        }
+        val anyDenied = listOf(btState, wifiState, cameraState).any { it == "denied" }
+        val message = when {
+            btState == "granted" && wifiState == "granted" && cameraState == "granted" ->
+                "Bluetooth, Nearby Wi-Fi, and Camera permissions granted."
+            btState == "granted" && wifiState == "granted" ->
+                "Bluetooth and Nearby Wi-Fi granted. Grant Camera permission to scan QR codes."
+            anyDenied ->
+                "Some wireless or camera permissions were denied. Tap Open App Settings to enable them."
+            else ->
+                "Allow Nearby Devices, Wi-Fi, and Camera permissions to discover and pair offline."
+        }
+        return JSONObject().apply {
+            put("bluetooth", btState)
+            put("nearbyWifi", wifiState)
+            put("camera", cameraState)
+            put("microphone", micState)
+            put("notifications", notifState)
+            put("canOpenSettings", true)
+            put("message", message)
+        }
+    }
+
+    fun onPermissionsResult(permissions: Array<out String>, grantResults: IntArray) {
+        prefs.edit().putBoolean(KEY_PERM_REQUESTED_ONCE, true).apply()
+        val payload = buildPermissionsPayload()
+        dispatchEvent("waqas:nearby-native-permissions", payload.toString())
+        if (hasAllPermissions()) {
+            val lastAddr = connectedPeerAddress ?: prefs.getString(KEY_LAST_PEER_ADDRESS, null)
+            if (!lastAddr.isNullOrBlank() && !isManuallyDisconnected(lastAddr)) {
+                ensureChannel()
+                registerReceiver()
+                attemptAutoReconnect()
+            }
         }
     }
 
@@ -142,15 +322,29 @@ class WaqasWifiDirectBridge(
         }
     }
 
+    private fun isWifiDirectSupported(): Boolean {
+        return activity.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT) && manager != null
+    }
+
+    private fun isWifiEnabled(): Boolean {
+        return try {
+            wifiManager?.isWifiEnabled == true
+        } catch (_: SecurityException) {
+            false
+        }
+    }
+
     private fun emitConnectionStatus(
         state: String,
         deviceAddress: String? = connectedPeerAddress,
         isGroupOwner: Boolean = false,
-        reason: String? = null
+        reason: String? = null,
+        transport: String = "wifi-direct"
     ) {
         currentConnState = state
         val payload = JSONObject().apply {
             put("state", state)
+            put("transport", transport)
             if (!deviceAddress.isNullOrBlank()) put("deviceAddress", deviceAddress)
             put("isGroupOwner", isGroupOwner)
             put("groupOwnerIp", groupOwnerIp ?: "")
@@ -388,11 +582,21 @@ class WaqasWifiDirectBridge(
 
     @JavascriptInterface
     fun getPlatformInfoJson(): String {
+        val btSupported = bleEngine.isBleHardwareSupported()
+        val btEnabled = bleEngine.isBluetoothEnabled()
+        val blePeripheral = bleEngine.isPeripheralAdvertisingSupported()
+        val wdSupported = isWifiDirectSupported()
+        val wifiOn = isWifiEnabled()
         return JSONObject().apply {
             put("platform", "android")
-            put("supportsWifiDirect", manager != null)
+            put("supportsWifiDirect", wdSupported)
             put("supportsNearbyConnections", false)
-            put("supportsBleGatt", true)
+            put("supportsBleGatt", btSupported)
+            put("bluetoothSupported", btSupported)
+            put("bluetoothEnabled", btEnabled)
+            put("blePeripheralSupported", blePeripheral)
+            put("wifiDirectSupported", wdSupported)
+            put("wifiEnabled", wifiOn)
             put("maxFileBytes", WaqasNearbyOfflineService.MAX_FILE_BYTES)
             put("chunkSizeBytes", WaqasNearbyOfflineService.CHUNK_SIZE_BYTES)
             put("permissionsGranted", hasAllPermissions())
@@ -400,6 +604,21 @@ class WaqasWifiDirectBridge(
             put("ignoringBatteryOptimizations", isIgnoringBatteryOptimizations())
             put("connectionState", currentConnState)
         }.toString()
+    }
+
+    @JavascriptInterface
+    fun getHardwareStatusJson(): String {
+        val hw = bleEngine.getHardwareStatus()
+        hw.put("wifiDirectSupported", isWifiDirectSupported())
+        hw.put("wifiEnabled", isWifiEnabled())
+        hw.put("permissionsGranted", hasAllPermissions())
+        return hw.toString()
+    }
+
+    @JavascriptInterface
+    fun setLocalIdentityJson(identityJson: String): Boolean {
+        bleEngine.setLocalIdentity(identityJson)
+        return true
     }
 
     @JavascriptInterface
@@ -448,9 +667,35 @@ class WaqasWifiDirectBridge(
     fun hasPermissions(): Boolean = hasAllPermissions()
 
     @JavascriptInterface
+    fun getPermissionsJson(): String = buildPermissionsPayload().toString()
+
+    @JavascriptInterface
+    fun openAppSettings(): Boolean {
+        return try {
+            activity.runOnUiThread {
+                val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    data = Uri.parse("package:${activity.packageName}")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                activity.startActivity(intent)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    @JavascriptInterface
     fun requestPermissions(): Boolean {
-        if (hasAllPermissions()) return true
-        ActivityCompat.requestPermissions(activity, requiredPermissions(), REQ_NEARBY_PERMISSIONS)
+        val missing = requiredPermissions().filter { !hasPerm(it) }
+        if (missing.isEmpty()) {
+            dispatchEvent("waqas:nearby-native-permissions", buildPermissionsPayload().toString())
+            return true
+        }
+        prefs.edit().putBoolean(KEY_PERM_REQUESTED_ONCE, true).apply()
+        activity.runOnUiThread {
+            ActivityCompat.requestPermissions(activity, missing.toTypedArray(), REQ_NEARBY_PERMISSIONS)
+        }
         return false
     }
 
@@ -468,39 +713,88 @@ class WaqasWifiDirectBridge(
     @SuppressLint("MissingPermission")
     @JavascriptInterface
     fun startDiscovery(): Boolean {
-        val mgr = manager ?: return false
         if (!hasAllPermissions()) {
             requestPermissions()
             return false
         }
-        ensureChannel()
-        val ch = channel ?: return false
-        registerReceiver()
-
         startPersistentKeepAlive()
 
-        mgr.discoverPeers(ch, object : WifiP2pManager.ActionListener {
-            override fun onSuccess() {
-                dispatchEvent("waqas:nearby-native-status", JSONObject().apply {
-                    put("state", "discovering")
-                }.toString())
-            }
+        val bleStarted = bleEngine.startDiscoveryAndAdvertising()
 
-            override fun onFailure(reason: Int) {
-                dispatchEvent("waqas:nearby-native-status", JSONObject().apply {
-                    put("state", "discovery_failed")
-                    put("reasonCode", reason)
-                }.toString())
+        var wifiStarted = false
+        val mgr = manager
+        if (mgr != null && isWifiDirectSupported()) {
+            ensureChannel()
+            val ch = channel
+            if (ch != null) {
+                registerReceiver()
+                wifiStarted = true
+                mgr.discoverPeers(ch, object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() {
+                        dispatchEvent("waqas:nearby-native-status", JSONObject().apply {
+                            put("state", "discovering")
+                            put("transport", "wifi-direct")
+                        }.toString())
+                    }
+
+                    override fun onFailure(reason: Int) {
+                        dispatchEvent("waqas:nearby-native-status", JSONObject().apply {
+                            put("state", "discovery_failed")
+                            put("transport", "wifi-direct")
+                            put("reasonCode", reason)
+                        }.toString())
+                    }
+                })
             }
-        })
-        return true
+        }
+
+        if (bleStarted) {
+            dispatchEvent("waqas:nearby-native-status", JSONObject().apply {
+                put("state", "discovering")
+                put("transport", "ble-gatt")
+            }.toString())
+        }
+        return bleStarted || wifiStarted
     }
 
     @JavascriptInterface
     fun stopDiscovery(): Boolean {
-        val ch = channel ?: return false
-        manager?.stopPeerDiscovery(ch, null)
+        bleEngine.stopDiscovery()
+        val ch = channel
+        if (ch != null) {
+            manager?.stopPeerDiscovery(ch, null)
+        }
         return true
+    }
+
+    @JavascriptInterface
+    fun connectBlePeer(deviceAddress: String): Boolean {
+        if (deviceAddress.isBlank()) return false
+        if (!bleEngine.hasConnectPermission()) {
+            requestPermissions()
+            return false
+        }
+        startPersistentKeepAlive()
+        return bleEngine.connectToPeer(deviceAddress)
+    }
+
+    @JavascriptInterface
+    fun disconnectBlePeer(deviceAddress: String): Boolean {
+        if (deviceAddress.isBlank()) return false
+        return bleEngine.disconnectPeer(deviceAddress)
+    }
+
+    @JavascriptInterface
+    fun sendOfflineMessage(deviceAddress: String, transport: String, messageJson: String): Boolean {
+        if (messageJson.isBlank()) return false
+        return when (transport) {
+            "ble-gatt" -> bleEngine.sendTextPayload(deviceAddress, messageJson)
+            "wifi-direct" -> WaqasNearbyOfflineService.sendOfflineTextNow(messageJson)
+            else -> {
+                if (WaqasNearbyOfflineService.sendOfflineTextNow(messageJson)) true
+                else bleEngine.sendTextPayload(deviceAddress, messageJson)
+            }
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -701,17 +995,11 @@ class WaqasWifiDirectBridge(
                         val ch = channel ?: return
                         if (!hasAllPermissions()) return
                         manager?.requestPeers(ch) { peers ->
-                            discoveredDevices.clear()
-                            discoveredDevices.addAll(peers.deviceList)
-                            val arr = JSONArray()
-                            discoveredDevices.forEach { d ->
-                                arr.put(JSONObject().apply {
-                                    put("deviceName", d.deviceName)
-                                    put("deviceAddress", d.deviceAddress)
-                                    put("status", d.status)
-                                })
+                            synchronized(discoveredDevices) {
+                                discoveredDevices.clear()
+                                discoveredDevices.addAll(peers.deviceList)
                             }
-                            dispatchEvent("waqas:nearby-native-peers", arr.toString())
+                            dispatchMergedPeers()
 
                             // Automatically reconnect immediately when a remembered peer re-enters range
                             val targetAddr = connectedPeerAddress ?: prefs.getString(KEY_LAST_PEER_ADDRESS, null)
@@ -770,10 +1058,13 @@ class WaqasWifiDirectBridge(
     }
 
     fun release() {
-        // Detach WebView listeners ONLY; do NOT stop the persistent foreground offline service!
+        // Detach WebView listeners and release BLE client handles; keep persistent Wi-Fi Direct foreground service alive!
         cancelReconnectTimer()
+        bleEngine.release()
         WaqasNearbyOfflineService.stateListener = null
         WaqasNearbyOfflineService.connectionHealthListener = null
+        WaqasNearbyOfflineService.incomingMessageListener = null
+        WaqasNearbyOfflineService.incomingAckListener = null
         if (isRegistered) {
             try {
                 activity.unregisterReceiver(receiver)

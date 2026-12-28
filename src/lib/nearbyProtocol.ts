@@ -24,7 +24,7 @@ export const OFFLINE_STREAM_CHUNK_SIZE = 256 * 1024; // 256 KB logical streaming
 export const INLINE_DATAURL_THRESHOLD_BYTES = 4 * 1024 * 1024; // Only <= 4 MB use legacy inline DataURL; > 4 MB always stream in 256 KB chunks
 export const BLE_CHUNK_SIZE = 160;
 export const MAX_NEARBY_FILE_BYTES = 1024 * 1024 * 1024; // 1 GB true streaming offline limit
-export const OFFLINE_INVITE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+export const OFFLINE_INVITE_TTL_MS = 2 * 60 * 1000; // 2 minutes
 export const MAX_COMPACT_QR_BYTES = 240; // Strictly keeps QR Version <= 7 (far below 2,953 byte QR limit)
 
 // Heartbeat tuning: generous timeout tolerates screen-lock/background throttling without dropping healthy links.

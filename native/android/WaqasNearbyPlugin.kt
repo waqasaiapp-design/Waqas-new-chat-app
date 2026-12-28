@@ -54,7 +54,8 @@ import java.util.concurrent.atomic.AtomicReference
         Permission(strings = [Manifest.permission.NEARBY_WIFI_DEVICES], alias = "nearbyWifi"),
         Permission(strings = [Manifest.permission.ACCESS_FINE_LOCATION], alias = "location"),
         Permission(strings = [Manifest.permission.RECORD_AUDIO], alias = "audio"),
-        Permission(strings = [Manifest.permission.CAMERA], alias = "camera")
+        Permission(strings = [Manifest.permission.CAMERA], alias = "camera"),
+        Permission(strings = [Manifest.permission.POST_NOTIFICATIONS], alias = "notifications")
     ]
 )
 class WaqasNearbyPlugin : Plugin() {
@@ -789,6 +790,9 @@ class WaqasNearbyPlugin : Plugin() {
         return resolvedOrigin.get()
     }
 
+    private fun permPrefs() =
+        context.getSharedPreferences("waqas_nearby_perm_prefs", Context.MODE_PRIVATE)
+
     private fun checkBtPermissionState(): String {
         val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             hasPerm(Manifest.permission.BLUETOOTH_SCAN) &&
@@ -797,7 +801,8 @@ class WaqasNearbyPlugin : Plugin() {
         } else {
             hasPerm(Manifest.permission.ACCESS_FINE_LOCATION)
         }
-        return if (granted) "granted" else "prompt"
+        if (granted) return "granted"
+        return if (permPrefs().getBoolean("requested_once", false)) "denied" else "prompt"
     }
 
     private fun checkWifiPermissionState(): String {
@@ -806,7 +811,13 @@ class WaqasNearbyPlugin : Plugin() {
         } else {
             hasPerm(Manifest.permission.ACCESS_FINE_LOCATION)
         }
-        return if (granted) "granted" else "prompt"
+        if (granted) return "granted"
+        return if (permPrefs().getBoolean("requested_once", false)) "denied" else "prompt"
+    }
+
+    private fun checkSinglePermState(permission: String): String {
+        if (hasPerm(permission)) return "granted"
+        return if (permPrefs().getBoolean("requested_once", false)) "denied" else "prompt"
     }
 
     private fun hasPerm(permission: String): Boolean {
@@ -815,12 +826,33 @@ class WaqasNearbyPlugin : Plugin() {
 
     @PluginMethod
     fun checkPermissions(call: PluginCall) {
+        val notifState = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            checkSinglePermState(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            "granted"
+        }
         call.resolve(JSObject().apply {
             put("bluetooth", checkBtPermissionState())
             put("nearbyWifi", checkWifiPermissionState())
-            put("audio", if (hasPerm(Manifest.permission.RECORD_AUDIO)) "granted" else "prompt")
-            put("camera", if (hasPerm(Manifest.permission.CAMERA)) "granted" else "prompt")
+            put("audio", checkSinglePermState(Manifest.permission.RECORD_AUDIO))
+            put("camera", checkSinglePermState(Manifest.permission.CAMERA))
+            put("notifications", notifState)
+            put("canOpenSettings", true)
         })
+    }
+
+    @PluginMethod
+    fun openAppSettings(call: PluginCall) {
+        try {
+            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.parse("package:${context.packageName}")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            call.resolve(JSObject().put("ok", true))
+        } catch (e: Exception) {
+            call.reject("Could not open Android App Settings: ${e.localizedMessage}")
+        }
     }
 
     @PluginMethod
@@ -842,15 +874,16 @@ class WaqasNearbyPlugin : Plugin() {
 
     @PluginMethod
     fun requestPermissions(call: PluginCall) {
+        permPrefs().edit().putBoolean("requested_once", true).apply()
         val aliases = mutableListOf<String>()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            aliases.addAll(listOf("btScan", "btConnect", "btAdvertise"))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            aliases.addAll(listOf("btScan", "btConnect", "btAdvertise", "nearbyWifi", "notifications"))
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            aliases.addAll(listOf("btScan", "btConnect", "btAdvertise", "location"))
         } else {
             aliases.add("location")
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            aliases.add("nearbyWifi")
-        }
+        aliases.add("camera")
         requestPermissionForAliases(aliases.toTypedArray(), call, "permissionsCallback")
     }
 
@@ -858,14 +891,26 @@ class WaqasNearbyPlugin : Plugin() {
     private fun permissionsCallback(call: PluginCall) {
         val bt = checkBtPermissionState()
         val wifi = checkWifiPermissionState()
-        val msg = if (bt == "granted" && wifi == "granted") {
-            "Bluetooth and Nearby Wi-Fi permissions granted."
+        val cam = checkSinglePermState(Manifest.permission.CAMERA)
+        val notif = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            checkSinglePermState(Manifest.permission.POST_NOTIFICATIONS)
         } else {
-            "Some wireless permissions were denied. Enable Bluetooth and Nearby Devices in Android Settings."
+            "granted"
+        }
+        val msg = when {
+            bt == "granted" && wifi == "granted" && cam == "granted" ->
+                "Bluetooth, Nearby Wi-Fi, and Camera permissions granted."
+            bt == "granted" && wifi == "granted" ->
+                "Bluetooth and Nearby Wi-Fi granted. Enable Camera permission for QR scanning."
+            else ->
+                "Some wireless or camera permissions were denied. Tap Open App Settings to enable them."
         }
         call.resolve(JSObject().apply {
             put("bluetooth", if (bt == "granted") "granted" else "denied")
             put("nearbyWifi", if (wifi == "granted") "granted" else "denied")
+            put("camera", if (cam == "granted") "granted" else "denied")
+            put("notifications", if (notif == "granted") "granted" else "denied")
+            put("canOpenSettings", true)
             put("message", msg)
         })
     }

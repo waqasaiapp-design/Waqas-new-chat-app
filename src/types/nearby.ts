@@ -280,5 +280,13 @@ export interface NearbyPlatformCapabilities {
     nearbyWifi: NearbyPermissionState;
     camera: NearbyPermissionState;
     microphone: NearbyPermissionState;
+    notifications?: NearbyPermissionState;
   };
+  canOpenSettings?: boolean;
+  bluetoothSupported?: boolean;
+  bluetoothEnabled?: boolean;
+  blePeripheralSupported?: boolean;
+  wifiDirectSupported?: boolean;
+  wifiEnabled?: boolean;
+  embeddedPreview?: boolean;
 }

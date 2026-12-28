@@ -18,6 +18,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.util.Base64
 import androidx.core.app.NotificationCompat
 import com.waqaspos.waqaschat.MainActivity
 import com.waqaspos.waqaschat.R
@@ -82,6 +83,7 @@ class WaqasNearbyOfflineService : Service() {
         const val ACTION_UPDATE_CONNECTION_STATE = "com.waqaspos.waqaschat.nearby.UPDATE_CONN_STATE"
         const val ACTION_MANUAL_DISCONNECT = "com.waqaspos.waqaschat.nearby.MANUAL_DISCONNECT"
         const val ACTION_SEND_FILE = "com.waqaspos.waqaschat.nearby.SEND_FILE"
+        const val ACTION_SEND_TEXT = "com.waqaspos.waqaschat.nearby.SEND_TEXT"
         const val ACTION_PAUSE = "com.waqaspos.waqaschat.nearby.PAUSE"
         const val ACTION_RESUME = "com.waqaspos.waqaschat.nearby.RESUME"
         const val ACTION_CANCEL = "com.waqaspos.waqaschat.nearby.CANCEL"
@@ -95,6 +97,7 @@ class WaqasNearbyOfflineService : Service() {
         const val EXTRA_PEER_NAME = "peer_name"
         const val EXTRA_CONN_STATE = "conn_state"
         const val EXTRA_STATUS_TEXT = "status_text"
+        const val EXTRA_MESSAGE_JSON = "message_json"
 
         private const val FRAME_CHUNK: Byte = 1
         private const val FRAME_COMPLETE: Byte = 2
@@ -108,6 +111,12 @@ class WaqasNearbyOfflineService : Service() {
         var connectionHealthListener: ((String, String?) -> Unit)? = null
 
         @Volatile
+        var incomingMessageListener: ((String) -> Unit)? = null
+
+        @Volatile
+        var incomingAckListener: ((String) -> Unit)? = null
+
+        @Volatile
         var manualDisconnectHandler: (() -> Unit)? = null
 
         @Volatile
@@ -118,6 +127,29 @@ class WaqasNearbyOfflineService : Service() {
 
         @Volatile
         var latestStatusJson: String = "{}"
+
+        @Volatile
+        private var activeControlWriter: BufferedWriter? = null
+
+        private val controlWriteLock = Any()
+
+        /**
+         * Sends a real zero-internet text frame over the live Wi-Fi Direct TCP socket.
+         * Returns false when no live socket exists (never fakes delivery).
+         */
+        fun sendOfflineTextNow(rawJson: String): Boolean {
+            val writer = activeControlWriter ?: return false
+            return try {
+                val encoded = Base64.encodeToString(rawJson.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+                synchronized(controlWriteLock) {
+                    writer.write("MSG:$encoded\n")
+                    writer.flush()
+                }
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
 
         private val pausedTransfers = ConcurrentHashMap<String, Boolean>()
         private val cancelledTransfers = ConcurrentHashMap<String, Boolean>()
@@ -251,6 +283,12 @@ class WaqasNearbyOfflineService : Service() {
                     )
                     updateTransferNotification("Preparing offline transfer...", 0, true)
                     executor.execute { sendFileStreaming(transferId, fileUri, hostIp) }
+                }
+            }
+            ACTION_SEND_TEXT -> {
+                val payload = intent.getStringExtra(EXTRA_MESSAGE_JSON)
+                if (!payload.isNullOrBlank()) {
+                    executor.execute { sendOfflineTextNow(payload) }
                 }
             }
             ACTION_PAUSE -> {
@@ -538,6 +576,8 @@ class WaqasNearbyOfflineService : Service() {
                 s.soTimeout = KEEPALIVE_SO_TIMEOUT_MS
                 val reader = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.UTF_8))
                 val writer = BufferedWriter(OutputStreamWriter(s.getOutputStream(), Charsets.UTF_8))
+                activeKeepAliveSocket = s
+                activeControlWriter = writer
 
                 if (!isClient) {
                     latestConnectionState = "connected"
@@ -549,25 +589,55 @@ class WaqasNearbyOfflineService : Service() {
                 while (!isManuallyDisconnected && !s.isClosed) {
                     val now = System.currentTimeMillis()
                     if (isClient && now - lastPingAt >= KEEPALIVE_INTERVAL_MS) {
-                        writer.write("PING:$now\n")
-                        writer.flush()
+                        synchronized(controlWriteLock) {
+                            writer.write("PING:$now\n")
+                            writer.flush()
+                        }
                         lastPingAt = now
                     }
                     if (reader.ready() || !isClient) {
                         val line = reader.readLine() ?: break
-                        if (line.startsWith("PING:")) {
-                            writer.write("PONG:${line.removePrefix("PING:")}\n")
-                            writer.flush()
-                        } else if (line == "MANUAL_DISCONNECT") {
-                            isManuallyDisconnected = true
-                            isPersistentConnectionDesired = false
-                            latestConnectionState = "manually_disconnected"
-                            updateConnectionNotification("Manually Disconnected", activePeerName)
-                            connectionHealthListener?.invoke("manually_disconnected", "Peer disconnected manually")
-                            return
+                        when {
+                            line.startsWith("PING:") -> {
+                                synchronized(controlWriteLock) {
+                                    writer.write("PONG:${line.removePrefix("PING:")}\n")
+                                    writer.flush()
+                                }
+                            }
+                            line.startsWith("MSG:") -> {
+                                val b64 = line.removePrefix("MSG:")
+                                try {
+                                    val decodedJson = String(Base64.decode(b64, Base64.NO_WRAP), Charsets.UTF_8)
+                                    incomingMessageListener?.invoke(decodedJson)
+                                    val parsed = JSONObject(decodedJson)
+                                    val msgId = parsed.optString("id", parsed.optString("messageId", ""))
+                                    if (msgId.isNotBlank()) {
+                                        synchronized(controlWriteLock) {
+                                            writer.write("MSG_ACK:$msgId\n")
+                                            writer.flush()
+                                        }
+                                    }
+                                } catch (_: Exception) {
+                                    // Malformed frame safely ignored
+                                }
+                            }
+                            line.startsWith("MSG_ACK:") -> {
+                                val msgId = line.removePrefix("MSG_ACK:").trim()
+                                if (msgId.isNotBlank()) {
+                                    incomingAckListener?.invoke(msgId)
+                                }
+                            }
+                            line == "MANUAL_DISCONNECT" -> {
+                                isManuallyDisconnected = true
+                                isPersistentConnectionDesired = false
+                                latestConnectionState = "manually_disconnected"
+                                updateConnectionNotification("Manually Disconnected", activePeerName)
+                                connectionHealthListener?.invoke("manually_disconnected", "Peer disconnected manually")
+                                return
+                            }
                         }
                     } else {
-                        Thread.sleep(1_000L)
+                        Thread.sleep(250L)
                     }
                 }
             }
@@ -577,11 +647,14 @@ class WaqasNearbyOfflineService : Service() {
                 updateConnectionNotification("Temporarily Disconnected", activePeerName)
                 connectionHealthListener?.invoke("temporarily_disconnected", e.message)
             }
+        } finally {
+            activeControlWriter = null
         }
     }
 
     private fun stopKeepAlive() {
         isKeepAliveActive = false
+        activeControlWriter = null
         try {
             activeKeepAliveSocket?.close()
         } catch (_: Exception) { }

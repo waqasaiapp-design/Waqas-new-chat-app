@@ -79,12 +79,21 @@ export interface WaqasNearbyNativeBridge {
   checkPermissions(): Promise<{
     bluetooth: NearbyPermissionState;
     nearbyWifi: NearbyPermissionState;
+    camera?: NearbyPermissionState;
+    microphone?: NearbyPermissionState;
+    notifications?: NearbyPermissionState;
+    canOpenSettings?: boolean;
   }>;
   requestPermissions(): Promise<{
     bluetooth: NearbyPermissionState;
     nearbyWifi: NearbyPermissionState;
+    camera?: NearbyPermissionState;
+    microphone?: NearbyPermissionState;
+    notifications?: NearbyPermissionState;
+    canOpenSettings?: boolean;
     message?: string;
   }>;
+  openAppSettings?(): Promise<{ ok: boolean }>;
   startDiscovery(options: {
     identity: NearbyPublicIdentity;
     invisibleMode: boolean;
@@ -151,6 +160,28 @@ export interface WaqasNearbyNativeBridge {
   ): Promise<{ remove: () => void }>;
 }
 
+export interface AndroidWifiDirectBridge {
+  getPlatformInfoJson?: () => string;
+  getHardwareStatusJson?: () => string;
+  setLocalIdentityJson?: (identityJson: string) => boolean;
+  hasPermissions?: () => boolean;
+  getPermissionsJson?: () => string;
+  requestPermissions?: () => boolean;
+  openAppSettings?: () => boolean;
+  startDiscovery?: () => boolean;
+  stopDiscovery?: () => boolean;
+  connectWifiDirectPeer?: (deviceAddress: string) => boolean;
+  connectBlePeer?: (deviceAddress: string) => boolean;
+  disconnectBlePeer?: (deviceAddress: string) => boolean;
+  sendOfflineMessage?: (deviceAddress: string, transport: string, messageJson: string) => boolean;
+  startPersistentKeepAlive?: () => boolean;
+  reconnectSavedPeer?: (deviceAddress: string) => boolean;
+  disconnectPeer?: () => boolean;
+  forgetPairedPeer?: (deviceAddress: string) => boolean;
+  isIgnoringBatteryOptimizations?: () => boolean;
+  requestIgnoreBatteryOptimizations?: () => boolean;
+}
+
 declare global {
   interface Window {
     Capacitor?: {
@@ -161,6 +192,7 @@ declare global {
       };
     };
     WaqasNearbyNative?: WaqasNearbyNativeBridge;
+    WaqasWifiDirectBridge?: AndroidWifiDirectBridge;
   }
 }
 
@@ -286,6 +318,56 @@ function getNativeBridge(): WaqasNearbyNativeBridge | null {
   );
 }
 
+function getAndroidWifiDirectBridgeGlobal(): AndroidWifiDirectBridge | null {
+  if (typeof window === 'undefined') return null;
+  return window.WaqasWifiDirectBridge || null;
+}
+
+interface ParsedAndroidPermissionsPayload {
+  bluetooth: NearbyPermissionState;
+  nearbyWifi: NearbyPermissionState;
+  camera: NearbyPermissionState;
+  microphone: NearbyPermissionState;
+  notifications?: NearbyPermissionState;
+  canOpenSettings?: boolean;
+  message?: string;
+}
+
+function normalizePermissionState(value: unknown, fallback: NearbyPermissionState): NearbyPermissionState {
+  if (value === 'granted' || value === 'denied' || value === 'prompt' || value === 'unsupported') {
+    return value;
+  }
+  return fallback;
+}
+
+function parseAndroidPermissionsPayload(
+  raw: unknown
+): ParsedAndroidPermissionsPayload | null {
+  try {
+    const obj =
+      typeof raw === 'string'
+        ? (JSON.parse(raw) as Record<string, unknown>)
+        : raw && typeof raw === 'object'
+          ? (raw as Record<string, unknown>)
+          : null;
+    if (!obj) return null;
+    return {
+      bluetooth: normalizePermissionState(obj.bluetooth, 'prompt'),
+      nearbyWifi: normalizePermissionState(obj.nearbyWifi, 'prompt'),
+      camera: normalizePermissionState(obj.camera, 'prompt'),
+      microphone: normalizePermissionState(obj.microphone, 'prompt'),
+      notifications: obj.notifications
+        ? normalizePermissionState(obj.notifications, 'prompt')
+        : undefined,
+      canOpenSettings:
+        typeof obj.canOpenSettings === 'boolean' ? obj.canOpenSettings : true,
+      message: typeof obj.message === 'string' ? obj.message : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
 interface NavigatorWithBluetooth extends Navigator {
   bluetooth?: {
     requestDevice(options: RequestDeviceOptions): Promise<BluetoothDevice>;
@@ -357,8 +439,10 @@ export async function detectNearbyCapabilities(): Promise<NearbyPlatformCapabili
     try {
       const info = await bridge.getPlatformInfo();
       const perms = await bridge.checkPermissions();
-      const cameraPerm = hasCamera ? await queryBrowserPermission('camera') : 'unsupported';
-      const micPerm = hasMic ? await queryBrowserPermission('microphone') : 'unsupported';
+      const cameraPerm =
+        perms.camera ?? (hasCamera ? await queryBrowserPermission('camera') : 'unsupported');
+      const micPerm =
+        perms.microphone ?? (hasMic ? await queryBrowserPermission('microphone') : 'unsupported');
       return {
         runtime: info.platform === 'ios' ? 'capacitor-ios' : 'capacitor-android',
         platformLabel:
@@ -378,11 +462,100 @@ export async function detectNearbyCapabilities(): Promise<NearbyPlatformCapabili
           nearbyWifi: perms.nearbyWifi,
           camera: cameraPerm,
           microphone: micPerm,
+          notifications: perms.notifications,
         },
+        canOpenSettings: Boolean(bridge.openAppSettings || perms.canOpenSettings),
       };
     } catch {
-      // Fallback to web capabilities if bridge probe failed
+      // Fallback to Android companion / web capabilities if bridge probe failed
     }
+  }
+
+  const androidBridge = getAndroidWifiDirectBridgeGlobal();
+  if (androidBridge) {
+    let platformInfo: Record<string, unknown> | null = null;
+    if (androidBridge.getPlatformInfoJson) {
+      try {
+        platformInfo = JSON.parse(androidBridge.getPlatformInfoJson()) as Record<string, unknown>;
+      } catch {
+        platformInfo = null;
+      }
+    }
+    const parsed = androidBridge.getPermissionsJson
+      ? parseAndroidPermissionsPayload(androidBridge.getPermissionsJson())
+      : null;
+    const hasAll =
+      !parsed && typeof androidBridge.hasPermissions === 'function'
+        ? Boolean(androidBridge.hasPermissions())
+        : false;
+    const fallbackCamera = hasCamera ? await queryBrowserPermission('camera') : 'unsupported';
+    const fallbackMic = hasMic ? await queryBrowserPermission('microphone') : 'unsupported';
+    const btSupported =
+      typeof platformInfo?.bluetoothSupported === 'boolean'
+        ? platformInfo.bluetoothSupported
+        : typeof platformInfo?.supportsBleGatt === 'boolean'
+          ? platformInfo.supportsBleGatt
+          : true;
+    const btEnabled =
+      typeof platformInfo?.bluetoothEnabled === 'boolean'
+        ? platformInfo.bluetoothEnabled
+        : undefined;
+    const blePeripheralSupported =
+      typeof platformInfo?.blePeripheralSupported === 'boolean'
+        ? platformInfo.blePeripheralSupported
+        : undefined;
+    const wdSupported =
+      typeof platformInfo?.wifiDirectSupported === 'boolean'
+        ? platformInfo.wifiDirectSupported
+        : typeof platformInfo?.supportsWifiDirect === 'boolean'
+          ? platformInfo.supportsWifiDirect
+          : true;
+    const wifiEnabled =
+      typeof platformInfo?.wifiEnabled === 'boolean'
+        ? platformInfo.wifiEnabled
+        : undefined;
+
+    return {
+      runtime: 'capacitor-android',
+      platformLabel: 'Android App (Native Bluetooth LE + Wi-Fi Direct)',
+      supportsNativeNearbyConnections: false,
+      supportsNativeWifiDirect: wdSupported,
+      supportsNativeMultipeer: false,
+      supportsNativeBleGatt: btSupported,
+      supportsWebBluetooth: false,
+      supportsOfflineWebRtc: hasWebRtc,
+      supportsCameraQr: hasCamera,
+      supportsVoiceRecording: hasMic,
+      permissions: {
+        bluetooth: btSupported
+          ? parsed
+            ? parsed.bluetooth === 'unsupported'
+              ? 'prompt'
+              : parsed.bluetooth
+            : hasAll
+              ? 'granted'
+              : 'prompt'
+          : 'unsupported',
+        nearbyWifi: wdSupported
+          ? parsed
+            ? parsed.nearbyWifi === 'unsupported'
+              ? 'prompt'
+              : parsed.nearbyWifi
+            : hasAll
+              ? 'granted'
+              : 'prompt'
+          : 'unsupported',
+        camera: parsed ? parsed.camera : fallbackCamera,
+        microphone: parsed ? parsed.microphone : fallbackMic,
+        notifications: parsed?.notifications,
+      },
+      canOpenSettings: Boolean(androidBridge.openAppSettings),
+      bluetoothSupported: btSupported,
+      bluetoothEnabled: btEnabled,
+      blePeripheralSupported,
+      wifiDirectSupported: wdSupported,
+      wifiEnabled,
+    };
   }
 
   const navBt = navigator as NavigatorWithBluetooth;
@@ -393,6 +566,15 @@ export async function detectNearbyCapabilities(): Promise<NearbyPlatformCapabili
       : hasWebBluetooth;
 
   const isChromium = /Chrome|Edg|Android/i.test(navigator.userAgent);
+  const embeddedPreview =
+    typeof window !== 'undefined' &&
+    (() => {
+      try {
+        return window.self !== window.top;
+      } catch {
+        return true;
+      }
+    })();
   const cameraPerm = hasCamera ? await queryBrowserPermission('camera') : 'unsupported';
   const micPerm = hasMic ? await queryBrowserPermission('microphone') : 'unsupported';
 
@@ -400,7 +582,9 @@ export async function detectNearbyCapabilities(): Promise<NearbyPlatformCapabili
     runtime: isChromium ? 'browser-chromium' : 'browser-standard',
     platformLabel: btAvailable
       ? 'Web Browser (Web Bluetooth BLE + Local Wi-Fi / Hotspot P2P)'
-      : 'Web Browser (Local Wi-Fi / Hotspot P2P)',
+      : embeddedPreview
+        ? 'Web Preview (Iframe restricts Bluetooth — Use QR Pairing or Android APK)'
+        : 'Web Browser (Local Wi-Fi / Hotspot P2P)',
     supportsNativeNearbyConnections: false,
     supportsNativeWifiDirect: false,
     supportsNativeMultipeer: false,
@@ -415,6 +599,8 @@ export async function detectNearbyCapabilities(): Promise<NearbyPlatformCapabili
       camera: cameraPerm,
       microphone: micPerm,
     },
+    canOpenSettings: false,
+    embeddedPreview,
   };
 }
 
@@ -572,29 +758,8 @@ export class NearbyTransportManager {
     this.persistManualDisconnectPeers();
   }
 
-  private getAndroidWifiDirectBridge(): {
-    startPersistentKeepAlive?: () => boolean;
-    reconnectSavedPeer?: (deviceAddress: string) => boolean;
-    disconnectPeer?: () => boolean;
-    forgetPairedPeer?: (deviceAddress: string) => boolean;
-    isIgnoringBatteryOptimizations?: () => boolean;
-    requestIgnoreBatteryOptimizations?: () => boolean;
-  } | null {
-    if (typeof window === 'undefined') return null;
-    return (
-      (
-        window as unknown as {
-          WaqasWifiDirectBridge?: {
-            startPersistentKeepAlive?: () => boolean;
-            reconnectSavedPeer?: (deviceAddress: string) => boolean;
-            disconnectPeer?: () => boolean;
-            forgetPairedPeer?: (deviceAddress: string) => boolean;
-            isIgnoringBatteryOptimizations?: () => boolean;
-            requestIgnoreBatteryOptimizations?: () => boolean;
-          };
-        }
-      ).WaqasWifiDirectBridge || null
-    );
+  private getAndroidWifiDirectBridge(): AndroidWifiDirectBridge | null {
+    return getAndroidWifiDirectBridgeGlobal();
   }
 
   configure(params: {
@@ -681,18 +846,57 @@ export class NearbyTransportManager {
     const onNativeStatus = (ev: Event) => {
       const detail = (ev as CustomEvent<Record<string, unknown>>).detail || {};
       const nativeState = String(detail.state || '');
+      const transportRaw = String(detail.transport || 'wifi-direct');
+      const transport: NearbyTransportMethod =
+        transportRaw === 'ble-gatt' ? 'ble-gatt' : 'wifi-direct';
       const deviceAddress =
         typeof detail.deviceAddress === 'string' && detail.deviceAddress
           ? detail.deviceAddress
           : undefined;
+      const deviceName =
+        typeof detail.deviceName === 'string' && detail.deviceName
+          ? detail.deviceName
+          : transport === 'ble-gatt'
+            ? 'WAQAS BLE Device'
+            : 'Nearby Device';
       const peerIdFromDetail =
         typeof detail.peerId === 'string' && detail.peerId ? detail.peerId : undefined;
 
-      const targetPeers = Array.from(this.peersMap.values()).filter((p) => {
+      if (nativeState === 'discovering' || nativeState === 'discovery_failed') {
+        return;
+      }
+
+      let targetPeers = Array.from(this.peersMap.values()).filter((p) => {
         if (peerIdFromDetail && p.peerId === peerIdFromDetail) return true;
         if (deviceAddress && p.nativeDeviceAddress === deviceAddress) return true;
-        return p.transport === 'wifi-direct';
+        if (!deviceAddress && p.transport === transport) return true;
+        return false;
       });
+
+      // If an incoming BLE/Wi-Fi Direct peer connected to our server before appearing in scan list, register it honestly
+      if (targetPeers.length === 0 && deviceAddress && nativeState === 'connected') {
+        const peerId = `${transport}:${deviceAddress}`;
+        const newPeer: NearbyPeer = {
+          peerId,
+          deviceName,
+          username: deviceName.toLowerCase().replace(/[^a-z0-9]+/g, '_').slice(0, 24) || 'nearby_user',
+          displayName: deviceName,
+          platform: 'android',
+          transport,
+          transportStatusLabel: getTransportDisplayLabel(transport, 'connected'),
+          state: 'connected',
+          nativeDeviceAddress: deviceAddress,
+          approxRangeLabel: getApproxRangeForTransport(transport),
+          discoveredAt: Date.now(),
+          lastSeenAt: Date.now(),
+          lastConnectedAt: Date.now(),
+          pairedAt: Date.now(),
+          manuallyDisconnected: false,
+          blocked: false,
+        };
+        void this.upsertPeer(newPeer);
+        targetPeers = [newPeer];
+      }
       if (targetPeers.length === 0) return;
 
       const now = Date.now();
@@ -706,9 +910,10 @@ export class NearbyTransportManager {
           void this.upsertPeer({
             ...peer,
             nativeDeviceAddress: deviceAddress || peer.nativeDeviceAddress,
+            transport,
             manuallyDisconnected: false,
             state: 'connected',
-            transportStatusLabel: getTransportDisplayLabel('wifi-direct', 'connected'),
+            transportStatusLabel: getTransportDisplayLabel(transport, 'connected'),
             pairedAt: peer.pairedAt || now,
             lastSeenAt: now,
             lastConnectedAt: now,
@@ -759,14 +964,118 @@ export class NearbyTransportManager {
             transportStatusLabel: 'Temporarily Disconnected',
             lastSeenAt: now,
           });
-          this.scheduleAutoReconnect(peer.peerId, 'Temporary Wi-Fi Direct interruption');
+          this.scheduleAutoReconnect(peer.peerId, `Temporary ${transport} interruption`);
         }
       });
     };
 
+    const onNativePeers = (ev: Event) => {
+      const raw = (ev as CustomEvent<unknown>).detail;
+      const list = Array.isArray(raw) ? (raw as Array<Record<string, unknown>>) : [];
+      const now = Date.now();
+      list.forEach((item) => {
+        const addr = typeof item.deviceAddress === 'string' ? item.deviceAddress.trim() : '';
+        if (!addr) return;
+        const transportRaw = String(item.transport || 'wifi-direct');
+        const transport: NearbyTransportMethod =
+          transportRaw === 'ble-gatt' ? 'ble-gatt' : 'wifi-direct';
+        const peerId = `${transport}:${addr}`;
+        const existing = this.peersMap.get(peerId);
+        if (existing?.blocked || this.settings?.blockedPeerIds.includes(peerId)) return;
+        const preserveState = shouldPreservePeerStateOnDiscovery(existing?.state);
+        const deviceName =
+          typeof item.deviceName === 'string' && item.deviceName.trim()
+            ? item.deviceName.trim()
+            : existing?.deviceName || (transport === 'ble-gatt' ? 'WAQAS BLE Device' : 'Wi-Fi Direct Device');
+        const nextState: NearbyConnectionState =
+          preserveState && existing ? existing.state : item.status === 0 ? 'connected' : 'discovered';
+        void this.upsertPeer({
+          peerId,
+          deviceName,
+          username: existing?.username || deviceName.toLowerCase().replace(/[^a-z0-9]+/g, '_').slice(0, 24) || 'nearby_user',
+          displayName: existing?.displayName || deviceName,
+          platform: 'android',
+          transport,
+          transportStatusLabel:
+            preserveState && existing
+              ? existing.transportStatusLabel
+              : getTransportDisplayLabel(transport, nextState),
+          state: nextState,
+          nativeDeviceAddress: addr,
+          signalRssi: typeof item.rssi === 'number' ? item.rssi : existing?.signalRssi,
+          approxRangeLabel: getApproxRangeForTransport(transport),
+          discoveredAt: existing?.discoveredAt || now,
+          lastSeenAt: now,
+          lastConnectedAt: existing?.lastConnectedAt,
+          pairedAt: existing?.pairedAt,
+          manuallyDisconnected: existing?.manuallyDisconnected,
+          blocked: false,
+        });
+      });
+    };
+
+    const onNativeMessage = (ev: Event) => {
+      const detail = (ev as CustomEvent<Record<string, unknown>>).detail || {};
+      const transportRaw = String(detail.transport || 'wifi-direct');
+      const transport: NearbyTransportMethod =
+        transportRaw === 'ble-gatt' ? 'ble-gatt' : 'wifi-direct';
+      const deviceAddress =
+        typeof detail.deviceAddress === 'string' ? detail.deviceAddress : '';
+      const rawStr = typeof detail.raw === 'string' ? detail.raw : '';
+      if (!rawStr) return;
+
+      const peerId = deviceAddress ? `${transport}:${deviceAddress}` : `${transport}:peer`;
+      const existingPeer = this.peersMap.get(peerId) ||
+        Array.from(this.peersMap.values()).find(
+          (p) => p.nativeDeviceAddress === deviceAddress || (p.transport === transport && p.state === 'connected')
+        );
+      const resolvedPeerId = existingPeer?.peerId || peerId;
+      this.markPeerAlive(resolvedPeerId);
+
+      void (async () => {
+        try {
+          const packet = JSON.parse(rawStr) as NearbyWirePacket;
+          if (packet && typeof packet === 'object' && 'kind' in packet) {
+            await this.handleIncomingWirePacket(resolvedPeerId, transport, packet);
+            return;
+          }
+        } catch {
+          // Plain text fallback handled below
+        }
+        const msg: NearbyMessage = {
+          id: `nmsg_${Date.now()}_${crypto.randomUUID().slice(0, 6)}`,
+          conversationId: `dm:${resolvedPeerId}`,
+          senderId: resolvedPeerId,
+          senderName: existingPeer?.displayName || 'Nearby Device',
+          type: 'text',
+          text: rawStr,
+          isEncrypted: false,
+          timestamp: Date.now(),
+          deliveryStatus: 'delivered',
+          transportUsed: transport,
+        };
+        await saveNearbyMessage(msg);
+        this.events.onMessageReceived?.(msg);
+      })();
+    };
+
+    const onNativeMessageAck = (ev: Event) => {
+      const detail = (ev as CustomEvent<Record<string, unknown>>).detail || {};
+      const messageId = typeof detail.messageId === 'string' ? detail.messageId.trim() : '';
+      if (!messageId) return;
+      void updateNearbyMessageStatus(messageId, 'delivered');
+      this.events.onMessageStatusChanged?.(messageId, 'delivered');
+    };
+
     window.addEventListener('waqas:nearby-native-status', onNativeStatus);
+    window.addEventListener('waqas:nearby-native-peers', onNativePeers);
+    window.addEventListener('waqas:nearby-native-message', onNativeMessage);
+    window.addEventListener('waqas:nearby-native-message-ack', onNativeMessageAck);
     this.nativeWifiStatusRemover = () => {
       window.removeEventListener('waqas:nearby-native-status', onNativeStatus);
+      window.removeEventListener('waqas:nearby-native-peers', onNativePeers);
+      window.removeEventListener('waqas:nearby-native-message', onNativeMessage);
+      window.removeEventListener('waqas:nearby-native-message-ack', onNativeMessageAck);
     };
   }
 
@@ -1259,10 +1568,21 @@ export class NearbyTransportManager {
     if (bridge) {
       try {
         const res = await bridge.requestPermissions();
+        const anyDenied =
+          res.bluetooth === 'denied' ||
+          res.nearbyWifi === 'denied' ||
+          res.camera === 'denied';
         if (res.message) {
           this.events.onStatusBanner?.({
-            type: res.bluetooth === 'denied' ? 'error' : 'info',
+            type: anyDenied ? 'error' : 'info',
             text: res.message,
+          });
+        } else {
+          this.events.onStatusBanner?.({
+            type: anyDenied ? 'error' : 'info',
+            text: anyDenied
+              ? 'Some wireless or camera permissions were denied. Tap Open App Settings to enable them.'
+              : 'Nearby Devices, Wi-Fi, and Camera permissions updated.',
           });
         }
       } catch (err) {
@@ -1274,10 +1594,152 @@ export class NearbyTransportManager {
               : 'Could not request native Bluetooth / Nearby permissions.',
         });
       }
+      const caps = await detectNearbyCapabilities();
+      this.events.onCapabilitiesUpdated?.(caps);
+      return caps;
     }
+
+    const androidBridge = this.getAndroidWifiDirectBridge();
+    if (androidBridge?.requestPermissions) {
+      try {
+        const payload = await new Promise<ParsedAndroidPermissionsPayload | null>((resolve) => {
+          let settled = false;
+          const finish = (data: ParsedAndroidPermissionsPayload | null) => {
+            if (settled) return;
+            settled = true;
+            window.removeEventListener('waqas:nearby-native-permissions', onPermEvent);
+            window.clearTimeout(timer);
+            resolve(data);
+          };
+          const onPermEvent = (ev: Event) => {
+            const detail = (ev as CustomEvent<unknown>).detail;
+            finish(parseAndroidPermissionsPayload(detail));
+          };
+          const timer = window.setTimeout(() => {
+            const fallback = androidBridge.getPermissionsJson
+              ? parseAndroidPermissionsPayload(androidBridge.getPermissionsJson())
+              : null;
+            finish(fallback);
+          }, 15000);
+          window.addEventListener('waqas:nearby-native-permissions', onPermEvent);
+          try {
+            androidBridge.requestPermissions?.();
+          } catch {
+            finish(null);
+          }
+        });
+
+        if (payload) {
+          const anyDenied =
+            payload.bluetooth === 'denied' ||
+            payload.nearbyWifi === 'denied' ||
+            payload.camera === 'denied';
+          this.events.onStatusBanner?.({
+            type: anyDenied ? 'error' : 'info',
+            text:
+              payload.message ||
+              (anyDenied
+                ? 'Some permissions were denied. Tap Open App Settings to enable them.'
+                : 'Nearby Devices, Wi-Fi, and Camera permissions granted.'),
+          });
+        } else {
+          this.events.onStatusBanner?.({
+            type: 'warn',
+            text: 'Permission prompt opened. If it did not appear, tap Open App Settings.',
+          });
+        }
+      } catch (err) {
+        this.events.onStatusBanner?.({
+          type: 'error',
+          text:
+            err instanceof Error
+              ? err.message
+              : 'Could not request Android wireless permissions.',
+        });
+      }
+      const caps = await detectNearbyCapabilities();
+      this.events.onCapabilitiesUpdated?.(caps);
+      return caps;
+    }
+
+    // Pure web browser / Android Chrome / PWA: request real Camera permission for QR scanning
+    // and clearly explain native Android Bluetooth / Wi-Fi Direct limitations.
+    let cameraResult: 'granted' | 'denied' | 'unsupported' = 'unsupported';
+    if (typeof navigator !== 'undefined' && typeof navigator.mediaDevices?.getUserMedia === 'function') {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: 'environment' },
+        });
+        stream.getTracks().forEach((track) => track.stop());
+        cameraResult = 'granted';
+      } catch (err) {
+        const name = err instanceof DOMException ? err.name : '';
+        if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+          cameraResult = 'denied';
+        } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+          cameraResult = 'unsupported';
+        } else {
+          cameraResult = 'denied';
+        }
+      }
+    }
+
     const caps = await detectNearbyCapabilities();
+    // Reflect immediate getUserMedia result even if navigator.permissions lags on some browsers.
+    if (cameraResult === 'granted' || cameraResult === 'denied') {
+      caps.permissions.camera = cameraResult;
+    }
+    const btHint = caps.supportsWebBluetooth
+      ? 'For Bluetooth devices, tap "Scan BLE Device" above to open the browser Bluetooth picker.'
+      : 'Native Android Bluetooth / Wi-Fi Direct permissions require the installed WAQAS CHAT Android APK.';
+
+    if (cameraResult === 'granted') {
+      this.events.onStatusBanner?.({
+        type: 'info',
+        text: `Camera permission granted for QR scanning. ${btHint}`,
+      });
+    } else if (cameraResult === 'denied') {
+      this.events.onStatusBanner?.({
+        type: 'error',
+        text: `Camera permission was denied in your browser. Open browser Site Settings (lock icon in address bar → Permissions) to allow Camera. ${btHint}`,
+      });
+    } else {
+      this.events.onStatusBanner?.({
+        type: 'warn',
+        text: `No camera permission API available here. ${btHint}`,
+      });
+    }
+
     this.events.onCapabilitiesUpdated?.(caps);
     return caps;
+  }
+
+  async openAppSettings(): Promise<boolean> {
+    const bridge = getNativeBridge();
+    if (bridge?.openAppSettings) {
+      try {
+        const res = await bridge.openAppSettings();
+        if (res.ok) return true;
+      } catch {
+        // Fall through to honest guidance
+      }
+    }
+
+    const androidBridge = this.getAndroidWifiDirectBridge();
+    if (androidBridge?.openAppSettings) {
+      try {
+        const opened = androidBridge.openAppSettings();
+        if (opened) return true;
+      } catch {
+        // Fall through to honest guidance
+      }
+    }
+
+    this.events.onStatusBanner?.({
+      type: 'warn',
+      text: 'Web browsers cannot open phone App Settings directly. Tap the lock/tune icon beside the address bar → Permissions → allow Camera, Nearby devices, and Location (or open Android Settings → Apps → Chrome / WAQAS CHAT → Permissions).',
+    });
+    return false;
   }
 
   private async attachNativeListeners() {
@@ -1503,6 +1965,38 @@ export class NearbyTransportManager {
       }
     }
 
+    const androidBridge = this.getAndroidWifiDirectBridge();
+    if (androidBridge?.startDiscovery) {
+      try {
+        androidBridge.setLocalIdentityJson?.(JSON.stringify(this.myIdentity));
+        const started = androidBridge.startDiscovery();
+        if (started) {
+          this.events.onStatusBanner?.({
+            type: 'info',
+            text: 'Scanning natively via Android Bluetooth LE & Wi-Fi Direct (no internet needed).',
+          });
+        } else {
+          this.isScanning = false;
+          this.events.onStatusBanner?.({
+            type: 'warn',
+            text: 'Turn ON Bluetooth / Wi-Fi and grant Nearby permissions to discover Android phones.',
+          });
+        }
+      } catch (err) {
+        this.isScanning = false;
+        this.events.onStatusBanner?.({
+          type: 'error',
+          text:
+            err instanceof Error
+              ? err.message
+              : 'Could not start native Android Bluetooth LE / Wi-Fi Direct discovery.',
+        });
+      }
+      const updatedCaps = await detectNearbyCapabilities();
+      this.events.onCapabilitiesUpdated?.(updatedCaps);
+      return;
+    }
+
     const caps = await detectNearbyCapabilities();
     if (caps.supportsWebBluetooth) {
       this.events.onStatusBanner?.({
@@ -1522,6 +2016,14 @@ export class NearbyTransportManager {
     const bridge = getNativeBridge();
     if (bridge) {
       await bridge.stopDiscovery().catch(() => {});
+    }
+    const androidBridge = this.getAndroidWifiDirectBridge();
+    if (androidBridge?.stopDiscovery) {
+      try {
+        androidBridge.stopDiscovery();
+      } catch {
+        // ignore
+      }
     }
   }
 
@@ -2756,6 +3258,43 @@ export class NearbyTransportManager {
       return;
     }
 
+    const androidBridge = this.getAndroidWifiDirectBridge();
+    if (
+      androidBridge &&
+      (peer.transport === 'wifi-direct' || peer.transport === 'ble-gatt') &&
+      peer.nativeDeviceAddress
+    ) {
+      this.inFlightConnectPeers.add(peerId);
+      await this.upsertPeer({
+        ...peer,
+        state: 'connecting',
+        transportStatusLabel: 'Connecting…',
+      });
+      try {
+        const started =
+          peer.transport === 'ble-gatt'
+            ? Boolean(androidBridge.connectBlePeer?.(peer.nativeDeviceAddress))
+            : Boolean(androidBridge.connectWifiDirectPeer?.(peer.nativeDeviceAddress));
+        if (!started) {
+          await this.upsertPeer({
+            ...peer,
+            state: 'temporarily-disconnected',
+            transportStatusLabel: 'Connection Failed',
+          });
+          this.events.onStatusBanner?.({
+            type: 'error',
+            text:
+              peer.transport === 'ble-gatt'
+                ? 'Could not initiate native Bluetooth LE connection. Ensure Bluetooth is ON and permissions are granted.'
+                : 'Could not initiate Wi-Fi Direct connection. Ensure Wi-Fi and Nearby permissions are granted.',
+          });
+        }
+      } finally {
+        this.inFlightConnectPeers.delete(peerId);
+      }
+      return;
+    }
+
     if (peer.transport === 'webrtc-local-p2p') {
       await this.sendRawPacket(peerId, {
         kind: 'connection-request',
@@ -2840,6 +3379,13 @@ export class NearbyTransportManager {
     if (peer.transport === 'wifi-direct' && androidWd?.disconnectPeer) {
       try {
         androidWd.disconnectPeer();
+      } catch {
+        // ignore
+      }
+    }
+    if (peer.transport === 'ble-gatt' && peer.nativeDeviceAddress && androidWd?.disconnectBlePeer) {
+      try {
+        androidWd.disconnectBlePeer(peer.nativeDeviceAddress);
       } catch {
         // ignore
       }
@@ -2974,6 +3520,22 @@ export class NearbyTransportManager {
     ) {
       await bridge.sendPayload({ peerId, payload: serialized });
       return true;
+    }
+
+    const androidBridge = this.getAndroidWifiDirectBridge();
+    if (
+      androidBridge?.sendOfflineMessage &&
+      peer &&
+      (peer.transport === 'wifi-direct' || peer.transport === 'ble-gatt') &&
+      peer.nativeDeviceAddress
+    ) {
+      try {
+        return Boolean(
+          androidBridge.sendOfflineMessage(peer.nativeDeviceAddress, peer.transport, serialized)
+        );
+      } catch {
+        return false;
+      }
     }
 
     const rtc = this.webRtcSessions.get(peerId);

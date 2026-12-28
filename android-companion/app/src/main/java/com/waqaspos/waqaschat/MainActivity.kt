@@ -16,6 +16,7 @@ import android.util.Rational
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -29,6 +30,7 @@ import androidx.core.content.ContextCompat
 import com.waqaspos.waqaschat.media.WaqasAndroidMediaPlaybackBridge
 import com.waqaspos.waqaschat.media.WaqasMediaStoreBridge
 import com.waqaspos.waqaschat.media.WaqasYouTubeBackgroundService
+import com.waqaspos.waqaschat.nearby.WaqasNearbyOfflineService
 import com.waqaspos.waqaschat.nearby.WaqasWifiDirectBridge
 import java.io.ByteArrayInputStream
 import java.io.InputStream
@@ -42,6 +44,7 @@ class BackgroundAwareWebView(context: Context) : WebView(context) {
     override fun onWindowVisibilityChanged(visibility: Int) {
         if (visibility != View.VISIBLE &&
             (WaqasYouTubeBackgroundService.isBackgroundSessionActive ||
+                WaqasNearbyOfflineService.isPersistentConnectionDesired ||
                 MainActivity.isCurrentlyInPip ||
                 MainActivity.isEmbeddedVideoPipActive)
         ) {
@@ -54,6 +57,7 @@ class BackgroundAwareWebView(context: Context) : WebView(context) {
     override fun onVisibilityChanged(changedView: View, visibility: Int) {
         if (visibility != View.VISIBLE &&
             (WaqasYouTubeBackgroundService.isBackgroundSessionActive ||
+                WaqasNearbyOfflineService.isPersistentConnectionDesired ||
                 MainActivity.isCurrentlyInPip ||
                 MainActivity.isEmbeddedVideoPipActive)
         ) {
@@ -80,9 +84,11 @@ class MainActivity : AppCompatActivity() {
 
     private var customFullscreenView: View? = null
     private var customFullscreenCallback: WebChromeClient.CustomViewCallback? = null
+    private var pendingWebPermissionRequest: PermissionRequest? = null
 
     companion object {
         private const val REQ_POST_NOTIFICATIONS = 4103
+        private const val REQ_WEBVIEW_MEDIA_PERMISSIONS = 4703
 
         @Volatile
         var isCurrentlyInPip: Boolean = false
@@ -163,6 +169,36 @@ class MainActivity : AppCompatActivity() {
                 customFullscreenCallback?.onCustomViewHidden()
                 customFullscreenCallback = null
                 webView.visibility = View.VISIBLE
+            }
+
+            override fun onPermissionRequest(request: PermissionRequest?) {
+                if (request == null) return
+                val requested = request.resources ?: emptyArray()
+                val androidPerms = mutableListOf<String>()
+                if (requested.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE)) {
+                    androidPerms.add(Manifest.permission.CAMERA)
+                }
+                if (requested.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)) {
+                    androidPerms.add(Manifest.permission.RECORD_AUDIO)
+                }
+                if (androidPerms.isEmpty()) {
+                    request.deny()
+                    return
+                }
+                val missing = androidPerms.filter {
+                    ContextCompat.checkSelfPermission(this@MainActivity, it) != PackageManager.PERMISSION_GRANTED
+                }
+                if (missing.isEmpty()) {
+                    runOnUiThread { request.grant(requested) }
+                } else {
+                    pendingWebPermissionRequest?.deny()
+                    pendingWebPermissionRequest = request
+                    ActivityCompat.requestPermissions(
+                        this@MainActivity,
+                        missing.toTypedArray(),
+                        REQ_WEBVIEW_MEDIA_PERMISSIONS
+                    )
+                }
             }
         }
         webView.webViewClient = object : WebViewClient() {
@@ -318,8 +354,13 @@ class MainActivity : AppCompatActivity() {
             WaqasYouTubeBackgroundService.isBackgroundSessionActive &&
                 WaqasYouTubeBackgroundService.currentModeSnapshot == WaqasYouTubeBackgroundService.MODE_YOUTUBE_IFRAME
         val inPip = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) isInPictureInPictureMode else false
-        if (isYouTubeCompanionActive || inPip || isCurrentlyInPip || isEmbeddedVideoPipActive) {
-            // Keep WebView active during Android PiP or official companion session.
+        if (isYouTubeCompanionActive ||
+            WaqasNearbyOfflineService.isPersistentConnectionDesired ||
+            inPip ||
+            isCurrentlyInPip ||
+            isEmbeddedVideoPipActive
+        ) {
+            // Keep WebView active during Android PiP, YouTube companion, or persistent offline Nearby Chat connection.
             keepWebViewAlive()
         } else {
             webView.onPause()
@@ -332,7 +373,12 @@ class MainActivity : AppCompatActivity() {
             WaqasYouTubeBackgroundService.isBackgroundSessionActive &&
                 WaqasYouTubeBackgroundService.currentModeSnapshot == WaqasYouTubeBackgroundService.MODE_YOUTUBE_IFRAME
         val inPip = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) isInPictureInPictureMode else false
-        if (isYouTubeCompanionActive || inPip || isCurrentlyInPip || isEmbeddedVideoPipActive) {
+        if (isYouTubeCompanionActive ||
+            WaqasNearbyOfflineService.isPersistentConnectionDesired ||
+            inPip ||
+            isCurrentlyInPip ||
+            isEmbeddedVideoPipActive
+        ) {
             keepWebViewAlive()
         }
     }
@@ -419,6 +465,30 @@ class MainActivity : AppCompatActivity() {
                     "window.dispatchEvent(new CustomEvent('waqas:native-notif-permission',{detail:{granted:$granted}}));",
                     null
                 )
+            }
+        } else if (requestCode == WaqasWifiDirectBridge.REQ_NEARBY_PERMISSIONS) {
+            nearbyWifiDirectBridge.onPermissionsResult(permissions, grantResults)
+        } else if (requestCode == REQ_WEBVIEW_MEDIA_PERMISSIONS) {
+            val req = pendingWebPermissionRequest
+            pendingWebPermissionRequest = null
+            if (req != null) {
+                val resources = req.resources ?: emptyArray()
+                val grantedResources = resources.filter { res ->
+                    when (res) {
+                        PermissionRequest.RESOURCE_VIDEO_CAPTURE ->
+                            ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                        PermissionRequest.RESOURCE_AUDIO_CAPTURE ->
+                            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                        else -> false
+                    }
+                }.toTypedArray()
+                runOnUiThread {
+                    if (grantedResources.isNotEmpty()) {
+                        req.grant(grantedResources)
+                    } else {
+                        req.deny()
+                    }
+                }
             }
         }
     }
